@@ -1,0 +1,84 @@
+# Implementation Tickets Index
+
+Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHITECTURE.md](../ARCHITECTURE.md). All four architectural phases are decomposed into 14 modular tickets with explicit file ownership so up to 3 tickets can execute in parallel in separate git worktrees without merge conflicts.
+
+## Ticket Table
+
+| ID | Title | Status | Dependencies | File |
+| :--- | :--- | :--- | :--- | :--- |
+| T001 | Project Scaffold, Kernel Protocol & Conformance Suite | todo | none | [T001-project-scaffold-and-kernel-protocol.md](T001-project-scaffold-and-kernel-protocol.md) |
+| T002 | Native OCCT Kernel Backend (`OcctKernel`) | todo | T001 | [T002-occt-kernel-backend.md](T002-occt-kernel-backend.md) |
+| T003 | Second Swappable Kernel (`ManifoldKernel`) & External Adapters | todo | T001 | [T003-manifold-kernel-and-external-adapters.md](T003-manifold-kernel-and-external-adapters.md) |
+| T004 | Runtime Schemas, GLB/PickMap Artifacts & Headless Renderer | todo | T001 | [T004-runtime-models-artifacts-and-renderer.md](T004-runtime-models-artifacts-and-renderer.md) |
+| T005 | Python Modeling DSL (`cad/dsl/`) | todo | T001, T002 | [T005-python-modeling-dsl.md](T005-python-modeling-dsl.md) |
+| T006 | Thin Browser Viewer Frontend (`viewer/`) | todo | T004 | [T006-thin-threejs-browser-viewer.md](T006-thin-threejs-browser-viewer.md) |
+| T007 | Sandboxed Build & Verification Runtime (`cad/runtime/sandbox.py`) | todo | T002, T004, T005 | [T007-sandboxed-build-and-verify-runtime.md](T007-sandboxed-build-and-verify-runtime.md) |
+| T008 | Agent Tool Surface & MCP Stdio Server (`cad/agent/`) | todo | T007 | [T008-agent-tools-and-mcp-server.md](T008-agent-tools-and-mcp-server.md) |
+| T009 | Autonomous Agent Edit-Verify-Fix Loop (`cad/agent/loop.py`) | todo | T008 | [T009-autonomous-agent-loop.md](T009-autonomous-agent-loop.md) |
+| T010 | Local FastAPI + WebSocket Daemon (`cad/server/`) | todo | T008 | [T010-local-fastapi-websocket-server.md](T010-local-fastapi-websocket-server.md) |
+| T011 | Eval Corpus: Tier 1 & Tier 2 Real-Part Cases (11 Parts) | todo | T005, T007 | [T011-eval-corpus-tier1-and-tier2.md](T011-eval-corpus-tier1-and-tier2.md) |
+| T012 | Eval Corpus: Tier 3 & Tier 4 Assemblies, Revisions & STEP (9 Cases) | todo | T005, T007 | [T012-eval-corpus-tier3-and-tier4.md](T012-eval-corpus-tier3-and-tier4.md) |
+| T013 | Eval Runner, Scorecard & Head-to-Head Kernel Comparison | todo | T003, T007, T009, T011, T012 | [T013-eval-runner-and-kernel-comparison.md](T013-eval-runner-and-kernel-comparison.md) |
+| T014 | Unified CLI Entrypoint & End-to-End Integration Suite | todo | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
+
+## Dependency Graph & Parallel Waves
+
+```text
+Wave 0 (Foundation)
+  [T001] Scaffold + Kernel Protocol + Conformance Suite
+     │
+     ├──────────────────────────────┬──────────────────────────────┐
+     ▼                              ▼                              ▼
+Wave 1 (3-way parallel — zero shared files)
+  [T002] OcctKernel           [T003] ManifoldKernel          [T004] Runtime Models,
+  (cad/kernel/occt.py)        + SMLib/RustBrep Adapters      GLB/PickMap & Renderer
+     │                        (cad/kernel/manifold.py,       (cad/runtime/models.py,
+     │                         cad/kernel/adapters.py)        artifacts.py, renderer.py)
+     ├──────────────────────┐       │                              │
+     │                      ▼       │                              ├──────────────────┐
+Wave 2 (2-way parallel)     │       │                              │                  ▼
+  [T005] Python Modeling DSL│       │                              │   [T006] Thin Browser Viewer
+  (cad/dsl/*)               │       │                              │   (viewer/* — Vite+React+Three)
+     │                      │       │                              │                  │
+     └──────────┬───────────┘       │                              │                  │
+                ▼                   │                              │                  │
+Wave 3 (Build Runtime Gate)         │                              │                  │
+  [T007] Sandboxed Build & Verify   │◄─────────────────────────────┘                  │
+  (cad/runtime/sandbox.py,          │                                                 │
+   cad/runtime/_worker.py)          │                                                 │
+     │                              │                                                 │
+     ├──────────────────────────────┼──────────────────────────────┐                  │
+     ▼                              ▼                              ▼                  │
+Wave 4 (3-way parallel — zero shared files)                                           │
+  [T008] Agent Tools &        [T011] Eval Corpus:            [T012] Eval Corpus:      │
+  MCP Stdio Server            Tier 1 & Tier 2 (11 cases)     Tier 3 & Tier 4 (9 cases)│
+  (cad/agent/tools.py,        (evals/cases/t1_*, t2_*)       (evals/cases/t3_*, t4_*) │
+   cad/agent/mcp_server.py)         │                              │                  │
+     │                              │                              │                  │
+     ├───────────────┐              │                              │                  │
+     ▼               ▼              │                              │                  │
+Wave 5 (2-way parallel — zero shared files)                                           │
+  [T009] Agent Loop  [T010] FastAPI + WS Server                                       │
+  (cad/agent/loop.py,(cad/server/*) │                              │                  │
+   cad/agent/llm.py)        │       │                              │                  │
+     │                      │       │                              │                  │
+     ├──────────────────────┼───────┴──────────────────────────────┘                  │
+     ▼                      │                                                         │
+Wave 6 (Eval Scorecard)     │                                                         │
+  [T013] Eval Runner &      │  (also consumes T003 ManifoldKernel)                    │
+  Head-to-Head Kernel Eval  │                                                         │
+  (evals/schema.py,         │                                                         │
+   evals/runner.py)         │                                                         │
+     │                      │                                                         │
+     └──────────────────────┴──────────────────────────┬──────────────────────────────┘
+                                                       ▼
+Wave 7 (Final Wiring & E2E Verification)
+  [T014] Unified CLI (`cad/cli.py`) & End-to-End Integration Suite (`tests/test_cli_e2e.py`)
+```
+
+## Parallel Execution Notes
+
+- **Dependency lock stability:** `T001` declares all Python dependencies in `pyproject.toml` upfront so Waves 1–6 workers never contend on `pyproject.toml` or `uv.lock`.
+- **Zero-collision kernel registry:** `cad/kernel/__init__.py` (created in `T001`) lazily resolves built-in backends (`occt`, `manifold`, `smlib`, `rust_brep`) by module path via `importlib`, so `T002` and `T003` never modify `__init__.py`.
+- **Frontend isolation:** `T006` lives entirely inside `viewer/` with its own `package.json` and `pnpm-lock.yaml`, parallelizing cleanly against Python work in Wave 2+.
+- **Eval corpus isolation:** `T011` owns `evals/cases/t1_*` and `evals/cases/t2_*`; `T012` owns `evals/cases/t3_*` and `evals/cases/t4_*`; `T013` owns `evals/__init__.py`, `evals/schema.py`, and `evals/runner.py`.
