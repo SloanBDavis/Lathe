@@ -28,6 +28,8 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F006 | Guard agent edits and validate critic responses and diff insertions | done | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
 | F007 | Wire the default prompt runner and protect model and export writes | done | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
 | F008 | Grade the visual rubric independently in agent evals | todo | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
+| F009 | Reject custom view outputs hard-linked to the model | todo | F006 | [F009-agent-view-hard-links.md](F009-agent-view-hard-links.md) |
+| F010 | Reject hard-linked STEP targets and shadowed parameter defaults | todo | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
 
 ## Dependency Graph & Parallel Waves
 
