@@ -29,6 +29,14 @@ from .kinematics import (
     PoseSweepReport,
     solve_forward_kinematics,
 )
+from .materials import (
+    UNASSIGNED,
+    AssemblyMassProperties,
+    BillOfMaterials,
+    BodyMassSummary,
+    BomItem,
+    Material,
+)
 from .part import Color, Part, mat4_rotate_axis_deg
 
 
@@ -270,6 +278,75 @@ class Assembly:
                 pairs.extend(combinations(children, 2))
         return {tuple(sorted(pair)) for pair in pairs}
 
+    def mass_properties(
+        self, default_material: Material | None = None
+    ) -> AssemblyMassProperties:
+        """Combine placed tensors in world axes about the assembly center of mass."""
+        bodies = []
+        inertia = np.zeros((3, 3))
+        for name, node in self.nodes.items():
+            material = node.part.material or default_material or UNASSIGNED
+            mp = node.placed.mass_properties()
+            mass = mp.volume * material.density_g_mm3
+            bodies.append(
+                BodyMassSummary(name, material.name, mp.volume, mass, mp.center_of_mass)
+            )
+            inertia += material.density_g_mm3 * np.asarray(mp.inertia_tensor)
+
+        total = math.fsum(body.mass_g for body in bodies)
+        if total <= 0:
+            raise ValueError("Assembly center of mass requires positive total mass")
+        center = np.average(
+            [b.center_of_mass for b in bodies],
+            axis=0,
+            weights=[b.mass_g for b in bodies],
+        )
+        for body in bodies:
+            d = body.center_of_mass - center
+            inertia += body.mass_g * ((d @ d) * np.eye(3) - np.outer(d, d))
+        return AssemblyMassProperties(
+            math.fsum(b.volume_mm3 for b in bodies),
+            total,
+            tuple(center.tolist()),
+            tuple(tuple(row) for row in inertia.tolist()),
+            tuple(bodies),
+        )
+
+    def bom(self, default_material: Material | None = None) -> BillOfMaterials:
+        """Group by prototype, material name and multi-solid flag in insertion order."""
+        groups: dict[tuple[int, str, bool], list[str]] = {}
+        fallback = default_material or UNASSIGNED
+        for name, node in self.nodes.items():
+            material = node.part.material or fallback
+            key = (node.part.shape_id, material.name, node.placed.allow_multi_solid)
+            groups.setdefault(key, []).append(name)
+
+        items = []
+        for (shape, material_name, multi), names in groups.items():
+            part = self.nodes[names[0]].part
+            volume = part.mass_properties().volume
+            unit_mass = volume * (part.material or fallback).density_g_mm3
+            items.append(
+                BomItem(
+                    part_key=f"{shape}:{material_name}:{int(multi)}",
+                    part_name=part.name or names[0],
+                    quantity=len(names),
+                    instance_names=tuple(names),
+                    material=material_name,
+                    unit_volume_mm3=volume,
+                    unit_mass_g=unit_mass,
+                    total_mass_g=unit_mass * len(names),
+                    bbox_size_mm=part.bbox().size,
+                )
+            )
+        return BillOfMaterials(
+            self.name,
+            len(self.nodes),
+            len(items),
+            math.fsum(item.total_mass_g for item in items),
+            tuple(items),
+        )
+
     def bbox(self) -> BBox:
         if not self.nodes:
             raise ValueError("Empty assembly has no bounding box")
@@ -291,7 +368,11 @@ class Assembly:
 
     def export_step(self, path: str) -> None:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
-        current_context().kernel.export_step(parts, path)
+        colors = {k: n.color for k, n in self.nodes.items() if n.color is not None}
+        groups = {k: n.group for k, n in self.nodes.items() if n.group is not None}
+        current_context().kernel.export_step(
+            parts, path, colors=colors or None, groups=groups or None
+        )
 
     def verify_poses(
         self,

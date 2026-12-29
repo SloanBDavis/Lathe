@@ -45,7 +45,7 @@ def _limit_memory(mb):
     resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
 
-def _load(config, report, body_groups: dict[str, str] | None = None):
+def _load(config, report):
     path = Path(report.model_path)
     os.chdir(path.parent)
     sys.path.insert(0, str(path.parent))
@@ -68,16 +68,10 @@ def _load(config, report, body_groups: dict[str, str] | None = None):
     else:
         result = getattr(module, "RESULT", None)
     if isinstance(result, Part):
-        parts = {result.name or "part": result}
-    elif isinstance(result, Assembly) and result.nodes:
-        if body_groups is not None:
-            body_groups.update(
-                {name: node.group for name, node in result.nodes.items() if node.group}
-            )
-        parts = {name: node.placed for name, node in result.nodes.items()}
-    else:
+        return {result.name or "part": result}, cls
+    if not isinstance(result, Assembly) or not result.nodes:
         raise TypeError("build() or RESULT must provide a Part or nonempty Assembly")
-    return parts, cls
+    return result, cls
 
 
 def _prime_entities(kernel, parts: dict[str, Part]) -> None:
@@ -233,11 +227,14 @@ def _artifacts(
         report.artifacts["contact_sheet"] = sheet
 
 
-def _export(kernel, parts, output, verify):
+def _export(kernel, parts, output, verify, *, assembly=None):
     Path(output).parent.mkdir(parents=True, exist_ok=True)
-    kernel.export_step(
-        {n: (p.shape_id, mat4_identity()) for n, p in parts.items()}, output
-    )
+    if assembly is not None:
+        assembly.export_step(output)
+    else:
+        kernel.export_step(
+            {n: (p.shape_id, mat4_identity()) for n, p in parts.items()}, output
+        )
     result = {
         "ok": True,
         "output_path": output,
@@ -276,9 +273,16 @@ def _export(kernel, parts, output, verify):
 
 
 def _execute(ctx, config, report):
-    body_groups = {}
-    parts, cls = _load(config, report, body_groups)
+    model, cls = _load(config, report)
     action, args = config["action"], config["args"]
+    body_groups = {}
+    if isinstance(model, Assembly):
+        parts = {name: node.placed for name, node in model.nodes.items()}
+        body_groups = {
+            name: node.group for name, node in model.nodes.items() if node.group
+        }
+    else:
+        parts = model
     kernel = ctx.kernel
     if action in ("build", "sample"):
         _verify(ctx, parts, report)
@@ -303,8 +307,22 @@ def _execute(ctx, config, report):
         )
         report.artifacts["contact_sheet"] = sheet
         return None
-    if action == "export":
-        return _export(kernel, parts, **args)
+    if action in ("export", "bom"):
+        if isinstance(model, Assembly):
+            assembly = model
+        else:
+            ((name, part),) = parts.items()
+            assembly = Assembly(name).add(name, part)
+        if action == "export":
+            return _export(kernel, parts, assembly=assembly, **args)
+        bom = assembly.bom()
+        result = {
+            "bom": bom.to_dict(),
+            "mass_properties": asdict(assembly.mass_properties()),
+        }
+        if args.get("csv"):
+            result["csv"] = bom.to_csv()
+        return result
     if action == "inspect":
         _prime_entities(kernel, parts)
         shape = parts[args["body"]].shape_id

@@ -27,6 +27,7 @@ from cad.kernel.protocol import (
 )
 
 from .context import current_context
+from .materials import Material
 from .selectors import EdgeSelector, FaceSelector, SolidSelector, Z
 
 if TYPE_CHECKING:
@@ -77,6 +78,7 @@ class Part:
     name: str = ""
     color: Color | None = None
     allow_multi_solid: bool = False
+    material: Material | None = None
 
     @classmethod
     def _new(cls, op: str, shape: ShapeId) -> Part:
@@ -395,6 +397,20 @@ class Part:
 
     def bbox(self) -> BBox:
         return _kernel().bounding_box(self.shape_id)
+
+    def with_material(self, material: Material) -> Part:
+        """Return a copy with the material applied, preserving any existing color."""
+        color = material.color if self.color is None else self.color
+        return replace(self, material=material, color=color)
+
+    def mass_g(self, default_density_g_cm3: float = 1.0) -> float:
+        """Mass in grams, using the fallback density only for unassigned parts."""
+        density = (
+            self.material.density_g_mm3
+            if self.material
+            else default_density_g_cm3 * 1e-3
+        )
+        return self.mass_properties().volume * density
 
     def mass_properties(self) -> MassProperties:
         return _kernel().mass_properties(self.shape_id)

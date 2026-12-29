@@ -304,6 +304,60 @@ def _cmd_render(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_bom(args: argparse.Namespace) -> int:
+    from cad.runtime.sandbox import BuildOptions, _query
+
+    model = Path(args.model)
+    output = Path(args.output) if args.output else None
+    if output:
+        _check_output_path(model, output)
+    options = BuildOptions(
+        kernel=args.kernel,
+        params_override=_parse_params(args.param),
+        timeout_s=args.timeout if args.timeout is not None else BuildOptions.timeout_s,
+    )
+    result = _query(model, options, "bom", csv=args.format == "csv")
+    bom = result["bom"]
+    if args.format == "csv":
+        text = result["csv"]
+    elif args.format == "json":
+        text = (
+            json.dumps({**bom, "mass_properties": result["mass_properties"]}, indent=2)
+            + "\n"
+        )
+    else:
+        rows = [("Part", "Material", "Qty", "Unit (g)", "Total (g)")]
+        for item in bom["items"]:
+            rows.append(
+                (
+                    item["part_name"],
+                    item["material"],
+                    str(item["quantity"]),
+                    f"{item['unit_mass_g']:.6g}",
+                    f"{item['total_mass_g']:.6g}",
+                )
+            )
+        widths = [max(map(len, col)) for col in zip(*rows)]
+        lines = [bom["assembly_name"]]
+        for row in rows:
+            lines.append(
+                "  ".join(
+                    value.ljust(width) if i < 2 else value.rjust(width)
+                    for i, (value, width) in enumerate(zip(row, widths))
+                )
+            )
+        count = bom["total_parts"]
+        unit = "part" if count == 1 else "parts"
+        lines.append(f"{count} {unit}, {bom['total_mass_g']:.6g} g total")
+        text = "\n".join(lines) + "\n"
+    if output:
+        output.parent.mkdir(parents=True, exist_ok=True)
+        output.write_text(text, encoding="utf-8", newline="")
+    else:
+        sys.stdout.write(text)
+    return 0
+
+
 def _cmd_export_step(args: argparse.Namespace) -> int:
     model_raw = Path(args.model)
     output_raw = Path(args.output)
@@ -718,7 +772,14 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.set_defaults(func=_cmd_export_step)
 
-    for command in (p_build, p_inspect, p_measure, p_render, p_export):
+    p_bom = subparsers.add_parser("bom", help="Generate a bill of materials.")
+    p_bom.add_argument("model", help="Path to model.py script.")
+    p_bom.add_argument("--format", choices=("table", "json", "csv"), default="table")
+    p_bom.add_argument("--output", help="Write to this file instead of stdout.")
+    p_bom.add_argument("--kernel", default="occt", help="Kernel backend name.")
+    p_bom.set_defaults(func=_cmd_bom)
+
+    for command in (p_build, p_inspect, p_measure, p_render, p_export, p_bom):
         command.add_argument(
             "--timeout",
             type=float,
