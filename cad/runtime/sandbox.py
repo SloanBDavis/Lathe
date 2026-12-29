@@ -20,6 +20,7 @@ from .models import (
     CameraSpec,
     SectionPlaneSpec,
     SweepReport,
+    SweepSampleReport,
 )
 
 
@@ -69,10 +70,7 @@ def _invoke(
         "angular": options.angular_deflection,
         "render": options.render_views,
         "sweep": options.run_sweep,
-        "timeout": options.timeout_s,
     }
-    # Keep sweep workers in the build's process group and timeout budget.
-    leader = action != "sample"
     with TemporaryDirectory(dir=args.get("directory")) as tmp, TemporaryFile() as group:
         result = Path(tmp) / "result.json"
         try:
@@ -81,7 +79,7 @@ def _invoke(
                 input=json.dumps(config).encode(),
                 stdout=group,
                 stderr=subprocess.DEVNULL,
-                start_new_session=leader,
+                start_new_session=True,
                 cwd=Path(__file__).resolve().parents[2],
                 timeout=options.timeout_s,
                 check=False,
@@ -106,7 +104,7 @@ def _invoke(
             # run() reaps the leader. Also stop any surviving model children.
             group.seek(0)
             pid = group.readline().strip()
-            if leader and os.name == "posix" and pid.isdigit() and int(pid) > 1:
+            if os.name == "posix" and pid.isdigit() and int(pid) > 1:
                 with suppress(ProcessLookupError):
                     os.killpg(int(pid), signal.SIGKILL)
         if proc.returncode or not result.is_file():
@@ -120,6 +118,50 @@ def _invoke(
             return report, None
         data = json.loads(result.read_bytes())
         return BuildReport.model_validate(data["report"]), data["value"]
+
+
+def _run_sweep_samples(
+    path: Path,
+    source: str,
+    options: BuildOptions,
+    samples_spec: Sequence[Sequence[Any]],
+    directory: str,
+) -> SweepReport:
+    results = []
+    for label, params in samples_spec:
+        sample_opts = replace(
+            options,
+            params_override=params,
+            render_views=False,
+            run_sweep=False,
+        )
+        sample_report, _ = _invoke(
+            _report(path, sample_opts, ""),
+            source,
+            sample_opts,
+            "sample",
+            directory=directory,
+        )
+        results.append(
+            SweepSampleReport(
+                label=label,
+                params=params,
+                ok=sample_report.ok,
+                valid=bool(sample_report.bodies)
+                and all(b.valid and b.is_closed_manifold for b in sample_report.bodies),
+                total_volume=sum(b.volume for b in sample_report.bodies)
+                if sample_report.bodies
+                else None,
+                error="; ".join(
+                    f"{e.code}: {e.message}" if e.code else e.message
+                    for e in sample_report.errors
+                )
+                or None,
+            )
+        )
+    return SweepReport(
+        ran=bool(results), passed=all(r.ok for r in results), samples=results
+    )
 
 
 def build_model(
@@ -164,20 +206,60 @@ def build_model(
             return cached
 
     with TemporaryDirectory(dir=entry) as tmp:
-        report, _ = _invoke(
+        report, sweep_specs = _invoke(
             _report(path, opts, key), source, opts, "build", directory=tmp
         )
+        if opts.run_sweep and not report.errors:
+            report.sweep = _run_sweep_samples(
+                path, source, opts, sweep_specs or [], tmp
+            )
+            if not report.sweep.passed:
+                failed = ", ".join(s.label for s in report.sweep.samples if not s.ok)
+                report.errors.append(
+                    BuildStageError(stage=2, code="SWEEP_FAILED", message=failed)
+                )
+                report.ok = False
+            elif opts.render_views:
+                cs_opts = replace(opts, run_sweep=False)
+                cs_report, _ = _invoke(
+                    _report(path, cs_opts, key),
+                    source,
+                    cs_opts,
+                    "contact_sheet",
+                    directory=tmp,
+                )
+                if cs_report.errors:
+                    report.errors.extend(cs_report.errors)
+                    report.ok = False
+                else:
+                    if "contact_sheet" in cs_report.artifacts:
+                        report.artifacts["contact_sheet"] = cs_report.artifacts[
+                            "contact_sheet"
+                        ]
+                    report.stage_reached = 3
         # Publish only complete files, with the report last.
         for name, relative in report.artifacts.items():
             dest = entry / relative
             dest.parent.mkdir(parents=True, exist_ok=True)
             (Path(tmp) / relative).replace(dest)
             report.artifacts[name] = str(dest)
-        report.artifacts["build_report"] = str(entry / "build_report.json")
         report.build_time_ms = (time.monotonic() - start) * 1000
-        pending = Path(tmp) / "build_report.json"
-        pending.write_text(report.model_dump_json(), encoding="utf-8")
-        pending.replace(entry / "build_report.json")
+        existing = cache.load_report(key) if not opts.render_views else None
+        preserve_rendered = (
+            existing is not None
+            and existing.ok
+            and existing.content_hash == key
+            and existing.model_path == str(path)
+            and all(
+                k in existing.artifacts and Path(existing.artifacts[k]).is_file()
+                for k in ("glb", "pick_map", "contact_sheet")
+            )
+        )
+        if not preserve_rendered:
+            report.artifacts["build_report"] = str(entry / "build_report.json")
+            pending = Path(tmp) / "build_report.json"
+            pending.write_text(report.model_dump_json(), encoding="utf-8")
+            pending.replace(entry / "build_report.json")
     return report
 
 

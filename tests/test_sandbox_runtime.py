@@ -1,11 +1,14 @@
 import os
 import time
+from pathlib import Path
 from textwrap import dedent
 
+import numpy as np
 import pytest
 from PIL import Image
 
 from cad.runtime import BuildOptions, build_model
+from cad.runtime._worker import _export
 from cad.runtime.models import (
     BuildReport,
     BuildStageError,
@@ -18,6 +21,7 @@ from cad.runtime.sandbox import (
     inspect_model_entities,
     measure_model,
     render_model_custom_view,
+    run_sweep,
 )
 
 PARAMETRIC = """\
@@ -210,3 +214,163 @@ def test_holes_inspection_and_view(tmp_path):
     )
     with Image.open(output) as image:
         image.verify()
+
+
+def test_multibody_entity_ids_and_isolated_highlight(tmp_path):
+    path = model(
+        tmp_path,
+        """
+        from cad.dsl import Part, Assembly
+        b1 = Part.box(10, 10, 10)
+        b2 = Part.box(10, 10, 10).translate(20, 0, 0)
+        RESULT = Assembly().add("b1", b1).add("b2", b2)
+        """,
+    )
+    report = build_model(path, BuildOptions(kernel="occt", render_views=False))
+    assert report.ok, report.errors
+    picks = PickMap.model_validate_json(Path(report.artifacts["pick_map"]).read_bytes())
+    pm_face_ids = [f.id for f in picks.bodies[1].faces]
+    pm_edge_ids = [e.id for e in picks.bodies[1].edges]
+    assert pm_face_ids == [
+        f["id"] for f in inspect_model_entities(path, "b2", kind="face")
+    ]
+    assert pm_edge_ids == [
+        e["id"] for e in inspect_model_entities(path, "b2", kind="edge")
+    ]
+
+    output = tmp_path / "highlight.png"
+    render_model_custom_view(
+        path,
+        output,
+        CameraSpec(preset="iso"),
+        highlight_entities=[("b2", pm_edge_ids[0])],
+        bodies=["b2"],
+    )
+    arr = np.array(Image.open(output))
+    accent = int(
+        np.sum((arr[:, :, 0] > 230) & (arr[:, :, 1] < 140) & (arr[:, :, 2] < 60))
+    )
+    assert accent > 0
+
+
+def test_sweep_hanging_sample_stage2_timeout_and_cleanup(tmp_path):
+    path = model(
+        tmp_path,
+        """
+        import subprocess, sys
+        from cad.dsl import Param, Params, Part
+        class PARAMS(Params):
+            width = Param(10, min=5, max=15)
+        def build(p):
+            if p.width == 15:
+                subprocess.Popen([
+                    sys.executable, "-c",
+                    "import time, pathlib; time.sleep(2); pathlib.Path('leaked_sweep').touch()"
+                ])
+                while True:
+                    pass
+            return Part.box(p.width, 4, 3)
+        """,
+    )
+    report = build_model(
+        path,
+        BuildOptions(
+            kernel="manifold", run_sweep=True, render_views=True, timeout_s=2.0
+        ),
+    )
+    assert not report.ok and report.stage_reached == 2
+    assert report.sweep is not None and report.sweep.ran and not report.sweep.passed
+    assert report.errors[0].stage == 2 and report.errors[0].code == "SWEEP_FAILED"
+    assert "contact_sheet" not in report.artifacts
+    low, high = report.sweep.samples
+    assert low.ok and low.valid
+    assert not high.ok and high.error and "TIMEOUT" in high.error
+    time.sleep(2.2)
+    assert not (tmp_path / "leaked_sweep").exists()
+
+
+def test_sweep_passing_renders_contact_sheet(tmp_path):
+    path = model(tmp_path, PARAMETRIC)
+    report = build_model(
+        path, BuildOptions(kernel="manifold", run_sweep=True, render_views=True)
+    )
+    assert report.ok and report.stage_reached == 3, report.errors
+    assert report.sweep is not None and report.sweep.ran and report.sweep.passed
+    assert "contact_sheet" in report.artifacts
+    with Image.open(report.artifacts["contact_sheet"]) as image:
+        image.verify()
+
+
+def test_run_sweep_preserves_cached_contact_sheet(tmp_path):
+    path = model(
+        tmp_path,
+        """
+        from pathlib import Path
+        from cad.dsl import Param, Params, Part
+        with Path("runs.log").open("a") as f:
+            f.write("run\\n")
+        class PARAMS(Params):
+            width = Param(10, min=5, max=15)
+        def build(p):
+            return Part.box(p.width, 4, 3)
+        """,
+    )
+    r1 = build_model(path, BuildOptions(render_views=True))
+    assert r1.ok and "contact_sheet" in r1.artifacts
+    sweep = run_sweep(path)
+    assert sweep.ran and sweep.passed
+    runs_after_sweep = len((tmp_path / "runs.log").read_text().splitlines())
+    r2 = build_model(path, BuildOptions(render_views=True))
+    assert r2.ok and "contact_sheet" in r2.artifacts
+    assert len((tmp_path / "runs.log").read_text().splitlines()) == runs_after_sweep
+
+
+def test_stage1_empty_void_body_clean_error(tmp_path):
+    path = model(
+        tmp_path,
+        """
+        from OCP.TopoDS import TopoDS_Compound
+        from OCP.BRep import BRep_Builder
+        from cad.dsl import Assembly, Part
+        from cad.dsl.context import current_context
+        p = Part.box(10, 10, 10)
+        comp = TopoDS_Compound()
+        BRep_Builder().MakeCompound(comp)
+        current_context().kernel._shapes[p.shape_id] = comp
+        good = Part.box(5, 5, 5)
+        RESULT = Assembly().add("empty", p).add("good", good)
+        """,
+    )
+    report = build_model(path, BuildOptions(kernel="occt", render_views=False))
+    assert not report.ok and report.stage_reached == 1
+    assert [e.code for e in report.errors] == ["NON_MANIFOLD"]
+    assert len(report.bodies) == 2
+    assert report.bodies[0].name == "empty" and not report.bodies[0].valid
+    assert report.bodies[0].volume == 0.0
+    assert report.bodies[1].name == "good" and report.bodies[1].valid
+    assert report.bodies[1].volume == pytest.approx(125.0)
+
+
+def test_export_verify_zero_volume_guard(tmp_path):
+    from types import SimpleNamespace
+
+    class _ZeroKernel:
+        def export_step(self, parts, output):
+            Path(output).write_text("ISO-10303-21;")
+
+        def import_step(self, output):
+            return {"empty": 2}
+
+        def mass_properties(self, shape_id):
+            return SimpleNamespace(volume=0.0)
+
+        def validate(self, shape_id):
+            return SimpleNamespace(valid=True, is_closed_manifold=True)
+
+    part = SimpleNamespace(shape_id=1)
+    result = _export(
+        _ZeroKernel(), {"empty": part}, str(tmp_path / "empty.step"), verify=True
+    )
+    assert not result["ok"]
+    assert not result["roundtrip_valid"]
+    assert result["volume_drift_pct"] == 0.0

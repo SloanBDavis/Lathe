@@ -29,10 +29,7 @@ from .models import (
     CameraSpec,
     InterferenceReport,
     SectionPlaneSpec,
-    SweepReport,
-    SweepSampleReport,
 )
-from .sandbox import BuildOptions, _invoke, _report
 
 
 def _limit_memory(mb):
@@ -77,6 +74,12 @@ def _load(config, report):
     return parts, cls
 
 
+def _prime_entities(kernel, parts: dict[str, Part]) -> None:
+    for part in parts.values():
+        kernel.entities(part.shape_id, "face")
+        kernel.entities(part.shape_id, "edge")
+
+
 def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
     kernel = ctx.kernel
     report.stage_reached = 1
@@ -95,7 +98,43 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
     if not report.errors:
         report.stage_reached = 2
     for name, shape in shapes.items():
-        faces = kernel.entities(shape, "face")
+        check = checks[name]
+        invalid = (
+            not check.valid or not check.is_closed_manifold or check.solid_count < 1
+        )
+        try:
+            faces = kernel.entities(shape, "face")
+        except KernelError:
+            if not invalid:
+                raise
+            faces = []
+        try:
+            edges = kernel.entities(shape, "edge")
+        except KernelError:
+            if not invalid:
+                raise
+            edges = []
+        try:
+            bbox = asdict(kernel.bounding_box(shape))
+        except KernelError:
+            if not invalid:
+                raise
+            bbox = {"min_pt": (0.0, 0.0, 0.0), "max_pt": (0.0, 0.0, 0.0)}
+        try:
+            mass = asdict(kernel.mass_properties(shape))
+        except KernelError:
+            if not invalid:
+                raise
+            mass = {
+                "volume": 0.0,
+                "surface_area": 0.0,
+                "center_of_mass": (0.0, 0.0, 0.0),
+                "inertia_tensor": (
+                    (0.0, 0.0, 0.0),
+                    (0.0, 0.0, 0.0),
+                    (0.0, 0.0, 0.0),
+                ),
+            }
         holes = [
             {
                 "radius": f.radius,
@@ -109,11 +148,11 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
         report.bodies.append(
             BodyReport(
                 name=name,
-                **asdict(checks[name]),
-                bbox=asdict(kernel.bounding_box(shape)),
-                **asdict(kernel.mass_properties(shape)),
+                **asdict(check),
+                bbox=bbox,
+                **mass,
                 face_count=len(faces),
-                edge_count=len(kernel.entities(shape, "edge")),
+                edge_count=len(edges),
                 hole_summary=holes,
             )
         )
@@ -138,41 +177,6 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
             )
 
 
-def _samples(config, base: BuildReport, samples) -> SweepReport:
-    results = []
-    for label, params in samples:
-        opts = BuildOptions(
-            kernel=base.kernel,
-            params_override=params,
-            render_views=False,
-            memory_limit_mb=config["memory_limit_mb"],
-            timeout_s=config["timeout"],
-        )
-        report, _ = _invoke(
-            _report(Path(base.model_path), opts, ""),
-            config["source"],
-            opts,
-            "sample",
-            directory=config["args"]["directory"],
-        )
-        results.append(
-            SweepSampleReport(
-                label=label,
-                params=params,
-                ok=report.ok,
-                valid=bool(report.bodies)
-                and all(b.valid and b.is_closed_manifold for b in report.bodies),
-                total_volume=sum(b.volume for b in report.bodies)
-                if report.bodies
-                else None,
-                error="; ".join(e.message for e in report.errors) or None,
-            )
-        )
-    return SweepReport(
-        ran=bool(results), passed=all(r.ok for r in results), samples=results
-    )
-
-
 def _meshes(kernel, parts, config):
     return [
         (
@@ -184,7 +188,7 @@ def _meshes(kernel, parts, config):
     ]
 
 
-def _artifacts(ctx, parts, config, report):
+def _artifacts(ctx, parts, config, report, *, render: bool | None = None):
     directory = Path(config["args"]["directory"])
     meshes = _meshes(ctx.kernel, parts, config)
     write_glb(meshes, directory / "model.glb")
@@ -197,7 +201,7 @@ def _artifacts(ctx, parts, config, report):
         directory / "pick_map.json",
     )
     report.artifacts.update(glb="model.glb", pick_map="pick_map.json")
-    if config["render"]:
+    if config["render"] if render is None else render:
         report.stage_reached = 3
         from .renderer import render_contact_sheet
 
@@ -224,10 +228,14 @@ def _export(kernel, parts, output, verify):
         imported = kernel.import_step(output)
         before = sum(kernel.mass_properties(p.shape_id).volume for p in parts.values())
         after = sum(kernel.mass_properties(s).volume for s in imported.values())
-        drift = 100 * abs(after - before) / before
+        if before <= 0:
+            drift = 0.0 if after == 0 else float("inf")
+        else:
+            drift = 100 * abs(after - before) / before
         checks = [kernel.validate(s) for s in imported.values()]
         valid = (
-            len(imported) == len(parts)
+            before > 0
+            and len(imported) == len(parts)
             and drift < 0.5
             and all(c.valid and c.is_closed_manifold for c in checks)
         )
@@ -248,20 +256,26 @@ def _execute(ctx, config, report):
         _verify(ctx, parts, report)
         if action == "build" and not report.errors:
             if config["sweep"]:
-                report.sweep = _samples(config, report, cls.sweep_samples())
-                if not report.sweep.passed:
-                    failed = ", ".join(
-                        s.label for s in report.sweep.samples if not s.ok
-                    )
-                    report.errors.append(
-                        BuildStageError(stage=2, code="SWEEP_FAILED", message=failed)
-                    )
-                    return None
+                _artifacts(ctx, parts, config, report, render=False)
+                return [[label, params] for label, params in cls.sweep_samples()]
             _artifacts(ctx, parts, config, report)
+        return None
+    if action == "contact_sheet":
+        from .renderer import render_contact_sheet
+
+        directory = Path(args["directory"])
+        meshes = _meshes(kernel, parts, config)
+        report.stage_reached = 3
+        sheet = "views/contact_sheet.png"
+        render_contact_sheet(
+            meshes, directory / sheet, title=Path(report.model_path).name
+        )
+        report.artifacts["contact_sheet"] = sheet
         return None
     if action == "export":
         return _export(kernel, parts, **args)
     if action == "inspect":
+        _prime_entities(kernel, parts)
         shape = parts[args["body"]].shape_id
         provenance = ctx.face_provenance(shape) if args["kind"] == "face" else {}
         return [
@@ -283,6 +297,7 @@ def _execute(ctx, config, report):
     if action == "render":
         from .renderer import render_custom_view
 
+        _prime_entities(kernel, parts)
         selection = {n: parts[n] for n in args["bodies"]} if args["bodies"] else parts
         render_custom_view(
             _meshes(kernel, selection, config),
