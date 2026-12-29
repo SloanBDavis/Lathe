@@ -22,6 +22,7 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | T014 | Unified CLI Entrypoint & End-to-End Integration Suite | todo | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
 | F001 | Fix `OcctKernel` Face Orientation Collisions, Outward Shell, Validation & XCAF Instance Names | done | T002 | [F001-occt-kernel-correctness-fixes.md](F001-occt-kernel-correctness-fixes.md) |
 | F002 | Fix `ManifoldKernel` Hole Winding, 3D Loft Alignment, Boolean Cylinder Classification, Non-Orthogonal Draft & Axis-Crossing Revolve | done | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
+| F003 | Fix Sandbox Runtime Entity ID Consistency, Per-Sample Sweep Isolation, Stage 1 Error Handling & Cache Preservation | todo | T007 | [F003-sandbox-runtime-correctness-fixes.md](F003-sandbox-runtime-correctness-fixes.md) |
 
 ## Dependency Graph & Parallel Waves
 
