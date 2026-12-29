@@ -786,6 +786,27 @@ def test_suggested_custom_view_path_validation_with_render_spy(
         )
     assert render_calls == []
 
+    # Hard-linked cache PNG sharing file identity with model.py is rejected before rendering
+    original_model_bytes = model_file.read_bytes()
+    dest = cache_dir / "critic_closeup.png"
+    dest.hardlink_to(model_file)
+    assert dest.samefile(model_file)
+    with pytest.raises(ValueError):
+        _invoke_suggested_custom_view(
+            toolset,
+            "model.py",
+            {
+                "camera": {"preset": "iso", "zoom": 1.5},
+                "output_path": ".cad-cache/critic_closeup.png",
+            },
+            iteration=1,
+        )
+    assert render_calls == []
+    assert model_file.read_bytes() == original_model_bytes
+
+    # Unlinking the alias allows the same name for a new PNG and an independent existing PNG
+    dest.unlink()
+
     # Safe names inside .cad-cache/ are preserved and forwarded to render_custom_view
     res_named = _invoke_suggested_custom_view(
         toolset,
@@ -797,6 +818,19 @@ def test_suggested_custom_view_path_validation_with_render_spy(
         iteration=1,
     )
     assert res_named is not None and res_named["ok"] is True
+
+    dest.write_bytes(b"\x89PNG\r\n\x1a\n")
+    assert not dest.samefile(model_file)
+    res_existing = _invoke_suggested_custom_view(
+        toolset,
+        "model.py",
+        {
+            "camera": {"preset": "iso", "zoom": 1.5},
+            "output_path": ".cad-cache/critic_closeup.png",
+        },
+        iteration=1,
+    )
+    assert res_existing is not None and res_existing["ok"] is True
 
     res_nested = _invoke_suggested_custom_view(
         toolset,
@@ -819,9 +853,11 @@ def test_suggested_custom_view_path_validation_with_render_spy(
 
     assert [c["output_path"] for c in render_calls] == [
         ".cad-cache/critic_closeup.png",
+        ".cad-cache/critic_closeup.png",
         ".cad-cache/views/detail.png",
         ".cad-cache/custom_view_iter_3.png",
     ]
+    assert model_file.read_bytes() == original_model_bytes
 
     # End-to-end inside AgentLoop: unsafe VLM output_path is rejected without rendering
     render_calls.clear()

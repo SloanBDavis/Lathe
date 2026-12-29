@@ -437,6 +437,20 @@ def _validate_custom_view_output_path(
             raise ValueError(
                 f"Custom view output_path collides with model path: {candidate_str!r}"
             )
+        try:
+            same_as_model = resolved_dest.samefile(model_resolved)
+        except FileNotFoundError:
+            same_as_model = False
+        except OSError as exc:
+            raise ValueError(
+                f"Cannot verify file identity for custom view output_path "
+                f"{candidate_str!r}: {exc}"
+            ) from exc
+        if same_as_model:
+            raise ValueError(
+                "Custom view output_path shares file identity with model path: "
+                f"{candidate_str!r}"
+            )
 
     return resolved_dest.relative_to(ws_root).as_posix()
 
