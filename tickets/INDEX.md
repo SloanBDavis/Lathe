@@ -20,6 +20,8 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | T012 | Eval Corpus: Tier 3 & Tier 4 Assemblies, Revisions & STEP (9 Cases) | todo | T005, T007 | [T012-eval-corpus-tier3-and-tier4.md](T012-eval-corpus-tier3-and-tier4.md) |
 | T013 | Eval Runner, Scorecard & Head-to-Head Kernel Comparison | todo | T003, T007, T009, T011, T012 | [T013-eval-runner-and-kernel-comparison.md](T013-eval-runner-and-kernel-comparison.md) |
 | T014 | Unified CLI Entrypoint & End-to-End Integration Suite | todo | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
+| F001 | Fix `OcctKernel` Face Orientation Collisions, Outward Shell, Validation & XCAF Instance Names | todo | T002 | [F001-occt-kernel-correctness-fixes.md](F001-occt-kernel-correctness-fixes.md) |
+| F002 | Fix `ManifoldKernel` Hole Winding, 3D Loft Alignment, Boolean Cylinder Classification, Non-Orthogonal Draft & Axis-Crossing Revolve | todo | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
 
 ## Dependency Graph & Parallel Waves
 
