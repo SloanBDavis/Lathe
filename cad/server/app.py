@@ -7,6 +7,7 @@ import asyncio
 import logging
 import math
 import os
+import stat
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -89,6 +90,80 @@ def _extract_pattern_names(pattern: ast.pattern) -> set[str]:
     return names
 
 
+def _expr_has_named_binding(node: ast.AST | None, target_name: str) -> bool:
+    """Return True if an expression binds target_name via NamedExpr in the current scope."""
+    if node is None:
+        return False
+    if isinstance(node, ast.NamedExpr):
+        if node.target.id == target_name:
+            return True
+        return _expr_has_named_binding(node.value, target_name)
+    if isinstance(node, ast.Lambda):
+        # Lambda defaults evaluate in the enclosing scope; its body is a nested scope.
+        return any(
+            _expr_has_named_binding(default, target_name)
+            for default in (*node.args.defaults, *node.args.kw_defaults)
+        )
+    return any(
+        _expr_has_named_binding(child, target_name)
+        for child in ast.iter_child_nodes(node)
+    )
+
+
+def _stmt_expr_nodes(stmt: ast.stmt) -> list[ast.AST]:
+    """Return expression subtrees evaluated in the statement's own scope."""
+    if isinstance(stmt, ast.ClassDef):
+        return [
+            *stmt.decorator_list,
+            *stmt.bases,
+            *(kw.value for kw in stmt.keywords),
+        ]
+    if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef)):
+        nodes: list[ast.AST] = [*stmt.decorator_list, stmt.args]
+        if stmt.returns is not None:
+            nodes.append(stmt.returns)
+        return nodes
+    if isinstance(stmt, ast.Assign):
+        return [*stmt.targets, stmt.value]
+    if isinstance(stmt, ast.AnnAssign):
+        nodes = [stmt.target, stmt.annotation]
+        if stmt.value is not None:
+            nodes.append(stmt.value)
+        return nodes
+    if isinstance(stmt, ast.AugAssign):
+        return [stmt.target, stmt.value]
+    if isinstance(stmt, ast.Delete):
+        return list(stmt.targets)
+    if isinstance(stmt, ast.Expr):
+        return [stmt.value]
+    if isinstance(stmt, ast.Return):
+        return [stmt.value] if stmt.value is not None else []
+    if isinstance(stmt, ast.Raise):
+        return [n for n in (stmt.exc, stmt.cause) if n is not None]
+    if isinstance(stmt, ast.Assert):
+        return [n for n in (stmt.test, stmt.msg) if n is not None]
+    if isinstance(stmt, (ast.If, ast.While)):
+        return [stmt.test]
+    if isinstance(stmt, (ast.For, ast.AsyncFor)):
+        return [stmt.target, stmt.iter]
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        nodes = []
+        for item in stmt.items:
+            nodes.append(item.context_expr)
+            if item.optional_vars is not None:
+                nodes.append(item.optional_vars)
+        return nodes
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        return [h.type for h in stmt.handlers if h.type is not None]
+    if isinstance(stmt, ast.Match):
+        nodes = [stmt.subject]
+        for case in stmt.cases:
+            if case.guard is not None:
+                nodes.append(case.guard)
+        return nodes
+    return []
+
+
 def _collect_scope_bindings(
     stmts: list[ast.stmt],
     target_name: str,
@@ -98,8 +173,16 @@ def _collect_scope_bindings(
     """Collect statements binding or deleting target_name in one lexical scope."""
     found: list[tuple[ast.stmt, bool]] = []
     for stmt in stmts:
+        if any(
+            _expr_has_named_binding(expr, target_name)
+            for expr in _stmt_expr_nodes(stmt)
+        ):
+            found.append((stmt, False))
         if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
             if stmt.name == target_name:
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, ast.TypeAlias):
+            if isinstance(stmt.name, ast.Name) and stmt.name.id == target_name:
                 found.append((stmt, is_direct))
         elif isinstance(stmt, ast.Assign):
             if any(target_name in _extract_target_names(t) for t in stmt.targets):
@@ -569,7 +652,6 @@ class ServerState:
             }
 
     def _resolve_export_path(self, output_path: str | None) -> Path:
-        workspace = self.model_path.parent.resolve()
         if output_path is None:
             raw_path = Path(f"{self.model_path.stem}.step")
         else:
@@ -580,6 +662,7 @@ class ServerState:
             raw_path = Path(output_path)
 
         try:
+            workspace = self.model_path.parent.resolve()
             if not raw_path.is_absolute():
                 cur = workspace
                 for part in raw_path.parts:
@@ -605,8 +688,34 @@ class ServerState:
             )
         if resolved.suffix.lower() not in {".step", ".stp"}:
             raise ValueError("STEP export destination must end with .step or .stp")
-        if resolved.exists() and resolved.is_dir():
-            raise ValueError("STEP export destination cannot be a directory")
+
+        try:
+            dest_stat = resolved.lstat()
+        except FileNotFoundError:
+            return resolved
+        except OSError as exc:
+            raise ValueError(
+                f"Cannot inspect STEP export destination: {exc}"
+            ) from exc
+
+        if not stat.S_ISREG(dest_stat.st_mode):
+            raise ValueError("STEP export destination must be a regular file")
+        if dest_stat.st_nlink > 1:
+            raise ValueError(
+                "STEP export destination cannot overwrite a hard-linked file"
+            )
+
+        try:
+            model_stat = self.model_path.stat()
+        except FileNotFoundError:
+            model_stat = None
+        except OSError as exc:
+            raise ValueError(f"Cannot inspect model source: {exc}") from exc
+
+        if model_stat is not None and os.path.samestat(dest_stat, model_stat):
+            raise ValueError(
+                "STEP export destination cannot overwrite the model source"
+            )
         return resolved
 
     async def export_step(self, output_path: str | None = None) -> dict[str, Any]:

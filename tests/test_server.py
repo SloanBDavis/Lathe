@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 from typing import Any
 
@@ -693,3 +694,223 @@ def test_export_step_rejects_unsafe_destinations_and_roundtrips_nested_export(
         assert stp_path == (workspace / "exports/v2/nested_box.stp").resolve()
         assert stp_path.is_file()
         assert stp_path.read_bytes().startswith(b"ISO-10303-21")
+
+
+def test_export_step_rejects_hard_links_non_regular_and_inspection_errors(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+
+    model_file = workspace / "model.py"
+    model_file.write_text(BOX_MODEL, encoding="utf-8")
+    model_bytes = model_file.read_bytes()
+
+    outside_sentinel = outside / "outside_sentinel.step"
+    outside_sentinel.write_bytes(b"OUTSIDE_HARDLINK_SENTINEL")
+    outside_bytes = outside_sentinel.read_bytes()
+
+    default_alias = workspace / "model.step"
+    default_alias.hardlink_to(model_file)
+    assert default_alias.samefile(model_file)
+
+    explicit_alias = workspace / "explicit_model.step"
+    explicit_alias.hardlink_to(model_file)
+    assert explicit_alias.samefile(model_file)
+
+    outside_alias = workspace / "outside_alias.step"
+    outside_alias.hardlink_to(outside_sentinel)
+    assert outside_alias.samefile(outside_sentinel)
+
+    dir_target = workspace / "dir_target.step"
+    dir_target.mkdir()
+
+    fifo_target = workspace / "pipe_target.step"
+    has_fifo = hasattr(os, "mkfifo")
+    if has_fifo:
+        os.mkfifo(fifo_target)
+
+    blocker_file = workspace / "blocker.step"
+    blocker_file.write_bytes(b"INDEPENDENT_STEP_PLACEHOLDER")
+
+    app = create_app(model_file, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        # Default model.step hard-linked to model.py must be rejected
+        assert client.post("/api/export-step", json={}).status_code == 400
+        # Explicit STEP output hard-linked to model.py must be rejected
+        assert (
+            client.post(
+                "/api/export-step", json={"output_path": "explicit_model.step"}
+            ).status_code
+            == 400
+        )
+        # Explicit STEP output hard-linked to an outside sentinel must be rejected
+        assert (
+            client.post(
+                "/api/export-step", json={"output_path": "outside_alias.step"}
+            ).status_code
+            == 400
+        )
+        # Non-regular files and file inspection errors must return HTTP 400
+        assert (
+            client.post(
+                "/api/export-step", json={"output_path": "dir_target.step"}
+            ).status_code
+            == 400
+        )
+        if has_fifo:
+            assert (
+                client.post(
+                    "/api/export-step", json={"output_path": "pipe_target.step"}
+                ).status_code
+                == 400
+            )
+        assert (
+            client.post(
+                "/api/export-step", json={"output_path": "blocker.step/nested.step"}
+            ).status_code
+            == 400
+        )
+
+        assert model_file.read_bytes() == model_bytes
+        assert outside_sentinel.read_bytes() == outside_bytes
+        assert blocker_file.read_bytes() == b"INDEPENDENT_STEP_PLACEHOLDER"
+
+        # Existing independent regular .step file can still be overwritten
+        overwrite_resp = client.post(
+            "/api/export-step", json={"output_path": "blocker.step"}
+        )
+        assert overwrite_resp.status_code == 200
+        overwrite_payload = overwrite_resp.json()
+        assert overwrite_payload["ok"] is True
+        assert overwrite_payload["roundtrip_valid"] is True
+        assert blocker_file.read_bytes().startswith(b"ISO-10303-21")
+
+        # Unlink the hard-linked aliases and verify independent exports round-trip
+        default_alias.unlink()
+        explicit_alias.unlink()
+        outside_alias.unlink()
+
+        for payload_in, expected_path in (
+            ({}, default_alias),
+            ({"output_path": "explicit_model.step"}, explicit_alias),
+            ({"output_path": "outside_alias.step"}, outside_alias),
+        ):
+            resp = client.post("/api/export-step", json=payload_in)
+            assert resp.status_code == 200
+            data = resp.json()
+            assert data["ok"] is True
+            assert data["roundtrip_valid"] is True
+            assert Path(data["path"]) == expected_path.resolve()
+            assert expected_path.is_file()
+            assert expected_path.read_bytes().startswith(b"ISO-10303-21")
+            assert not expected_path.samefile(model_file)
+            assert not expected_path.samefile(outside_sentinel)
+
+        assert model_file.read_bytes() == model_bytes
+        assert outside_sentinel.read_bytes() == outside_bytes
+
+
+def test_commit_params_rejects_named_expr_shadowing_and_rebinding(
+    tmp_path: Path,
+) -> None:
+    width_line = (
+        '    width = Param(10.0, min=5.0, max=40.0, unit="mm")'
+        "  # X dimension (mm³ check)\n"
+    )
+    assert width_line in BOX_MODEL
+    shadowed_source = BOX_MODEL.replace(
+        width_line,
+        f"{width_line}    (width := Param(12.0))\n",
+        1,
+    )
+    model_path = tmp_path / "model.py"
+    model_path.write_text(shadowed_source, encoding="utf-8")
+
+    app = create_app(model_path, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        initial_state = client.get("/api/state").json()
+        assert initial_state["report"]["ok"] is True
+        assert initial_state["report"]["bodies"][0]["volume"] == pytest.approx(
+            1200.0, rel=1e-4
+        )
+
+        preview_resp = client.post("/api/params", json={"params": {"width": 15.0}})
+        assert preview_resp.status_code == 200
+        preview_report = preview_resp.json()
+        assert preview_report["ok"] is True
+        assert preview_report["bodies"][0]["volume"] == pytest.approx(
+            1500.0, rel=1e-4
+        )
+        assert client.get("/api/state").json()["dirty_params"] is True
+
+        commit_resp = client.post("/api/params/commit", json={})
+        assert commit_resp.status_code == 400
+        assert model_path.read_text(encoding="utf-8") == shadowed_source
+        assert app.state.server.params_override == {"width": 15.0}
+        state_after = client.get("/api/state").json()
+        assert state_after["dirty_params"] is True
+        assert state_after["report"]["bodies"][0]["volume"] == pytest.approx(
+            1500.0, rel=1e-4
+        )
+
+    # Module-level (PARAMS := Other) after a direct declaration must be rejected
+    rebound_params_source = """\
+from cad.dsl import Param, Params
+
+
+class Other(Params):
+    width = Param(12.0)
+
+
+class PARAMS(Params):
+    width = Param(10.0)
+
+
+(PARAMS := Other)
+"""
+    with pytest.raises(ValueError, match="Ambiguous PARAMS"):
+        commit_params_to_source(rebound_params_source, {"width": 15.0})
+
+    # Rebinding a PARAMS alias via NamedExpr must also be rejected
+    rebound_alias_source = """\
+from cad.dsl import Param, Params
+
+
+class Active(Params):
+    width = Param(10.0)
+
+
+class Other(Params):
+    width = Param(12.0)
+
+
+PARAMS = Active
+(Active := Other)
+"""
+    with pytest.raises(ValueError, match="Ambiguous PARAMS"):
+        commit_params_to_source(rebound_alias_source, {"width": 15.0})
+
+    # Nested function / lambda local NamedExpr bindings stay separate from enclosing scopes
+    nested_locals_source = """\
+from cad.dsl import Param, Params
+
+
+class PARAMS(Params):
+    width = Param(10.0)
+    helper_lambda = lambda: (width := 999.0)
+
+    def helper_method(self):
+        return (width := 888.0)
+
+
+def module_helper():
+    (PARAMS := object)
+    return (width := 777.0)
+"""
+    updated = commit_params_to_source(nested_locals_source, {"width": 15.0})
+    assert "    width = Param(15.0)\n" in updated
+    assert "helper_lambda = lambda: (width := 999.0)" in updated
+    assert "(PARAMS := object)" in updated
