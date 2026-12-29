@@ -1,0 +1,13 @@
+checks:
+- id: mesh
+  question: Do the sun, three planets and internal ring gear mesh at the correct center distance?
+  required: true
+- id: carrier
+  question: Are the three planets carried on a carrier connected to the output shaft?
+  required: true
+- id: housing
+  question: Does a two-piece bolted housing enclose the gear train?
+  required: true
+- id: bolts
+  question: Are six bolt holes visible on the housing flange bolt circle?
+  required: true

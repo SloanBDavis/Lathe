@@ -1,0 +1,14 @@
+id: t3_planetary_gearbox
+tier: 3
+title: Four-to-one planetary reducer
+tags:
+- assembly
+- gears
+- planetary
+- revision
+held_out_sweeps: []
+revision:
+  prompt: revision_prompt.md
+  golden_model: golden_model_5to1.py
+  expected_ratio: 5
+  max_diff_lines: 80
