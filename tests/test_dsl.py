@@ -22,6 +22,8 @@ from cad.dsl import (
     expect_no_interference,
     expect_volume,
     feature,
+    mat4_rotate_axis,
+    mat4_rotate_axis_deg,
 )
 from cad.kernel.occt import OcctKernel
 
@@ -256,3 +258,98 @@ def test_model_source_through_helper(ctx):
         script = compile("\n\nmake_part()", "model.py", "eval")
         part = eval(script, {"make_part": make_part})
         assert set(model.face_provenance(part.shape_id).values()) == {"model.py:3"}
+
+
+def test_multi_solid_options(ctx):
+    box = Part.box(1, 1, 1)
+    pair = box | box.translate(3, 0, 0)
+    assert not pair.validate().valid
+    assert pair.validate(allow_multi_solid=True).valid
+    allowed = pair.as_multi_solid().translate(2, 0, 0)
+    assert allowed.validate().valid
+    assert not allowed.validate(allow_multi_solid=False).valid
+    assert not allowed.as_multi_solid(False).allow_multi_solid
+    asm = Assembly().add("a", pair, allow_multi_solid=True)
+    asm.add_instance("b", pair, (10, 0, 0), allow_multi_solid=True)
+    asm.add("c", allowed)
+    assert all(node.placed.validate().valid for node in asm.nodes.values())
+    assert all(ctx.named_parts[n].allow_multi_solid for n in asm.nodes)
+    assert not pair.allow_multi_solid
+
+
+@pytest.mark.parametrize("backend", ["occt", "manifold"])
+def test_loft_holes(backend):
+    from cad.kernel import get_kernel
+
+    kernel = get_kernel(backend)
+    try:
+        with build_context(kernel):
+            sections = [
+                Sketch(Plane.xy(z))
+                .rect(12, 12)
+                .rect_hole(2, 2, (-3, 0))
+                .rect_hole(3, 3, (3, 0))
+                for z in (0, 10)
+            ]
+            loft = Part.loft(sections, ruled=True)
+            assert loft.validate().valid
+            assert loft.mass_properties().volume == pytest.approx((144 - 4 - 9) * 10)
+            with pytest.raises(
+                ValueError, match="All loft sketches must have the same number of holes"
+            ):
+                Part.loft([sections[0], Sketch(Plane.xy(10)).rect(12, 12)])
+    finally:
+        kernel.close()
+
+
+def test_assembly_bbox_and_degrees(ctx):
+    assembly = Assembly()
+    with pytest.raises(ValueError, match="Empty assembly has no bounding box"):
+        assembly.bbox()
+    block = Part.box(10, 5, 3)
+    assembly.add("base", block).add_instance("far", block, (18, -2, 4), (Z, 90))
+    bounds = assembly.bbox()
+    assert bounds.min_pt == pytest.approx((0, -2, 0), abs=1e-6)
+    assert bounds.max_pt == pytest.approx((18, 8, 7))
+    expect_bbox(assembly, (18, 10, 7))
+    expect_bbox(assembly, (18, 10, 8))
+    assert [e.passed for e in ctx.expectations] == [True, False]
+    assert mat4_rotate_axis_deg(Z, 90) == mat4_rotate_axis(Z, pi / 2)
+    assert mat4_rotate_axis_deg(X, 90, (0, 1, 2)) == mat4_rotate_axis(
+        X, pi / 2, (0, 1, 2)
+    )
+
+
+def test_zero_clearance(ctx):
+    block = Part.box(10, 10, 10)
+    asm = Assembly().add("a", block)
+    asm.add_instance("b_overlap", block, (5, 0, 0))
+    asm.add_instance("b_touch", block, (10, 0, 0))
+    expect_clearance("a", "b_overlap", 0.0)
+    expect_clearance("a", "b_touch", 0.0)
+    overlap, touch = ctx.expectations
+    assert not overlap.passed and overlap.actual == pytest.approx(-500)
+    assert overlap.message == "Parts overlap by 500 mm³"
+    assert touch.passed and touch.actual == 0
+
+
+def test_interference_cache(ctx, monkeypatch):
+    from unittest.mock import Mock
+
+    query = Mock(wraps=ctx.kernel.interference)
+    monkeypatch.setattr(ctx.kernel, "interference", query)
+    a = Part.box(10, 10, 10)
+    b = a.translate(5, 0, 0)
+    asm = Assembly().add("a", a).add("b", b).add_instance("c", a, (16, 0, 0))
+    hits = asm.check_interferences(2)
+    assert len(hits) == 2
+    hits.clear()
+    assert len(asm.check_interferences(2)) == 2
+    assert [i.overlap_volume for i in asm.check_interferences()] == pytest.approx([500])
+    assert query.call_count == 1
+    assert len(asm.check_interferences(3)) == 2
+    assert query.call_count == 2
+    ctx.check_interferences({"a": a.shape_id, "b": b.shape_id})
+    (hit,) = ctx.check_interferences({"x": b.shape_id, "y": a.shape_id})
+    assert (hit.part_a, hit.part_b) == ("x", "y")
+    assert query.call_count == 3

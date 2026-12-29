@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
+from inspect import Parameter, signature
 from math import radians
 from typing import TYPE_CHECKING, Literal
 
@@ -14,6 +15,7 @@ from cad.kernel.protocol import (
     DistanceResult,
     EntityDescriptor,
     FaceId,
+    Kernel,
     MassProperties,
     Mat4,
     Plane,
@@ -47,11 +49,34 @@ def _kernel():
     return current_context().kernel
 
 
+def mat4_rotate_axis_deg(
+    axis: Vec3, angle_deg: float, origin: Vec3 = (0.0, 0.0, 0.0)
+) -> Mat4:
+    return mat4_rotate_axis(axis, radians(angle_deg), origin)
+
+
+def _validate_shape(
+    kernel: Kernel, shape: ShapeId, allow_multi_solid: bool
+) -> ValidationResult:
+    # Manifold still exposes the older validate(shape) signature.
+    params = signature(kernel.validate).parameters
+    if "allow_multi_solid" not in params and not any(
+        p.kind == Parameter.VAR_KEYWORD for p in params.values()
+    ):
+        check = kernel.validate(shape)
+        if not allow_multi_solid and check.solid_count != 1:
+            issue = f"Expected 1 connected solid, found {check.solid_count}"
+            return replace(check, valid=False, issues=(*check.issues, issue))
+        return check
+    return kernel.validate(shape, allow_multi_solid=allow_multi_solid)
+
+
 @dataclass(frozen=True)
 class Part:
     shape_id: ShapeId
     name: str = ""
     color: Color | None = None
+    allow_multi_solid: bool = False
 
     @classmethod
     def _new(cls, op: str, shape: ShapeId) -> Part:
@@ -137,7 +162,15 @@ class Part:
 
     @classmethod
     def loft(cls, sketches: Sequence[Sketch], ruled: bool = False) -> Part:
-        return cls._new("loft", _kernel().loft([s.to_wire() for s in sketches], ruled))
+        counts = {len(s._holes) for s in sketches}
+        if len(counts) > 1:
+            raise ValueError("All loft sketches must have the same number of holes")
+        kernel = _kernel()
+        result = cls._new("loft", kernel.loft([s.to_wire() for s in sketches], ruled))
+        for i in range(len(sketches[0]._holes)):
+            wires = [kernel.make_wire(s._holes[i], s.plane) for s in sketches]
+            result = result.cut(cls._new("loft", kernel.loft(wires, ruled)))
+        return result
 
     @classmethod
     def import_step(cls, path: str) -> dict[str, Part]:
@@ -194,7 +227,7 @@ class Part:
         return self.transform(mat4_translate(dx, dy, dz))
 
     def rotate(self, axis: Vec3, angle_deg: float, origin: Vec3 = (0, 0, 0)) -> Part:
-        return self.transform(mat4_rotate_axis(axis, radians(angle_deg), origin))
+        return self.transform(mat4_rotate_axis_deg(axis, angle_deg, origin))
 
     def transform(self, matrix: Mat4) -> Part:
         return self._modified("transform", _kernel().transform(self.shape_id, matrix))
@@ -240,8 +273,14 @@ class Part:
     def mass_properties(self) -> MassProperties:
         return _kernel().mass_properties(self.shape_id)
 
-    def validate(self) -> ValidationResult:
-        return _kernel().validate(self.shape_id)
+    def as_multi_solid(self, allow: bool = True) -> Part:
+        return replace(self, allow_multi_solid=allow)
+
+    def validate(self, allow_multi_solid: bool | None = None) -> ValidationResult:
+        flag = (
+            self.allow_multi_solid if allow_multi_solid is None else allow_multi_solid
+        )
+        return _validate_shape(_kernel(), self.shape_id, flag)
 
     def min_distance(self, other: Part) -> DistanceResult:
         return _kernel().min_distance(self.shape_id, other.shape_id)

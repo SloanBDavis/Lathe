@@ -42,7 +42,7 @@ from .context import (
     feature,
 )
 from .params import Param, Params
-from .part import Part
+from .part import Part, mat4_rotate_axis_deg
 from .selectors import (
     NEG_X,
     NEG_Y,
@@ -111,5 +111,6 @@ __all__ = [
     "mat4_identity",
     "mat4_multiply",
     "mat4_rotate_axis",
+    "mat4_rotate_axis_deg",
     "mat4_translate",
 ]

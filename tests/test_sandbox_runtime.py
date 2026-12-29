@@ -457,10 +457,99 @@ def test_export_verify_zero_volume_guard(tmp_path):
         def validate(self, shape_id):
             return SimpleNamespace(valid=True, is_closed_manifold=True)
 
-    part = SimpleNamespace(shape_id=1)
+    part = SimpleNamespace(shape_id=1, allow_multi_solid=False)
     result = _export(
         _ZeroKernel(), {"empty": part}, str(tmp_path / "empty.step"), verify=True
     )
     assert not result["ok"]
     assert not result["roundtrip_valid"]
     assert result["volume_drift_pct"] == 0.0
+
+
+@pytest.mark.parametrize("backend", ["occt", "manifold"])
+def test_stage1_disconnected_solids(tmp_path, backend):
+    source = """\
+from cad.dsl import Part
+block = Part.box(2, 2, 2)
+RESULT = (block | block.translate(5, 0, 0))
+"""
+    options = BuildOptions(kernel=backend, render_views=False)
+    rejected = build_model(model(tmp_path, source), options)
+    assert not rejected.ok and rejected.stage_reached == 1
+    assert [e.code for e in rejected.errors] == ["NON_MANIFOLD"]
+    assert rejected.bodies[0].solid_count == 2
+    allowed = build_model(
+        model(tmp_path, source + "RESULT = RESULT.as_multi_solid()"), options
+    )
+    assert allowed.ok and allowed.stage_reached == 2, allowed.errors
+    assert allowed.bodies[0].solid_count == 2
+
+
+def test_verify_reuses_interference(tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from cad.dsl import Assembly, Part, build_context, expect_no_interference
+    from cad.kernel import get_kernel
+    from cad.runtime._worker import _verify
+    from cad.runtime.sandbox import _report
+
+    kernel = get_kernel()
+    try:
+        with build_context(kernel) as ctx:
+            query = Mock(wraps=kernel.interference)
+            monkeypatch.setattr(kernel, "interference", query)
+            block = Part.box(10, 10, 10)
+            asm = Assembly().add("a", block).add_instance("b", block, (5, 0, 0))
+            expect_no_interference(asm)
+            report = _report(tmp_path / "model.py", BuildOptions(), "test")
+            _verify(ctx, ctx.named_parts, report)
+            query.assert_called_once()
+            assert report.interferences[0].overlap_volume == pytest.approx(500)
+            assert not report.assertions[0].passed
+    finally:
+        kernel.close()
+
+
+def test_export_rejects_unexpected_split(tmp_path):
+    from unittest.mock import Mock
+
+    from cad.dsl import Part, ValidationResult
+
+    kernel = Mock()
+    kernel.import_step.return_value = {"body": 2}
+    kernel.mass_properties.return_value.volume = 10.0
+    kernel.validate.return_value = ValidationResult(True, True, 2, ())
+    for allow in (False, True):
+        part = Part(1, allow_multi_solid=allow)
+        result = _export(kernel, {"body": part}, str(tmp_path / "body.step"), True)
+        assert result["ok"] is result["roundtrip_valid"] is allow
+        kernel.validate.assert_called_with(2, allow_multi_solid=allow)
+
+
+@pytest.mark.parametrize("highlights", [[], [("b", 1)]])
+def test_render_primes_only_required_bodies(tmp_path, monkeypatch, highlights):
+    from unittest.mock import Mock
+
+    from cad.dsl import BuildContext, Part
+    from cad.runtime import _worker, renderer
+
+    parts = {"a": Part(1), "b": Part(2)}
+    ctx = BuildContext(Mock())
+    prime = Mock()
+    monkeypatch.setattr(_worker, "_load", lambda *_: (parts, None))
+    monkeypatch.setattr(_worker, "_prime_entities", prime)
+    monkeypatch.setattr(renderer, "render_custom_view", Mock())
+    args = {
+        "bodies": ["b"],
+        "highlights": highlights,
+        "output": tmp_path / "view.png",
+        "camera": {"preset": "iso"},
+        "plane": None,
+    }
+    _worker._execute(
+        ctx, {"action": "render", "args": args, "linear": 0.1, "angular": 0.1}, None
+    )
+    prime.assert_called_once_with(
+        ctx.kernel, parts if highlights else {"b": parts["b"]}
+    )
+    ctx.kernel.tessellate.assert_called_once_with(2, 0.1, 0.1)

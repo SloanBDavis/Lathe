@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 import inspect
-from collections.abc import Iterator, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cad.kernel.protocol import Kernel, ShapeId, Vec3
+from cad.kernel.protocol import Interference, Kernel, ShapeId, Vec3
 
 if TYPE_CHECKING:
     from .assembly import Assembly
@@ -70,6 +70,41 @@ class BuildContext:
     feature_stack: list[str] = field(default_factory=list)
     model_file: str | None = None
     named_parts: dict[str, Part] = field(default_factory=dict)
+
+    _interference_cache: dict[
+        tuple[tuple[tuple[str, int], ...], float], list[Interference]
+    ] = field(default_factory=dict)
+    _pair_cache: dict[tuple[int, int], list[Interference]] = field(default_factory=dict)
+
+    def check_interferences(
+        self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
+    ) -> list[Interference]:
+        signature = tuple(sorted((name, int(sid)) for name, sid in parts.items()))
+        key = (signature, float(clearance_tol))
+        cached = self._interference_cache.get(key)
+        if cached is not None:
+            return list(cached)
+
+        # A clearance check may use temporary names for the same two shapes.
+        pair = None
+        if len(parts) == 2 and clearance_tol == 0.0:
+            a, b = parts
+            pair = (min(parts.values()), max(parts.values()))
+            if pair in self._pair_cache:
+                return [
+                    Interference(a, b, i.overlap_volume, i.min_distance)
+                    for i in self._pair_cache[pair]
+                ]
+
+        results = self.kernel.interference(parts, clearance_tol)
+        self._interference_cache[key] = results
+        if clearance_tol > 0.0:
+            self._interference_cache.setdefault(
+                (signature, 0.0), [i for i in results if i.overlap_volume > 1e-6]
+            )
+        if pair is not None:
+            self._pair_cache[pair] = results
+        return list(results)
 
     def record_op(
         self,
@@ -159,8 +194,8 @@ def expect_volume(part: Part, target: float, tol_pct: float = 1.0, name: str = "
     )
 
 
-def expect_bbox(part: Part, size: Vec3, tol: float = 0.5, name: str = ""):
-    actual = part.bbox().size
+def expect_bbox(target: Part | Assembly, size: Vec3, tol: float = 0.5, name: str = ""):
+    actual = target.bbox().size
     expect_custom(
         name or "bbox",
         all(abs(a - b) <= tol for a, b in zip(actual, size, strict=True)),
@@ -176,7 +211,21 @@ def expect_clearance(
     def resolve(part):
         return current_context().named_parts[part] if isinstance(part, str) else part
 
-    actual = resolve(part_a).min_distance(resolve(part_b)).distance
+    p_a, p_b = resolve(part_a), resolve(part_b)
+    actual = p_a.min_distance(p_b).distance
+    if actual <= 1e-9:
+        pairs = current_context().check_interferences(
+            {"_a": p_a.shape_id, "_b": p_b.shape_id}, clearance_tol=0.0
+        )
+        for pair in pairs:
+            if pair.overlap_volume > 1e-6:
+                return expect_custom(
+                    name or "clearance",
+                    False,
+                    f"Parts overlap by {pair.overlap_volume:g} mm³",
+                    -pair.overlap_volume,
+                    min_clearance,
+                )
     expect_custom(
         name or "clearance",
         actual >= min_clearance,

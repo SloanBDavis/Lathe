@@ -18,7 +18,9 @@ from cad.dsl import (
     build_context,
     mat4_identity,
 )
+from cad.dsl.part import _validate_shape
 from cad.kernel import get_kernel
+from cad.kernel.protocol import ValidationResult
 
 from .artifacts import write_glb, write_pick_map
 from .models import (
@@ -80,13 +82,25 @@ def _prime_entities(kernel, parts: dict[str, Part]) -> None:
         kernel.entities(part.shape_id, "edge")
 
 
+def _valid_body(check: ValidationResult, allow_multi_solid: bool) -> bool:
+    return (
+        check.valid
+        and check.is_closed_manifold
+        and check.solid_count >= 1
+        and (allow_multi_solid or check.solid_count == 1)
+    )
+
+
 def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
     kernel = ctx.kernel
     report.stage_reached = 1
     shapes = {name: p.shape_id for name, p in parts.items()}
-    checks = {name: kernel.validate(shape) for name, shape in shapes.items()}
+    checks = {
+        name: _validate_shape(kernel, part.shape_id, part.allow_multi_solid)
+        for name, part in parts.items()
+    }
     for name, check in checks.items():
-        if not check.valid or not check.is_closed_manifold or check.solid_count < 1:
+        if not _valid_body(check, parts[name].allow_multi_solid):
             report.errors.append(
                 BuildStageError(
                     stage=1,
@@ -99,9 +113,7 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
         report.stage_reached = 2
     for name, shape in shapes.items():
         check = checks[name]
-        invalid = (
-            not check.valid or not check.is_closed_manifold or check.solid_count < 1
-        )
+        invalid = not _valid_body(check, parts[name].allow_multi_solid)
         try:
             faces = kernel.entities(shape, "face")
         except KernelError:
@@ -162,7 +174,7 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
         # Record collisions independently of the model's fit/clearance policy.
         report.interferences = [
             InterferenceReport(**asdict(pair))
-            for pair in kernel.interference(shapes, clearance_tol=0.0)
+            for pair in ctx.check_interferences(shapes, clearance_tol=0.0)
             if pair.overlap_volume > 1e-3
         ]
     for record in ctx.expectations:
@@ -232,12 +244,18 @@ def _export(kernel, parts, output, verify):
             drift = 0.0 if after == 0 else float("inf")
         else:
             drift = 100 * abs(after - before) / before
-        checks = [kernel.validate(s) for s in imported.values()]
+        allowed = {name for name, part in parts.items() if part.allow_multi_solid}
+        allow_all = len(allowed) == len(parts)
+
+        def valid_import(name, shape):
+            allow = allow_all or name in allowed
+            return _valid_body(_validate_shape(kernel, shape, allow), allow)
+
         valid = (
             before > 0
             and len(imported) == len(parts)
             and drift < 0.5
-            and all(c.valid and c.is_closed_manifold for c in checks)
+            and all(valid_import(n, s) for n, s in imported.items())
         )
         result.update(
             ok=valid,
@@ -288,7 +306,7 @@ def _execute(ctx, config, report):
         result = {"mass_properties": asdict(kernel.mass_properties(first))}
         if b is not None:
             second = parts[b].shape_id
-            pairs = kernel.interference({a: first, b: second})
+            pairs = ctx.check_interferences({a: first, b: second})
             result.update(
                 min_distance=asdict(kernel.min_distance(first, second)),
                 interference=asdict(pairs[0]) if pairs else None,
@@ -297,8 +315,8 @@ def _execute(ctx, config, report):
     if action == "render":
         from .renderer import render_custom_view
 
-        _prime_entities(kernel, parts)
         selection = {n: parts[n] for n in args["bodies"]} if args["bodies"] else parts
+        _prime_entities(kernel, parts if args["highlights"] else selection)
         render_custom_view(
             _meshes(kernel, selection, config),
             Path(args["output"]),
