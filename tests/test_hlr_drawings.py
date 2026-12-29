@@ -390,3 +390,128 @@ def build(p: PARAMS) -> Part:
     )
     assert proc_collide.returncode != 0
     assert "collides" in proc_collide.stderr.lower()
+
+
+# --- F020 Regression Tests (Findings 13-16) ---
+
+
+def test_dxf_roundtrip_preserves_near_rim_hole(occt_ctx, tmp_path: Path) -> None:
+    """F020 Finding 13: Near-rim bore must not be discarded by coarse polygon approximation."""
+    disk = Part.cylinder(100.0, 1.0).cut(
+        Part.cylinder(1.0, 1.0).translate(98.8, 4.9, 0.0)
+    )
+    orig_vol = disk.mass_properties().volume
+
+    dxf_path = tmp_path / "near_rim.dxf"
+    disk.export_dxf(dxf_path, view="top", include_hidden=False)
+    rebuilt = Sketch.from_dxf(dxf_path).extrude(1.0)
+    assert rebuilt.validate().valid
+    assert rebuilt.mass_properties().volume == pytest.approx(orig_vol, abs=1e-4)
+
+
+def test_dxf_import_rejects_disconnected_profiles_and_open_chains(
+    occt_ctx, tmp_path: Path
+) -> None:
+    """F020 Finding 14: Disconnected outer profiles or multiple open chains must raise ValueError."""
+    two_disks = Part.cylinder(5.0, 1.0).union(
+        Part.cylinder(3.0, 1.0).translate(15.0, 0.0, 0.0)
+    )
+    dxf_path = tmp_path / "two_disks.dxf"
+    two_disks.export_dxf(dxf_path, view="top", include_hidden=False)
+    with pytest.raises(ValueError, match="disconnected outer profiles"):
+        Sketch.from_dxf(dxf_path)
+
+    # Disconnected open line chains must also raise rather than dropping one chain.
+    open_dxf = tmp_path / "two_open.dxf"
+    open_dxf.write_text(
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nLINE\n8\n0\n10\n0\n20\n0\n11\n5\n21\n0\n"
+        "0\nLINE\n8\n0\n10\n10\n20\n0\n11\n15\n21\n0\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="disconnected open chains"):
+        Sketch.from_dxf(open_dxf)
+
+
+def test_dxf_import_converts_insunits_and_rejects_unsupported_units(
+    tmp_path: Path,
+) -> None:
+    """F020 Finding 15: Explicit $INSUNITS (e.g. inches=1) must convert to mm; unknown codes fail."""
+    inch_dxf = tmp_path / "inches.dxf"
+    inch_dxf.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n1\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nCIRCLE\n8\n0\n10\n2\n20\n0\n40\n1\n210\n0\n220\n0\n230\n1\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    sk = Sketch.from_dxf(inch_dxf)
+    assert len(sk._curves) == 1
+    c = sk._curves[0]
+    assert c.center == pytest.approx((50.8, 0.0), abs=1e-6)
+    assert c.radius == pytest.approx(25.4, abs=1e-6)
+
+    bad_units_dxf = tmp_path / "bad_units.dxf"
+    bad_units_dxf.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n99\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nCIRCLE\n8\n0\n10\n2\n20\n0\n40\n1\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match=r"\$INSUNITS"):
+        Sketch.from_dxf(bad_units_dxf)
+
+
+def test_dxf_import_negative_extrusion_normal_and_nonplanar_rejection(
+    occt_ctx, tmp_path: Path
+) -> None:
+    """F020 Finding 16: Negative Z extrusion mirrors OCS X; nonplanar entities are rejected."""
+    neg_circle_dxf = tmp_path / "neg_circle.dxf"
+    neg_circle_dxf.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nCIRCLE\n8\n0\n10\n2\n20\n0\n40\n1\n210\n0\n220\n0\n230\n-1\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    sk = Sketch.from_dxf(neg_circle_dxf)
+    assert len(sk._curves) == 1
+    assert sk._curves[0].center == pytest.approx((-2.0, 0.0), abs=1e-6)
+    assert sk._curves[0].radius == pytest.approx(1.0, abs=1e-6)
+
+    # Closed LWPOLYLINE with bulge under negative Z extrusion mirrors X and preserves bulge area.
+    neg_poly_dxf = tmp_path / "neg_poly.dxf"
+    neg_poly_dxf.write_text(
+        "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n"
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nLWPOLYLINE\n8\n0\n90\n4\n70\n1\n210\n0\n220\n0\n230\n-1\n"
+        "10\n2\n20\n-5\n42\n0\n"
+        "10\n12\n20\n-5\n42\n1\n"
+        "10\n12\n20\n5\n42\n0\n"
+        "10\n2\n20\n5\n42\n0\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    poly_solid = Sketch.from_dxf(neg_poly_dxf).extrude(2.0)
+    assert poly_solid.validate().valid
+    bb = poly_solid.bbox()
+    # OCS x in [2, 17] (with bulge semicircle at x=12, r=5 -> max x=17) mirrors to WCS x in [-17, -2].
+    assert bb.min_pt[0] == pytest.approx(-17.0, abs=1e-3)
+    assert bb.max_pt[0] == pytest.approx(-2.0, abs=1e-3)
+    expected_area = 10.0 * 10.0 + 0.5 * math.pi * 5.0**2
+    assert poly_solid.mass_properties().volume == pytest.approx(
+        expected_area * 2.0, abs=1e-2
+    )
+
+    # Nonplanar tilted extrusion normal must raise ValueError.
+    tilted_dxf = tmp_path / "tilted.dxf"
+    tilted_dxf.write_text(
+        "0\nSECTION\n2\nENTITIES\n"
+        "0\nCIRCLE\n8\n0\n10\n0\n20\n0\n40\n5\n210\n1\n220\n0\n230\n0\n"
+        "0\nENDSEC\n0\nEOF\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="nonplanar"):
+        Sketch.from_dxf(tilted_dxf)

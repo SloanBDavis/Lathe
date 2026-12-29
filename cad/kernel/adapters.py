@@ -417,10 +417,12 @@ class _NativeAdapter:
         *,
         depth: float = 0.0,
         outward: bool = True,
+        holes: Sequence[Sequence[Curve2D]] = (),
     ) -> ShapeId:
-        return self._call(
-            "wrap_cylinder", curves, radius, plane, depth=depth, outward=outward
-        )
+        kwargs: dict[str, object] = {"depth": depth, "outward": outward}
+        if holes:
+            kwargs["holes"] = holes
+        return self._call("wrap_cylinder", curves, radius, plane, **kwargs)
 
     def heal(
         self,

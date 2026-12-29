@@ -6,14 +6,22 @@ import math
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from OCP.Bnd import Bnd_Box
+from OCP.BOPAlgo import BOPAlgo_ArgumentAnalyzer
 from OCP.BRep import BRep_Builder, BRep_Tool
+from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeSolid,
+    BRepBuilderAPI_MakeVertex,
+    BRepBuilderAPI_MakeWire,
     BRepBuilderAPI_Sewing,
 )
-from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepCheck import BRepCheck_Analyzer, BRepCheck_NoError, BRepCheck_Shell
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepFill import BRepFill
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepOffsetAPI import BRepOffsetAPI_MakeFilling
@@ -29,6 +37,7 @@ from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
+from OCP.GCPnts import GCPnts_AbscissaPoint
 from OCP.Geom import (
     Geom_BezierSurface,
     Geom_BSplineCurve,
@@ -36,6 +45,7 @@ from OCP.Geom import (
     Geom_TrimmedCurve,
 )
 from OCP.GeomAbs import GeomAbs_C0, GeomAbs_C1, GeomAbs_C2, GeomAbs_G1
+from OCP.GeomAdaptor import GeomAdaptor_Curve
 from OCP.GeomAPI import GeomAPI_PointsToBSplineSurface
 from OCP.GeomConvert import GeomConvert, GeomConvert_CompCurveToBSplineCurve
 from OCP.GeomFill import (
@@ -51,13 +61,15 @@ from OCP.ShapeFix import ShapeFix_Solid
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
+    TopAbs_IN,
     TopAbs_REVERSED,
     TopAbs_SHELL,
     TopAbs_SOLID,
+    TopAbs_VERTEX,
 )
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Shell
 
 from .protocol import (
     CoonsStyle,
@@ -93,6 +105,7 @@ _TYPES = {
     "edge": (TopAbs_EDGE, TopoDS.Edge),
     "shell": (TopAbs_SHELL, TopoDS.Shell),
     "solid": (TopAbs_SOLID, TopoDS.Solid),
+    "vertex": (TopAbs_VERTEX, TopoDS.Vertex),
 }
 
 
@@ -550,6 +563,125 @@ def make_filling_surface(
     return kernel._store(result)
 
 
+def _oriented_trimmed_curve(edge) -> tuple[Geom_TrimmedCurve, float, float]:
+    """Return a 3D trimmed curve oriented along the edge's topological direction."""
+    first, last = BRep_Tool.Range_s(edge)
+    loc = TopLoc_Location()
+    curve = BRep_Tool.Curve_s(edge, loc, first, last)
+    _require(curve is not None, "Edge has no 3D curve")
+    if not loc.IsIdentity():
+        curve = curve.Transformed(loc.Transformation())
+    trimmed = Geom_TrimmedCurve(curve, first, last)
+    if edge.Orientation() == TopAbs_REVERSED:
+        trimmed.Reverse()
+    return trimmed, float(trimmed.FirstParameter()), float(trimmed.LastParameter())
+
+
+def _wire_arc_length_layout(
+    edges: list,
+) -> tuple[list[tuple[object, float, float, float]], float]:
+    """Return per-edge (edge, start_frac, end_frac, length) and total arc length."""
+    lengths: list[float] = []
+    for edge in edges:
+        adaptor = BRepAdaptor_Curve(edge)
+        length = float(GCPnts_AbscissaPoint.Length_s(adaptor))
+        _require(math.isfinite(length) and length > 1e-12, "Degenerate zero-length rail edge")
+        lengths.append(length)
+    total = sum(lengths)
+    layout: list[tuple[object, float, float, float]] = []
+    acc = 0.0
+    for idx, (edge, length) in enumerate(zip(edges, lengths, strict=True)):
+        f0 = acc / total
+        acc += length
+        f1 = 1.0 if idx == len(edges) - 1 else acc / total
+        layout.append((edge, f0, f1, length))
+    return layout, total
+
+
+def _merge_fractions(fracs_a: list[float], fracs_b: list[float], tol: float = 1e-7) -> list[float]:
+    raw = sorted([0.0, 1.0, *fracs_a, *fracs_b])
+    merged: list[float] = [0.0]
+    for f in raw:
+        f_clamped = min(1.0, max(0.0, f))
+        if f_clamped - merged[-1] > tol:
+            merged.append(f_clamped)
+    if 1.0 - merged[-1] <= tol:
+        merged[-1] = 1.0
+    else:
+        merged.append(1.0)
+    return merged
+
+
+def _subdivide_wire_to_fractions(
+    edges: list,
+    layout: list[tuple[object, float, float, float]],
+    total_length: float,
+    fractions: list[float],
+):
+    """Split a wire's edges at normalized arc-length breakpoints so two rails align 1-to-1."""
+    wb = BRepBuilderAPI_MakeWire()
+    e_idx = 0
+    n_edges = len(layout)
+
+    # Cache oriented curve + adaptor per original edge index.
+    curve_cache: dict[int, tuple[Geom_TrimmedCurve, GeomAdaptor_Curve, float, float]] = {}
+
+    def get_curve(idx: int):
+        if idx not in curve_cache:
+            trimmed, u0, u1 = _oriented_trimmed_curve(layout[idx][0])
+            curve_cache[idx] = (trimmed, GeomAdaptor_Curve(trimmed), u0, u1)
+        return curve_cache[idx]
+
+    for k in range(len(fractions) - 1):
+        fa, fb = fractions[k], fractions[k + 1]
+        mid_f = 0.5 * (fa + fb)
+        while e_idx + 1 < n_edges and layout[e_idx][2] < mid_f - 1e-12:
+            e_idx += 1
+        edge, ef0, ef1, edge_len = layout[e_idx]
+        if abs(fa - ef0) <= 1e-7 and abs(fb - ef1) <= 1e-7:
+            sub_edge = edge
+        else:
+            trimmed, adaptor, u_start, u_end = get_curve(e_idx)
+            ds0 = max(0.0, min(edge_len, (fa - ef0) * total_length))
+            ds1 = max(0.0, min(edge_len, (fb - ef0) * total_length))
+            if ds0 <= 1e-9:
+                u0 = u_start
+            else:
+                ab0 = GCPnts_AbscissaPoint(adaptor, ds0, u_start)
+                _require(ab0.IsDone(), "Failed to subdivide rail edge")
+                u0 = float(ab0.Parameter())
+            if edge_len - ds1 <= 1e-9:
+                u1 = u_end
+            else:
+                ab1 = GCPnts_AbscissaPoint(adaptor, ds1, u_start)
+                _require(ab1.IsDone(), "Failed to subdivide rail edge")
+                u1 = float(ab1.Parameter())
+            _require(u1 > u0 + 1e-12, "Degenerate subdivided rail segment")
+            mk = BRepBuilderAPI_MakeEdge(trimmed, u0, u1)
+            _require(mk.IsDone(), "Failed to build subdivided rail edge")
+            sub_edge = mk.Edge()
+        wb.Add(sub_edge)
+        _require(wb.IsDone(), "Failed to assemble subdivided rail wire")
+
+    return wb.Wire()
+
+
+def _verify_rails_bound_shape(shape, edges_a: list, edges_b: list) -> None:
+    """Confirm every rail segment of both input wires lies on the ruled result."""
+    for edge in (*edges_a, *edges_b):
+        adaptor = BRepAdaptor_Curve(edge)
+        u0 = float(adaptor.FirstParameter())
+        u1 = float(adaptor.LastParameter())
+        for frac in (0.0, 0.5, 1.0):
+            pt = adaptor.Value(u0 + frac * (u1 - u0))
+            vtx = BRepBuilderAPI_MakeVertex(pt).Vertex()
+            dist = BRepExtrema_DistShapeShape(vtx, shape)
+            _require(
+                dist.IsDone() and dist.NbSolution() > 0 and float(dist.Value()) <= 1e-2,
+                "Ruled surface does not span the complete boundary rails",
+            )
+
+
 def make_ruled_surface(
     kernel: OcctKernel, wire_a: WireId, wire_b: WireId
 ) -> ShapeId:
@@ -561,9 +693,27 @@ def make_ruled_surface(
 
     if len(edges_a) == 1 and len(edges_b) == 1:
         shape = BRepFill.Face_s(edges_a[0], edges_b[0])
-    else:
+        expected_faces = 1
+    elif len(edges_a) == len(edges_b):
         shape = BRepFill.Shell_s(wa, wb)
-    _require(not shape.IsNull() and _subshapes(shape, "face"), "Ruled surface failed")
+        expected_faces = len(edges_a)
+    else:
+        layout_a, total_a = _wire_arc_length_layout(edges_a)
+        layout_b, total_b = _wire_arc_length_layout(edges_b)
+        fracs_a = [item[2] for item in layout_a[:-1]]
+        fracs_b = [item[2] for item in layout_b[:-1]]
+        merged = _merge_fractions(fracs_a, fracs_b)
+        wa_sub = _subdivide_wire_to_fractions(edges_a, layout_a, total_a, merged)
+        wb_sub = _subdivide_wire_to_fractions(edges_b, layout_b, total_b, merged)
+        shape = BRepFill.Shell_s(wa_sub, wb_sub)
+        expected_faces = len(merged) - 1
+
+    faces = _subshapes(shape, "face") if not shape.IsNull() else []
+    _require(
+        not shape.IsNull() and len(faces) == expected_faces,
+        "Ruled surface failed to span all rail segments",
+    )
+    _verify_rails_bound_shape(shape, edges_a, edges_b)
     return kernel._store(shape)
 
 
@@ -615,6 +765,300 @@ def make_planar_surface(
     return kernel._store(kernel._faces[face_id])
 
 
+def _is_closed_manifold_shell(shell) -> bool:
+    if not BRep_Tool.IsClosed_s(shell):
+        return False
+    ef_map = EdgeFaceMap()
+    TopExp.MapShapesAndAncestors_s(shell, TopAbs_EDGE, TopAbs_FACE, ef_map)
+    if ef_map.Extent() == 0:
+        return False
+    for i in range(1, ef_map.Extent() + 1):
+        edge = TopoDS.Edge(ef_map.FindKey(i))
+        if BRep_Tool.Degenerated_s(edge):
+            continue
+        if ef_map.FindFromIndex(i).Size() != 2:
+            return False
+    return True
+
+
+def _collect_closed_shells_from_sewed(sewed, op: str) -> list:
+    """Extract closed manifold shells, wrapping any standalone closed face (e.g. sphere)."""
+    shells = list(_subshapes(sewed, "shell"))
+    free_faces = TopExp_Explorer(sewed, TopAbs_FACE, TopAbs_SHELL)
+    builder = BRep_Builder()
+    while free_faces.More():
+        face = TopoDS.Face(free_faces.Current())
+        wrapped = TopoDS_Shell()
+        builder.MakeShell(wrapped)
+        builder.Add(wrapped, face)
+        if BRepCheck_Shell(wrapped).Closed() == BRepCheck_NoError:
+            wrapped.Closed(True)
+        if _is_closed_manifold_shell(wrapped):
+            shells.append(wrapped)
+        else:
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Sewed shell is not closed (free edges remain)",
+            )
+        free_faces.Next()
+
+    if not shells:
+        raise KernelError(
+            "NON_MANIFOLD",
+            op,
+            "Sewed shell is not closed (free edges remain)",
+        )
+    for shell in shells:
+        if not _is_closed_manifold_shell(shell):
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Sewed shell is not closed (free edges remain)",
+            )
+    return shells
+
+
+def _bbox_bounds(shape) -> tuple[float, float, float, float, float, float]:
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
+    if box.IsVoid():
+        BRepBndLib.Add_s(shape, box)
+    mn = box.CornerMin()
+    mx = box.CornerMax()
+    return (
+        float(mn.X()),
+        float(mn.Y()),
+        float(mn.Z()),
+        float(mx.X()),
+        float(mx.Y()),
+        float(mx.Z()),
+    )
+
+
+def _bboxes_overlap(
+    a: tuple[float, float, float, float, float, float],
+    b: tuple[float, float, float, float, float, float],
+    tol: float = 1e-6,
+) -> bool:
+    return (
+        a[0] <= b[3] + tol
+        and b[0] <= a[3] + tol
+        and a[1] <= b[4] + tol
+        and b[1] <= a[4] + tol
+        and a[2] <= b[5] + tol
+        and b[2] <= a[5] + tol
+    )
+
+
+def _sample_point_on_shell(shell) -> gp_Pnt:
+    vertices = _subshapes(shell, "vertex")
+    if vertices:
+        return BRep_Tool.Pnt_s(vertices[0])
+    edges = _subshapes(shell, "edge")
+    for edge in edges:
+        if not BRep_Tool.Degenerated_s(edge):
+            adaptor = BRepAdaptor_Curve(edge)
+            return adaptor.Value(
+                0.5 * (float(adaptor.FirstParameter()) + float(adaptor.LastParameter()))
+            )
+    raise ValueError("Closed shell has no vertices or edges")
+
+
+def _has_self_intersection(shape) -> bool:
+    analyzer = BOPAlgo_ArgumentAnalyzer()
+    analyzer.SetShape1(shape)
+    analyzer.SelfInterMode = True
+    analyzer.ArgumentTypeMode = False
+    analyzer.SmallEdgeMode = False
+    analyzer.RebuildFaceMode = False
+    analyzer.TangentMode = False
+    analyzer.MergeVertexMode = False
+    analyzer.MergeEdgeMode = False
+    analyzer.ContinuityMode = False
+    analyzer.CurveOnSurfaceMode = False
+    analyzer.StopOnFirstFaulty = True
+    analyzer.Perform()
+    return bool(analyzer.HasFaulty())
+
+
+def _build_solids_from_closed_shells(
+    shells: Sequence,
+    *,
+    tolerance: float = 1e-4,
+    op: str = "sew_shapes",
+) -> object:
+    """Reconstruct shell containment hierarchy, reject crossing/touching shells, and validate."""
+    items: list[tuple[float, object, object, tuple[float, float, float, float, float, float]]] = []
+    for shell in shells:
+        maker = BRepBuilderAPI_MakeSolid(shell)
+        if not maker.IsDone():
+            raise KernelError("NON_MANIFOLD", op, "Failed to build solid from closed shell")
+        fixer = ShapeFix_Solid(maker.Solid())
+        fixer.SetPrecision(float(tolerance))
+        fixer.Perform()
+        solid = fixer.Solid()
+        vol = _volume_mass(solid)
+        if vol < 0.0:
+            solid = TopoDS.Solid(solid.Reversed())
+            vol = _volume_mass(solid)
+        if not (math.isfinite(vol) and vol > 0.0):
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                f"Sewed solid has non-positive volume ({vol})",
+            )
+        if not BRepCheck_Analyzer(solid).IsValid():
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Sewed solid failed BRepCheck validation",
+            )
+        oriented_shells = _subshapes(solid, "shell")
+        if len(oriented_shells) != 1:
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Closed shell produced unexpected shell topology",
+            )
+        items.append((vol, oriented_shells[0], solid, _bbox_bounds(solid)))
+
+    # Sort largest volume first so any enclosing shell strictly precedes its cavities.
+    items.sort(key=lambda entry: entry[0], reverse=True)
+    n = len(items)
+
+    # Reject any pair of closed shells that intersect or touch (non-manifold / crossing).
+    touch_tol = max(1e-7, min(float(tolerance), 1e-4))
+    for i in range(n):
+        for j in range(i + 1, n):
+            if not _bboxes_overlap(items[i][3], items[j][3], tol=touch_tol):
+                continue
+            dist = BRepExtrema_DistShapeShape(items[i][1], items[j][1])
+            if not dist.IsDone() or dist.NbSolution() == 0 or float(dist.Value()) <= touch_tol:
+                raise KernelError(
+                    "NON_MANIFOLD",
+                    op,
+                    "Sewed shells intersect or touch non-manifoldly",
+                )
+
+    # Reconstruct immediate enclosing parent for every shell.
+    parents: list[int | None] = [None] * n
+    for j in range(1, n):
+        pt = _sample_point_on_shell(items[j][1])
+        # Walk backwards from smallest larger shell to find deepest enclosing container.
+        for i in range(j - 1, -1, -1):
+            if not _bboxes_overlap(items[i][3], items[j][3], tol=touch_tol):
+                continue
+            classifier = BRepClass3d_SolidClassifier(items[i][2])
+            classifier.Perform(pt, touch_tol)
+            if classifier.State() == TopAbs_IN:
+                parents[j] = i
+                break
+
+    depths = [0] * n
+    for j in range(n):
+        d = 0
+        cur = parents[j]
+        while cur is not None:
+            d += 1
+            cur = parents[cur]
+        depths[j] = d
+
+    children: dict[int, list[int]] = {i: [] for i in range(n)}
+    for j, p in enumerate(parents):
+        if p is not None:
+            children[p].append(j)
+
+    built_solids = []
+    for i in range(n):
+        if depths[i] % 2 != 0:
+            # Odd-depth shells are cavities attached to their enclosing even-depth solid.
+            continue
+        void_indices = children[i]
+        if not void_indices:
+            built_solids.append(items[i][2])
+            continue
+
+        maker = BRepBuilderAPI_MakeSolid(items[i][1])
+        expected_vol = items[i][0]
+        for c_idx in void_indices:
+            void_shell = TopoDS.Shell(items[c_idx][1].Reversed())
+            maker.Add(void_shell)
+            expected_vol -= items[c_idx][0]
+        if not maker.IsDone():
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Failed to attach cavity shell to enclosing solid",
+            )
+        solid = maker.Solid()
+        if not BRepCheck_Analyzer(solid).IsValid():
+            fixer = ShapeFix_Solid(solid)
+            fixer.SetPrecision(float(tolerance))
+            fixer.Perform()
+            solid = fixer.Solid()
+        vol = _volume_mass(solid)
+        if vol < 0.0:
+            solid = TopoDS.Solid(solid.Reversed())
+            vol = _volume_mass(solid)
+        if not (math.isfinite(vol) and vol > 0.0 and expected_vol > 0.0):
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                f"Hollow solid has non-positive volume ({vol})",
+            )
+        if abs(vol - expected_vol) > max(1e-3, 1e-3 * expected_vol):
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                f"Hollow solid volume mismatch ({vol} vs expected {expected_vol})",
+            )
+        if not BRepCheck_Analyzer(solid).IsValid():
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Hollow solid failed BRepCheck validation",
+            )
+        built_solids.append(solid)
+
+    if len(built_solids) == 1:
+        result = built_solids[0]
+    else:
+        compound = TopoDS_Compound()
+        builder = BRep_Builder()
+        builder.MakeCompound(compound)
+        for s in built_solids:
+            builder.Add(compound, s)
+        result = compound
+
+    if not BRepCheck_Analyzer(result).IsValid():
+        raise KernelError(
+            "NON_MANIFOLD",
+            op,
+            "Sewed solid failed BRepCheck validation",
+        )
+
+    # Check non-manifold vertices shared across distinct shells and self-intersections.
+    vs_map = EdgeFaceMap()
+    TopExp.MapShapesAndUniqueAncestors_s(result, TopAbs_VERTEX, TopAbs_SHELL, vs_map)
+    for idx in range(1, vs_map.Extent() + 1):
+        if vs_map.FindFromIndex(idx).Size() > 1:
+            raise KernelError(
+                "NON_MANIFOLD",
+                op,
+                "Non-manifold vertex shared by multiple shells",
+            )
+
+    if _has_self_intersection(result):
+        raise KernelError(
+            "NON_MANIFOLD",
+            op,
+            "Self-intersecting geometry detected in sewed solid",
+        )
+
+    return result
+
+
 def sew_shapes(
     kernel: OcctKernel,
     shapes: Sequence[ShapeId],
@@ -630,6 +1074,17 @@ def sew_shapes(
     )
     _require(isinstance(make_solid, bool), "make_solid must be a boolean")
 
+    # Preserve an already closed single shell directly without letting Sewing unwrap it to a Face.
+    if len(shape_ids) == 1:
+        only = kernel._shapes[shape_ids[0]]
+        if only.ShapeType() == TopAbs_SHELL and _is_closed_manifold_shell(TopoDS.Shell(only)):
+            if not make_solid:
+                return kernel._store(only)
+            result = _build_solids_from_closed_shells(
+                [TopoDS.Shell(only)], tolerance=float(tolerance), op="sew_shapes"
+            )
+            return kernel._store(result)
+
     sewer = BRepBuilderAPI_Sewing(float(tolerance))
     for sid in shape_ids:
         sewer.Add(kernel._shapes[sid])
@@ -640,69 +1095,15 @@ def sew_shapes(
     if not make_solid:
         return kernel._store(sewed)
 
-    shells = _subshapes(sewed, "shell")
-    if not shells:
+    if sewer.NbFreeEdges() > 0:
         raise KernelError(
             "NON_MANIFOLD",
             "sew_shapes",
             "Sewed shell is not closed (free edges remain)",
         )
-    if sewer.NbFreeEdges() > 0 or TopExp_Explorer(sewed, TopAbs_FACE, TopAbs_SHELL).More():
-        raise KernelError(
-            "NON_MANIFOLD",
-            "sew_shapes",
-            "Sewed shell is not closed (free edges remain)",
-        )
-    for shell in shells:
-        if not BRep_Tool.IsClosed_s(shell):
-            raise KernelError(
-                "NON_MANIFOLD",
-                "sew_shapes",
-                "Sewed shell is not closed (free edges remain)",
-            )
-        ef_map = EdgeFaceMap()
-        TopExp.MapShapesAndAncestors_s(shell, TopAbs_EDGE, TopAbs_FACE, ef_map)
-        for i in range(1, ef_map.Extent() + 1):
-            edge = TopoDS.Edge(ef_map.FindKey(i))
-            if BRep_Tool.Degenerated_s(edge):
-                continue
-            if ef_map.FindFromIndex(i).Size() != 2:
-                raise KernelError(
-                    "NON_MANIFOLD",
-                    "sew_shapes",
-                    "Sewed shell is not closed (free edges remain)",
-                )
 
-    if len(shells) == 1:
-        maker = BRepBuilderAPI_MakeSolid(shells[0])
-    else:
-        maker = BRepBuilderAPI_MakeSolid()
-        for shell in shells:
-            maker.Add(shell)
-    if not maker.IsDone():
-        raise KernelError(
-            "NON_MANIFOLD",
-            "sew_shapes",
-            "Failed to build solid from sewed shell",
-        )
-
-    fixer = ShapeFix_Solid(maker.Solid())
-    fixer.Perform()
-    solid = fixer.Solid()
-    if _volume_mass(solid) < 0.0:
-        solid = TopoDS.Solid(solid.Reversed())
-
-    vol = _volume_mass(solid)
-    if not (math.isfinite(vol) and vol > 0.0):
-        raise KernelError(
-            "NON_MANIFOLD",
-            "sew_shapes",
-            f"Sewed solid has non-positive volume ({vol})",
-        )
-    if not BRepCheck_Analyzer(solid).IsValid():
-        raise KernelError(
-            "NON_MANIFOLD",
-            "sew_shapes",
-            "Sewed solid failed BRepCheck validation",
-        )
-    return kernel._store(solid)
+    shells = _collect_closed_shells_from_sewed(sewed, "sew_shapes")
+    result = _build_solids_from_closed_shells(
+        shells, tolerance=float(tolerance), op="sew_shapes"
+    )
+    return kernel._store(result)

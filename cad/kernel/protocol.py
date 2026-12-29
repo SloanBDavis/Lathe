@@ -576,8 +576,10 @@ class Kernel(Protocol):
         *,
         depth: float = 0.0,
         outward: bool = True,
+        holes: Sequence[Sequence[Curve2D]] = (),
     ) -> ShapeId:
         """Map closed 2D curves (x=arc_length, y=axial_z) onto cylinder of given radius about plane.normal.
+        Optional inner hole loops are subtracted before thickening.
         If depth == 0 returns cylindrical face; if depth > 0 thickens radially into a solid."""
         ...
     def heal(
