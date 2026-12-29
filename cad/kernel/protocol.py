@@ -21,6 +21,7 @@ FilletShape = Literal["rational", "quasi_angular", "polynomial"]
 OffsetJoin = Literal["arc", "intersection"]
 FillingContinuity = Literal["g0", "g1", "g2"]
 CoonsStyle = Literal["stretch", "coons", "curved"]
+GlueMode = Literal["off", "shift", "full"]
 
 
 @dataclass(frozen=True)
@@ -255,6 +256,14 @@ class Tessellation:
 
 
 @dataclass(frozen=True)
+class SectionResult:
+    wires: tuple[WireId, ...]
+    polylines: tuple[tuple[Vec3, ...], ...]  # discretized 3D polylines in mm
+    total_length: float
+    planar_area: float | None = None  # exact area when closed loops lie on section plane
+
+
+@dataclass(frozen=True)
 class KernelCapabilities:
     name: str
     version: str
@@ -266,6 +275,8 @@ class KernelCapabilities:
     usd_brep_native: bool
     curves_3d: bool = False
     freeform_surfaces: bool = False
+    fuzzy_booleans: bool = False
+    defeaturing: bool = False
 
 
 InterferenceResult = Interference
@@ -438,6 +449,71 @@ class Kernel(Protocol):
         op: Literal["union", "cut", "intersect"],
         target: ShapeId,
         tools: Sequence[ShapeId],
+        *,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
+    ) -> ShapeId: ...
+    def split(
+        self,
+        target: ShapeId,
+        tools: Sequence[ShapeId | Plane],
+        *,
+        fuzzy_tol: float = 0.0,
+        keep_merged: bool = False,
+    ) -> list[ShapeId]:
+        """Split target by plane(s) or shape(s). Returns list of sub-solids (or [merged_shape] if keep_merged=True)."""
+        ...
+    def section(
+        self,
+        shape: ShapeId,
+        tool: Plane | ShapeId,
+        *,
+        approximate: bool = True,
+        deflection: float = 0.05,
+    ) -> SectionResult: ...
+    def project_wire(
+        self,
+        wire: WireId,
+        target: ShapeId,
+        *,
+        direction: Vec3 | None = None,
+    ) -> list[WireId]: ...
+    def imprint(
+        self,
+        shape: ShapeId,
+        wire: WireId,
+        *,
+        direction: Vec3 | None = None,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId: ...
+    def wrap_cylinder(
+        self,
+        curves: Sequence[Curve2D],
+        radius: float,
+        plane: Plane,
+        *,
+        depth: float = 0.0,
+        outward: bool = True,
+    ) -> ShapeId:
+        """Map closed 2D curves (x=arc_length, y=axial_z) onto cylinder of given radius about plane.normal.
+        If depth == 0 returns cylindrical face; if depth > 0 thickens radially into a solid."""
+        ...
+    def heal(
+        self,
+        shape: ShapeId,
+        *,
+        unify_same_domain: bool = True,
+        fix_small_faces: bool = True,
+        sew: bool = False,
+        tolerance: float = 1e-4,
+    ) -> ShapeId: ...
+    def defeature(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        *,
+        fuzzy_tol: float = 0.0,
     ) -> ShapeId: ...
     def fillet(
         self,

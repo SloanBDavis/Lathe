@@ -32,6 +32,7 @@ from .protocol import (
     FaceId,
     FilletShape,
     FillingContinuity,
+    GlueMode,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -40,6 +41,7 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    SectionResult,
     ShapeId,
     Tessellation,
     ValidationResult,
@@ -1025,7 +1027,17 @@ class ManifoldKernel:
         op: Literal["union", "cut", "intersect"],
         target: ShapeId,
         tools: Sequence[ShapeId],
+        *,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
     ) -> ShapeId:
+        if fuzzy_tol != 0.0 or glue != "off" or simplify:
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "boolean",
+                "Fuzzy tolerances, glue modes, and simplification are not supported by ManifoldKernel",
+            )
         mode = {
             "union": m.OpType.Add,
             "cut": m.OpType.Subtract,
@@ -1033,6 +1045,93 @@ class ManifoldKernel:
         }[op]
         return self._store(
             Manifold.batch_boolean([self._shapes[i] for i in (target, *tools)], mode)
+        )
+
+    def split(
+        self,
+        target: ShapeId,
+        tools: Sequence[ShapeId | Plane],
+        *,
+        fuzzy_tol: float = 0.0,
+        keep_merged: bool = False,
+    ) -> list[ShapeId]:
+        del target, tools, fuzzy_tol, keep_merged
+        raise KernelError("UNSUPPORTED_OP", "split", "Not supported by ManifoldKernel")
+
+    def section(
+        self,
+        shape: ShapeId,
+        tool: Plane | ShapeId,
+        *,
+        approximate: bool = True,
+        deflection: float = 0.05,
+    ) -> SectionResult:
+        del shape, tool, approximate, deflection
+        raise KernelError(
+            "UNSUPPORTED_OP", "section", "Not supported by ManifoldKernel"
+        )
+
+    def project_wire(
+        self,
+        wire: WireId,
+        target: ShapeId,
+        *,
+        direction: Vec3 | None = None,
+    ) -> list[WireId]:
+        del wire, target, direction
+        raise KernelError(
+            "UNSUPPORTED_OP", "project_wire", "Not supported by ManifoldKernel"
+        )
+
+    def imprint(
+        self,
+        shape: ShapeId,
+        wire: WireId,
+        *,
+        direction: Vec3 | None = None,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        del shape, wire, direction, fuzzy_tol
+        raise KernelError(
+            "UNSUPPORTED_OP", "imprint", "Not supported by ManifoldKernel"
+        )
+
+    def wrap_cylinder(
+        self,
+        curves: Sequence[Curve2D],
+        radius: float,
+        plane: Plane,
+        *,
+        depth: float = 0.0,
+        outward: bool = True,
+    ) -> ShapeId:
+        del curves, radius, plane, depth, outward
+        raise KernelError(
+            "UNSUPPORTED_OP", "wrap_cylinder", "Not supported by ManifoldKernel"
+        )
+
+    def heal(
+        self,
+        shape: ShapeId,
+        *,
+        unify_same_domain: bool = True,
+        fix_small_faces: bool = True,
+        sew: bool = False,
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        del shape, unify_same_domain, fix_small_faces, sew, tolerance
+        raise KernelError("UNSUPPORTED_OP", "heal", "Not supported by ManifoldKernel")
+
+    def defeature(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        *,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        del shape, faces, fuzzy_tol
+        raise KernelError(
+            "UNSUPPORTED_OP", "defeature", "Not supported by ManifoldKernel"
         )
 
     @_operation

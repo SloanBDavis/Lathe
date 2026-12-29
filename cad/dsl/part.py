@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from inspect import Parameter, signature
-from math import radians
+from math import isfinite, radians
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -17,11 +17,13 @@ from cad.kernel.protocol import (
     EntityDescriptor,
     FaceId,
     FilletShape,
+    GlueMode,
     Kernel,
     MassProperties,
     Mat4,
     OffsetJoin,
     Plane,
+    SectionResult,
     ShapeId,
     ValidationResult,
     Vec3,
@@ -342,6 +344,23 @@ class Part:
         return cls._new("loft", kernel.loft(wire_ids, ruled, **loft_kwargs))
 
     @classmethod
+    def wrap_cylinder(
+        cls,
+        sketch: Sketch,
+        radius: float,
+        plane: Plane = _XY,
+        *,
+        depth: float = 0.0,
+        outward: bool = True,
+    ) -> Part:
+        return cls._new(
+            "wrap_cylinder",
+            _kernel().wrap_cylinder(
+                sketch._curves, radius, plane, depth=depth, outward=outward
+            ),
+        )
+
+    @classmethod
     def import_step(cls, path: str) -> dict[str, Part]:
         return {
             name: cls._new("import_step", shape).named(name)
@@ -349,23 +368,151 @@ class Part:
         }
 
     def _boolean(
-        self, op: Literal["union", "cut", "intersect"], others: Sequence[Part]
+        self,
+        op: Literal["union", "cut", "intersect"],
+        others: Sequence[Part],
+        *,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
     ) -> Part:
         tools = [p.shape_id for p in others]
-        return self._modified(op, _kernel().boolean(op, self.shape_id, tools), tools)
+        if fuzzy_tol != 0.0 or glue != "off" or simplify:
+            shape = _kernel().boolean(
+                op,
+                self.shape_id,
+                tools,
+                fuzzy_tol=fuzzy_tol,
+                glue=glue,
+                simplify=simplify,
+            )
+        else:
+            shape = _kernel().boolean(op, self.shape_id, tools)
+        return self._modified(op, shape, tools)
 
-    def union(self, *others: Part) -> Part:
-        return self._boolean("union", others)
+    def union(
+        self,
+        *others: Part,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
+    ) -> Part:
+        return self._boolean(
+            "union", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+        )
 
-    def cut(self, *others: Part) -> Part:
-        return self._boolean("cut", others)
+    def cut(
+        self,
+        *others: Part,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
+    ) -> Part:
+        return self._boolean(
+            "cut", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+        )
 
-    def intersect(self, *others: Part) -> Part:
-        return self._boolean("intersect", others)
+    def intersect(
+        self,
+        *others: Part,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
+    ) -> Part:
+        return self._boolean(
+            "intersect", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+        )
 
     __or__ = union
     __sub__ = cut
     __and__ = intersect
+
+    def split(
+        self,
+        *tools: Part | Plane,
+        fuzzy_tol: float = 0.0,
+        keep_merged: bool = False,
+    ) -> list[Part]:
+        tool_args: list[ShapeId | Plane] = [
+            t if isinstance(t, Plane) else t.shape_id for t in tools
+        ]
+        shape_tools = [t.shape_id for t in tools if not isinstance(t, Plane)]
+        results = _kernel().split(
+            self.shape_id, tool_args, fuzzy_tol=fuzzy_tol, keep_merged=keep_merged
+        )
+        return [self._modified("split", sid, shape_tools) for sid in results]
+
+    def section(
+        self,
+        tool: Plane | Part,
+        *,
+        approximate: bool = True,
+        deflection: float = 0.05,
+    ) -> SectionResult:
+        tool_arg: Plane | ShapeId = tool if isinstance(tool, Plane) else tool.shape_id
+        return _kernel().section(
+            self.shape_id, tool_arg, approximate=approximate, deflection=deflection
+        )
+
+    def imprint(
+        self,
+        wire: Sketch | Wire3D | WireId,
+        *,
+        direction: Vec3 | None = None,
+        fuzzy_tol: float = 0.0,
+    ) -> Part:
+        return self._modified(
+            "imprint",
+            _kernel().imprint(
+                self.shape_id, _wire(wire), direction=direction, fuzzy_tol=fuzzy_tol
+            ),
+        )
+
+    def emboss_cylinder(
+        self,
+        sketch: Sketch,
+        radius: float,
+        depth: float,
+        plane: Plane = _XY,
+        *,
+        deboss: bool = False,
+    ) -> Part:
+        if (
+            isinstance(depth, bool)
+            or not isinstance(depth, (int, float))
+            or not isfinite(depth)
+            or depth <= 0.0
+        ):
+            raise ValueError(f"Expected finite positive depth, got {depth!r}")
+        tool = Part.wrap_cylinder(
+            sketch, radius, plane, depth=float(depth), outward=not deboss
+        )
+        return self.cut(tool) if deboss else self.union(tool)
+
+    def heal(
+        self,
+        *,
+        unify_same_domain: bool = True,
+        fix_small_faces: bool = True,
+        sew: bool = False,
+        tolerance: float = 1e-4,
+    ) -> Part:
+        return self._modified(
+            "heal",
+            _kernel().heal(
+                self.shape_id,
+                unify_same_domain=unify_same_domain,
+                fix_small_faces=fix_small_faces,
+                sew=sew,
+                tolerance=tolerance,
+            ),
+        )
+
+    def defeature(self, faces: Selection, *, fuzzy_tol: float = 0.0) -> Part:
+        return self._modified(
+            "defeature",
+            _kernel().defeature(self.shape_id, _ids(faces), fuzzy_tol=fuzzy_tol),
+        )
 
     def fillet(
         self,

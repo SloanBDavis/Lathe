@@ -16,7 +16,7 @@ from OCP.Bnd import Bnd_Box
 from OCP.BOPAlgo import BOPAlgo_ArgumentAnalyzer
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
-from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeFace,
@@ -66,7 +66,7 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from . import _occt_curves, _occt_features, _occt_surfaces
+from . import _occt_bop, _occt_curves, _occt_features, _occt_surfaces
 from .protocol import (
     BBox,
     CoonsStyle,
@@ -78,6 +78,7 @@ from .protocol import (
     FaceId,
     FilletShape,
     FillingContinuity,
+    GlueMode,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -86,6 +87,7 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    SectionResult,
     ShapeId,
     Tessellation,
     ValidationResult,
@@ -342,6 +344,8 @@ class OcctKernel:
             usd_brep_native=False,
             curves_3d=True,
             freeform_surfaces=True,
+            fuzzy_booleans=True,
+            defeaturing=True,
         )
 
     def _register(self, arena, shape):
@@ -711,20 +715,112 @@ class OcctKernel:
         op: Literal["union", "cut", "intersect"],
         target: ShapeId,
         tools: Sequence[ShapeId],
+        *,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
     ) -> ShapeId:
-        _require(tools, "No boolean tools")
-        base = self._shapes[target]
-        cutters = [self._shapes[t] for t in tools]
-        builder = {
-            "union": BRepAlgoAPI_Fuse,
-            "cut": BRepAlgoAPI_Cut,
-            "intersect": BRepAlgoAPI_Common,
-        }[op]()
-        builder.SetNonDestructive(True)
-        builder.SetArguments(_shape_list([base]))
-        builder.SetTools(_shape_list(cutters))
-        builder.Build()
-        return self._feature(builder, [base, *cutters])
+        return _occt_bop.boolean(
+            self,
+            op,
+            target,
+            tools,
+            fuzzy_tol=fuzzy_tol,
+            glue=glue,
+            simplify=simplify,
+        )
+
+    @_operation("BOOLEAN_FAILED")
+    def split(
+        self,
+        target: ShapeId,
+        tools: Sequence[ShapeId | Plane],
+        *,
+        fuzzy_tol: float = 0.0,
+        keep_merged: bool = False,
+    ) -> list[ShapeId]:
+        return _occt_bop.split(
+            self, target, tools, fuzzy_tol=fuzzy_tol, keep_merged=keep_merged
+        )
+
+    @_operation()
+    def section(
+        self,
+        shape: ShapeId,
+        tool: Plane | ShapeId,
+        *,
+        approximate: bool = True,
+        deflection: float = 0.05,
+    ) -> SectionResult:
+        return _occt_bop.section(
+            self, shape, tool, approximate=approximate, deflection=deflection
+        )
+
+    @_operation()
+    def project_wire(
+        self,
+        wire: WireId,
+        target: ShapeId,
+        *,
+        direction: Vec3 | None = None,
+    ) -> list[WireId]:
+        return _occt_bop.project_wire(self, wire, target, direction=direction)
+
+    @_operation("BOOLEAN_FAILED")
+    def imprint(
+        self,
+        shape: ShapeId,
+        wire: WireId,
+        *,
+        direction: Vec3 | None = None,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        return _occt_bop.imprint(
+            self, shape, wire, direction=direction, fuzzy_tol=fuzzy_tol
+        )
+
+    @_operation()
+    def wrap_cylinder(
+        self,
+        curves: Sequence[Curve2D],
+        radius: float,
+        plane: Plane,
+        *,
+        depth: float = 0.0,
+        outward: bool = True,
+    ) -> ShapeId:
+        return _occt_bop.wrap_cylinder(
+            self, curves, radius, plane, depth=depth, outward=outward
+        )
+
+    @_operation()
+    def heal(
+        self,
+        shape: ShapeId,
+        *,
+        unify_same_domain: bool = True,
+        fix_small_faces: bool = True,
+        sew: bool = False,
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        return _occt_bop.heal(
+            self,
+            shape,
+            unify_same_domain=unify_same_domain,
+            fix_small_faces=fix_small_faces,
+            sew=sew,
+            tolerance=tolerance,
+        )
+
+    @_operation("BOOLEAN_FAILED")
+    def defeature(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        *,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        return _occt_bop.defeature(self, shape, faces, fuzzy_tol=fuzzy_tol)
 
     def _selection(self, shape, kind, handles):
         _require(handles, f"Empty {kind} selection")

@@ -38,6 +38,7 @@ from .protocol import (
     FaceId,
     FilletShape,
     FillingContinuity,
+    GlueMode,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -45,6 +46,7 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    SectionResult,
     ShapeId,
     Tessellation,
     ValidationResult,
@@ -340,8 +342,104 @@ class _NativeAdapter:
         op: Literal["union", "cut", "intersect"],
         target: ShapeId,
         tools: Sequence[ShapeId],
+        *,
+        fuzzy_tol: float = 0.0,
+        glue: GlueMode = "off",
+        simplify: bool = False,
     ) -> ShapeId:
-        return self._call("boolean", op, target, tools)
+        kwargs: dict[str, object] = {}
+        if fuzzy_tol != 0.0:
+            kwargs["fuzzy_tol"] = fuzzy_tol
+        if glue != "off":
+            kwargs["glue"] = glue
+        if simplify:
+            kwargs["simplify"] = simplify
+        return self._call("boolean", op, target, tools, **kwargs)
+
+    def split(
+        self,
+        target: ShapeId,
+        tools: Sequence[ShapeId | Plane],
+        *,
+        fuzzy_tol: float = 0.0,
+        keep_merged: bool = False,
+    ) -> list[ShapeId]:
+        return self._call(
+            "split", target, tools, fuzzy_tol=fuzzy_tol, keep_merged=keep_merged
+        )
+
+    def section(
+        self,
+        shape: ShapeId,
+        tool: Plane | ShapeId,
+        *,
+        approximate: bool = True,
+        deflection: float = 0.05,
+    ) -> SectionResult:
+        return self._call(
+            "section", shape, tool, approximate=approximate, deflection=deflection
+        )
+
+    def project_wire(
+        self,
+        wire: WireId,
+        target: ShapeId,
+        *,
+        direction: Vec3 | None = None,
+    ) -> list[WireId]:
+        return self._call("project_wire", wire, target, direction=direction)
+
+    def imprint(
+        self,
+        shape: ShapeId,
+        wire: WireId,
+        *,
+        direction: Vec3 | None = None,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        return self._call(
+            "imprint", shape, wire, direction=direction, fuzzy_tol=fuzzy_tol
+        )
+
+    def wrap_cylinder(
+        self,
+        curves: Sequence[Curve2D],
+        radius: float,
+        plane: Plane,
+        *,
+        depth: float = 0.0,
+        outward: bool = True,
+    ) -> ShapeId:
+        return self._call(
+            "wrap_cylinder", curves, radius, plane, depth=depth, outward=outward
+        )
+
+    def heal(
+        self,
+        shape: ShapeId,
+        *,
+        unify_same_domain: bool = True,
+        fix_small_faces: bool = True,
+        sew: bool = False,
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        return self._call(
+            "heal",
+            shape,
+            unify_same_domain=unify_same_domain,
+            fix_small_faces=fix_small_faces,
+            sew=sew,
+            tolerance=tolerance,
+        )
+
+    def defeature(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        *,
+        fuzzy_tol: float = 0.0,
+    ) -> ShapeId:
+        return self._call("defeature", shape, faces, fuzzy_tol=fuzzy_tol)
 
     def fillet(
         self,
