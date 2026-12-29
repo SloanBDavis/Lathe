@@ -5,6 +5,8 @@ from __future__ import annotations
 import ast
 import asyncio
 import logging
+import math
+import os
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -45,20 +47,267 @@ def _coerce_param_value(existing_node: ast.AST, value: Any) -> Any:
     try:
         existing = ast.literal_eval(existing_node)
     except (ValueError, SyntaxError):
-        return value
+        existing = None
     if type(existing) is float and type(value) is int:
-        return float(value)
-    if type(existing) is int and type(value) is float and value.is_integer():
-        return int(value)
+        value = float(value)
+    elif type(existing) is int and type(value) is float and value.is_integer():
+        value = int(value)
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("Parameter override must be a finite number")
     return value
 
 
+def _has_llm_configuration() -> bool:
+    if (
+        os.environ.get("CAD_LLM_API_KEY", "").strip()
+        or os.environ.get("OPENAI_API_KEY", "").strip()
+    ):
+        return True
+    base_url = os.environ.get("CAD_LLM_BASE_URL", "").strip()
+    return bool(base_url) and "api.openai.com" not in base_url
+
+
+def _extract_target_names(target: ast.AST) -> set[str]:
+    names: set[str] = set()
+    if isinstance(target, ast.Name):
+        names.add(target.id)
+    elif isinstance(target, (ast.Tuple, ast.List)):
+        for elt in target.elts:
+            names.update(_extract_target_names(elt))
+    elif isinstance(target, ast.Starred):
+        names.update(_extract_target_names(target.value))
+    return names
+
+
+def _extract_pattern_names(pattern: ast.pattern) -> set[str]:
+    names: set[str] = set()
+    for node in ast.walk(pattern):
+        if isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name is not None:
+            names.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest is not None:
+            names.add(node.rest)
+    return names
+
+
+def _collect_scope_bindings(
+    stmts: list[ast.stmt],
+    target_name: str,
+    *,
+    is_direct: bool = True,
+) -> list[tuple[ast.stmt, bool]]:
+    """Collect statements binding or deleting target_name in one lexical scope."""
+    found: list[tuple[ast.stmt, bool]] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if stmt.name == target_name:
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, ast.Assign):
+            if any(target_name in _extract_target_names(t) for t in stmt.targets):
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, ast.AnnAssign):
+            if (
+                isinstance(stmt.target, ast.Name)
+                and stmt.target.id == target_name
+                and stmt.value is not None
+            ):
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, ast.AugAssign):
+            if isinstance(stmt.target, ast.Name) and stmt.target.id == target_name:
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, (ast.Import, ast.ImportFrom)):
+            for alias in stmt.names:
+                bound = alias.asname or alias.name.split(".", 1)[0]
+                if bound == target_name:
+                    found.append((stmt, is_direct))
+                    break
+        elif isinstance(stmt, ast.Delete):
+            if any(target_name in _extract_target_names(t) for t in stmt.targets):
+                found.append((stmt, is_direct))
+        elif isinstance(stmt, (ast.If, ast.While)):
+            found.extend(
+                _collect_scope_bindings(stmt.body, target_name, is_direct=False)
+            )
+            found.extend(
+                _collect_scope_bindings(stmt.orelse, target_name, is_direct=False)
+            )
+        elif isinstance(stmt, (ast.For, ast.AsyncFor)):
+            if target_name in _extract_target_names(stmt.target):
+                found.append((stmt, False))
+            found.extend(
+                _collect_scope_bindings(stmt.body, target_name, is_direct=False)
+            )
+            found.extend(
+                _collect_scope_bindings(stmt.orelse, target_name, is_direct=False)
+            )
+        elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                if (
+                    item.optional_vars is not None
+                    and target_name in _extract_target_names(item.optional_vars)
+                ):
+                    found.append((stmt, False))
+                    break
+            found.extend(
+                _collect_scope_bindings(stmt.body, target_name, is_direct=False)
+            )
+        elif isinstance(stmt, (ast.Try, ast.TryStar)):
+            found.extend(
+                _collect_scope_bindings(stmt.body, target_name, is_direct=False)
+            )
+            for handler in stmt.handlers:
+                if handler.name == target_name:
+                    found.append((stmt, False))
+                found.extend(
+                    _collect_scope_bindings(
+                        handler.body, target_name, is_direct=False
+                    )
+                )
+            found.extend(
+                _collect_scope_bindings(stmt.orelse, target_name, is_direct=False)
+            )
+            found.extend(
+                _collect_scope_bindings(stmt.finalbody, target_name, is_direct=False)
+            )
+        elif isinstance(stmt, ast.Match):
+            for case in stmt.cases:
+                if target_name in _extract_pattern_names(case.pattern):
+                    found.append((stmt, False))
+                found.extend(
+                    _collect_scope_bindings(case.body, target_name, is_direct=False)
+                )
+    return found
+
+
+def _has_attr_mutation(
+    stmts: list[ast.stmt], owner_names: set[str], attr_name: str
+) -> bool:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        for node in ast.walk(stmt):
+            if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign, ast.Delete)):
+                targets = (
+                    node.targets
+                    if isinstance(node, (ast.Assign, ast.Delete))
+                    else [node.target]
+                )
+                for target in targets:
+                    if (
+                        isinstance(target, ast.Attribute)
+                        and isinstance(target.value, ast.Name)
+                        and target.value.id in owner_names
+                        and target.attr == attr_name
+                    ):
+                        return True
+    return False
+
+
+def _resolve_params_class(tree: ast.Module) -> tuple[ast.ClassDef, set[str]]:
+    name = "PARAMS"
+    seen: set[str] = set()
+    while True:
+        if name in seen:
+            raise ValueError(f"Cyclic PARAMS alias involving {name!r}")
+        seen.add(name)
+        bindings = _collect_scope_bindings(tree.body, name)
+        if not bindings:
+            raise ValueError(
+                f"Could not resolve active PARAMS declaration: {name!r} not found"
+            )
+        if len(bindings) > 1 or not bindings[0][1]:
+            raise ValueError(f"Ambiguous PARAMS definition for {name!r}")
+        stmt = bindings[0][0]
+        if isinstance(stmt, ast.ClassDef):
+            return stmt, seen
+        if (
+            isinstance(stmt, ast.Assign)
+            and len(stmt.targets) == 1
+            and isinstance(stmt.targets[0], ast.Name)
+            and isinstance(stmt.value, ast.Name)
+        ):
+            name = stmt.value.id
+            continue
+        if (
+            isinstance(stmt, ast.AnnAssign)
+            and isinstance(stmt.target, ast.Name)
+            and isinstance(stmt.value, ast.Name)
+        ):
+            name = stmt.value.id
+            continue
+        raise ValueError(
+            f"Active PARAMS binding {name!r} is not a statically resolvable class"
+        )
+
+
+def _resolve_param_default_node(params_class: ast.ClassDef, name: str) -> ast.AST:
+    bindings = _collect_scope_bindings(params_class.body, name)
+    if not bindings:
+        raise ValueError(
+            f"Unresolved parameter {name!r} in active {params_class.name} class"
+        )
+    if len(bindings) > 1 or not bindings[0][1]:
+        raise ValueError(
+            f"Ambiguous declaration for parameter {name!r} in {params_class.name}"
+        )
+    stmt = bindings[0][0]
+    value_node: ast.AST | None = None
+    if (
+        isinstance(stmt, ast.Assign)
+        and len(stmt.targets) == 1
+        and isinstance(stmt.targets[0], ast.Name)
+        and stmt.targets[0].id == name
+    ) or (
+        isinstance(stmt, ast.AnnAssign)
+        and isinstance(stmt.target, ast.Name)
+        and stmt.target.id == name
+        and stmt.value is not None
+    ):
+        value_node = stmt.value
+    else:
+        raise ValueError(
+            f"Ambiguous or unsupported declaration for parameter {name!r} "
+            f"in {params_class.name}"
+        )
+
+    if not _is_param_call(value_node):
+        raise ValueError(
+            f"Parameter {name!r} in {params_class.name} is not declared with Param(...)"
+        )
+
+    assert isinstance(value_node, ast.Call)
+    default_kws = [kw.value for kw in value_node.keywords if kw.arg == "default"]
+    has_pos = bool(value_node.args)
+    if len(default_kws) > 1 or (default_kws and has_pos):
+        raise ValueError(
+            f"Ambiguous default argument for parameter {name!r} in {params_class.name}"
+        )
+
+    if default_kws:
+        target_node = default_kws[0]
+    elif has_pos:
+        if isinstance(value_node.args[0], ast.Starred):
+            raise ValueError(
+                f"Cannot rewrite starred default argument for parameter {name!r}"
+            )
+        target_node = value_node.args[0]
+    else:
+        raise ValueError(
+            f"Parameter {name!r} in {params_class.name} has no explicit default argument"
+        )
+
+    if target_node.end_lineno is None or target_node.end_col_offset is None:
+        raise ValueError(f"Could not determine source span for parameter {name!r}")
+    return target_node
+
+
 def commit_params_to_source(source: str, overrides: Mapping[str, Any]) -> str:
-    """Update Param(...) default values in model.py source using AST spans."""
+    """Update Param(...) default values in active PARAMS declarations using AST spans."""
     if not overrides:
         return source
 
     tree = ast.parse(source)
+    params_class, owner_names = _resolve_params_class(tree)
+
     lines = source.splitlines(keepends=True)
     line_starts: list[int] = []
     offset = 0
@@ -70,61 +319,19 @@ def commit_params_to_source(source: str, overrides: Mapping[str, Any]) -> str:
         char_col = len(lines[lineno - 1].encode("utf-8")[:byte_col].decode("utf-8"))
         return line_starts[lineno - 1] + char_col
 
-    containers: list[list[ast.stmt]] = [tree.body]
-    for node in tree.body:
-        if isinstance(node, ast.ClassDef):
-            containers.append(node.body)
-
     edits: list[tuple[int, int, str]] = []
-    for stmts in containers:
-        for stmt in stmts:
-            name: str | None = None
-            value_node: ast.AST | None = None
-            if (
-                isinstance(stmt, ast.Assign)
-                and len(stmt.targets) == 1
-                and isinstance(stmt.targets[0], ast.Name)
-            ):
-                name = stmt.targets[0].id
-                value_node = stmt.value
-            elif (
-                isinstance(stmt, ast.AnnAssign)
-                and isinstance(stmt.target, ast.Name)
-                and stmt.value is not None
-            ):
-                name = stmt.target.id
-                value_node = stmt.value
-
-            if (
-                name is None
-                or name not in overrides
-                or value_node is None
-                or not _is_param_call(value_node)
-            ):
-                continue
-
-            assert isinstance(value_node, ast.Call)
-            target_node: ast.AST | None = None
-            for kw in value_node.keywords:
-                if kw.arg == "default":
-                    target_node = kw.value
-                    break
-            if target_node is None and value_node.args:
-                target_node = value_node.args[0]
-            if (
-                target_node is None
-                or target_node.end_lineno is None
-                or target_node.end_col_offset is None
-            ):
-                continue
-
-            start = to_char_offset(target_node.lineno, target_node.col_offset)
-            end = to_char_offset(target_node.end_lineno, target_node.end_col_offset)
-            coerced = _coerce_param_value(target_node, overrides[name])
-            edits.append((start, end, repr(coerced)))
-
-    if not edits:
-        return source
+    for name, value in overrides.items():
+        if _has_attr_mutation(tree.body, owner_names, name):
+            raise ValueError(
+                f"Ambiguous mutation for parameter {name!r} outside {params_class.name}"
+            )
+        target_node = _resolve_param_default_node(params_class, name)
+        assert target_node.end_lineno is not None
+        assert target_node.end_col_offset is not None
+        start = to_char_offset(target_node.lineno, target_node.col_offset)
+        end = to_char_offset(target_node.end_lineno, target_node.end_col_offset)
+        coerced = _coerce_param_value(target_node, value)
+        edits.append((start, end, repr(coerced)))
 
     updated = source
     for start, end, replacement in sorted(edits, key=lambda item: item[0], reverse=True):
@@ -294,12 +501,18 @@ class ServerState:
     def _resolve_prompt_runner(self) -> PromptRunner | None:
         if self.prompt_runner is not None:
             return self.prompt_runner
+        if not _has_llm_configuration():
+            return None
         try:
+            from cad.agent.llm import OpenAICompatibleClient
             from cad.agent.loop import AgentLoop
         except ImportError:
             return None
         try:
-            self.prompt_runner = AgentLoop()
+            self.prompt_runner = AgentLoop(
+                toolset=self.toolset,
+                llm=OpenAICompatibleClient(),
+            )
         except (TypeError, ValueError, RuntimeError, OSError):
             return None
         return self.prompt_runner
@@ -355,11 +568,53 @@ class ServerState:
                 "report": report.model_dump(mode="json"),
             }
 
+    def _resolve_export_path(self, output_path: str | None) -> Path:
+        workspace = self.model_path.parent.resolve()
+        if output_path is None:
+            raw_path = Path(f"{self.model_path.stem}.step")
+        else:
+            if "\x00" in output_path or not output_path.strip():
+                raise ValueError("Invalid STEP export destination")
+            if output_path.endswith(("/", "\\")):
+                raise ValueError("STEP export destination must be a file path")
+            raw_path = Path(output_path)
+
+        try:
+            if not raw_path.is_absolute():
+                cur = workspace
+                for part in raw_path.parts:
+                    cur = cur / part
+                    if not cur.resolve(strict=False).is_relative_to(workspace):
+                        raise ValueError(
+                            "STEP export destination must stay within the model workspace"
+                        )
+                candidate = workspace / raw_path
+            else:
+                candidate = raw_path
+            resolved = candidate.resolve(strict=False)
+        except (OSError, RuntimeError) as exc:
+            raise ValueError(f"Invalid STEP export destination: {exc}") from exc
+
+        if not resolved.is_relative_to(workspace):
+            raise ValueError(
+                "STEP export destination must stay within the model workspace"
+            )
+        if resolved == self.model_path:
+            raise ValueError(
+                "STEP export destination cannot overwrite the model source"
+            )
+        if resolved.suffix.lower() not in {".step", ".stp"}:
+            raise ValueError("STEP export destination must end with .step or .stp")
+        if resolved.exists() and resolved.is_dir():
+            raise ValueError("STEP export destination cannot be a directory")
+        return resolved
+
     async def export_step(self, output_path: str | None = None) -> dict[str, Any]:
+        target = self._resolve_export_path(output_path)
         await self.ensure_built()
         async with self._build_lock:
-            target = output_path or f"{self.model_path.stem}.step"
-            result = await asyncio.to_thread(self.toolset.export_step, target)
+            target = self._resolve_export_path(output_path)
+            result = await asyncio.to_thread(self.toolset.export_step, str(target))
             return {
                 "ok": bool(result["ok"]),
                 "path": str(result["output_path"]),
@@ -515,7 +770,7 @@ def create_app(
     ) -> dict[str, Any]:
         try:
             return await state.export_step(body.output_path if body else None)
-        except RuntimeError as exc:
+        except (ValueError, RuntimeError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     @app.websocket("/ws")

@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from fastapi.testclient import TestClient
 
+from cad.agent.llm import OpenAICompatibleClient
+from cad.agent.loop import AgentLoop
 from cad.agent.tools import CadToolset
 from cad.runtime.models import BuildReport, PickMap, SelectionContext
 from cad.server import commit_params_to_source, create_app
@@ -380,3 +382,314 @@ def test_static_dir_mount_and_watcher_rebuild(
             assert second["report"]["bodies"][0]["volume"] == pytest.approx(
                 1500.0, rel=1e-4
             )
+
+
+def test_prompt_endpoint_unconfigured_without_llm_env(
+    model_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for var in ("OPENAI_API_KEY", "CAD_LLM_API_KEY", "CAD_LLM_BASE_URL"):
+        monkeypatch.delenv(var, raising=False)
+
+    app = create_app(model_file, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        resp = client.post("/api/prompt", json={"prompt": "Widen the block"})
+        assert resp.status_code == 200
+        payload = resp.json()
+        assert payload["ok"] is False
+        assert payload["summary"] == "No prompt runner is configured"
+        assert payload["report"]["ok"] is True
+        assert payload["report"]["bodies"][0]["volume"] == pytest.approx(
+            1000.0, rel=1e-4
+        )
+        assert app.state.server.prompt_runner is None
+
+
+def test_prompt_endpoint_lazily_wires_and_reuses_default_agent_loop(
+    model_file: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("CAD_LLM_API_KEY", raising=False)
+    monkeypatch.delenv("CAD_LLM_BASE_URL", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-dummy-test-key")
+
+    seen_runners: list[AgentLoop] = []
+    seen_calls: list[dict[str, Any]] = []
+    target_widths = [20.0, 25.0]
+
+    def fake_run_edit(
+        self: AgentLoop,
+        model_path: Path,
+        prompt: str,
+        selection: SelectionContext | None = None,
+        kernel: str = "occt",
+    ) -> dict[str, Any]:
+        seen_runners.append(self)
+        seen_calls.append(
+            {
+                "model_path": model_path,
+                "prompt": prompt,
+                "selection": selection,
+                "kernel": kernel,
+            }
+        )
+        new_width = target_widths[len(seen_calls) - 1]
+        source = model_path.read_text(encoding="utf-8")
+        model_path.write_text(
+            commit_params_to_source(source, {"width": new_width}),
+            encoding="utf-8",
+        )
+        return {"ok": True, "summary": f"Updated width to {new_width} mm"}
+
+    monkeypatch.setattr(AgentLoop, "run_edit", fake_run_edit)
+
+    app = create_app(model_file, kernel="occt", enable_watcher=False)
+    assert app.state.server.prompt_runner is None
+
+    with TestClient(app) as client:
+        first_resp = client.post(
+            "/api/prompt", json={"prompt": "Set width to 20 mm"}
+        )
+        assert first_resp.status_code == 200
+        first_data = first_resp.json()
+        assert first_data["ok"] is True
+        assert first_data["summary"] == "Updated width to 20.0 mm"
+        assert first_data["report"]["ok"] is True
+        assert first_data["report"]["bodies"][0]["volume"] == pytest.approx(
+            2000.0, rel=1e-4
+        )
+
+        runner = app.state.server.prompt_runner
+        assert isinstance(runner, AgentLoop)
+        assert runner.toolset is app.state.server.toolset
+        assert isinstance(runner.llm, OpenAICompatibleClient)
+        assert runner.llm.api_key == "sk-dummy-test-key"
+
+        second_resp = client.post(
+            "/api/prompt", json={"prompt": "Set width to 25 mm"}
+        )
+        assert second_resp.status_code == 200
+        second_data = second_resp.json()
+        assert second_data["ok"] is True
+        assert second_data["summary"] == "Updated width to 25.0 mm"
+        assert second_data["report"]["ok"] is True
+        assert second_data["report"]["bodies"][0]["volume"] == pytest.approx(
+            2500.0, rel=1e-4
+        )
+
+    assert len(seen_runners) == 2
+    assert seen_runners[0] is seen_runners[1]
+    assert seen_runners[0] is app.state.server.prompt_runner
+    assert seen_calls[0]["model_path"] == model_file.resolve()
+    assert seen_calls[0]["kernel"] == "occt"
+    assert "width = Param(25.0," in model_file.read_text(encoding="utf-8")
+
+
+def test_commit_params_targets_only_active_params_and_rejects_ambiguous(
+    tmp_path: Path,
+) -> None:
+    multi_class_source = """\
+# Keep top-level comment
+from cad.dsl import Param, Params, Part
+
+width = Param(7.0)  # unrelated module-level declaration
+
+
+class Other(Params):
+    width = Param(9.0)  # must stay 9.0
+
+
+class PARAMS(Params):
+    width = Param(10.0, min=5.0, max=40.0)  # active width
+    depth = Param(20.0, min=5.0, max=40.0)
+    height = Param(5.0, min=2.0, max=20.0)
+
+
+def build(p):
+    return Part.box(p.width, p.depth, p.height)
+"""
+    model_path = tmp_path / "model.py"
+    model_path.write_text(multi_class_source, encoding="utf-8")
+
+    app = create_app(model_path, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        assert client.post("/api/params", json={"params": {"width": 15.0}}).status_code == 200
+        commit_resp = client.post("/api/params/commit", json={})
+        assert commit_resp.status_code == 200
+        payload = commit_resp.json()
+        assert payload["ok"] is True
+        assert payload["report"]["bodies"][0]["volume"] == pytest.approx(
+            1500.0, rel=1e-4
+        )
+        assert client.get("/api/state").json()["dirty_params"] is False
+
+    disk_source = model_path.read_text(encoding="utf-8")
+    assert "# Keep top-level comment" in disk_source
+    assert "width = Param(7.0)  # unrelated module-level declaration" in disk_source
+    assert "class Other(Params):\n    width = Param(9.0)  # must stay 9.0" in disk_source
+    assert (
+        "class PARAMS(Params):\n    width = Param(15.0, min=5.0, max=40.0)  # active width"
+        in disk_source
+    )
+
+    # Alias PARAMS = ActiveParams should only rewrite ActiveParams
+    aliased_source = """\
+from cad.dsl import Param, Params
+
+
+class Other(Params):
+    width = Param(9.0)
+
+
+class ActiveParams(Params):
+    width = Param(10.0)
+
+
+PARAMS = ActiveParams
+"""
+    aliased_updated = commit_params_to_source(aliased_source, {"width": 18.0})
+    assert "class Other(Params):\n    width = Param(9.0)" in aliased_updated
+    assert "class ActiveParams(Params):\n    width = Param(18.0)" in aliased_updated
+
+    # Ambiguous or unresolved declarations must raise ValueError
+    with pytest.raises(ValueError, match="Ambiguous"):
+        commit_params_to_source(
+            "class PARAMS(Params):\n    width = Param(10)\n    width = Param(12)\n",
+            {"width": 15},
+        )
+    with pytest.raises(ValueError, match="Ambiguous"):
+        commit_params_to_source(
+            "class PARAMS(Params):\n    width = depth = Param(10)\n",
+            {"width": 15},
+        )
+    with pytest.raises(ValueError, match="Unresolved"):
+        commit_params_to_source(
+            "class PARAMS(Params):\n    width = Param(10)\n",
+            {"width": 15, "missing": 3},
+        )
+    with pytest.raises(ValueError, match="PARAMS"):
+        commit_params_to_source(
+            "class Other(Params):\n    width = Param(10)\n",
+            {"width": 15},
+        )
+
+
+def test_unresolved_param_commit_returns_400_with_unchanged_source_and_dirty_state(
+    tmp_path: Path,
+) -> None:
+    helper_param_model = """\
+from cad.dsl import Param, Params, Part
+
+
+def _width_param():
+    return Param(10.0, min=5.0, max=40.0, unit="mm")
+
+
+class PARAMS(Params):
+    width = _width_param()
+    depth = Param(20.0, min=5.0, max=40.0, unit="mm")
+    height = Param(5.0, min=2.0, max=20.0, unit="mm")
+
+
+def build(p):
+    return Part.box(p.width, p.depth, p.height)
+"""
+    model_path = tmp_path / "model.py"
+    model_path.write_text(helper_param_model, encoding="utf-8")
+
+    app = create_app(model_path, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        override_resp = client.post(
+            "/api/params", json={"params": {"width": 20.0, "depth": 25.0}}
+        )
+        assert override_resp.status_code == 200
+        override_report = override_resp.json()
+        assert override_report["ok"] is True
+        assert override_report["bodies"][0]["volume"] == pytest.approx(
+            2500.0, rel=1e-4
+        )
+        assert client.get("/api/state").json()["dirty_params"] is True
+
+        commit_resp = client.post("/api/params/commit", json={})
+        assert commit_resp.status_code == 400
+        assert model_path.read_text(encoding="utf-8") == helper_param_model
+        assert client.get("/api/state").json()["dirty_params"] is True
+        assert app.state.server.params_override == {"width": 20.0, "depth": 25.0}
+
+
+def test_export_step_rejects_unsafe_destinations_and_roundtrips_nested_export(
+    tmp_path: Path,
+) -> None:
+    workspace = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    workspace.mkdir()
+    outside.mkdir()
+
+    model_file = workspace / "model.py"
+    model_file.write_text(BOX_MODEL, encoding="utf-8")
+
+    outside_sentinel = tmp_path / "outside_sentinel.step"
+    outside_sentinel.write_text("OUTSIDE_SENTINEL", encoding="utf-8")
+
+    outside_dir_sentinel = outside / "escape.step"
+    outside_dir_sentinel.write_text("OUTSIDE_DIR_SENTINEL", encoding="utf-8")
+
+    inside_txt_sentinel = workspace / "notes.txt"
+    inside_txt_sentinel.write_text("INSIDE_TXT_SENTINEL", encoding="utf-8")
+
+    (workspace / "link_outside.step").symlink_to(outside_sentinel)
+    (workspace / "link_dir").symlink_to(outside)
+    (workspace / "link_model.step").symlink_to(model_file)
+    (workspace / "link_txt.step").symlink_to(inside_txt_sentinel)
+
+    app = create_app(model_file, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        bad_destinations = [
+            "model.py",
+            "./model.py",
+            str(model_file),
+            "../outside_sentinel.step",
+            str(outside_sentinel),
+            "notes.txt",
+            "link_outside.step",
+            "link_dir/escape.step",
+            "link_dir/nested/new.step",
+            "link_model.step",
+            "link_txt.step",
+            "",
+        ]
+        for destination in bad_destinations:
+            resp = client.post(
+                "/api/export-step", json={"output_path": destination}
+            )
+            assert resp.status_code == 400, f"Expected 400 for {destination!r}"
+
+        assert model_file.read_text(encoding="utf-8") == BOX_MODEL
+        assert outside_sentinel.read_text(encoding="utf-8") == "OUTSIDE_SENTINEL"
+        assert (
+            outside_dir_sentinel.read_text(encoding="utf-8") == "OUTSIDE_DIR_SENTINEL"
+        )
+        assert inside_txt_sentinel.read_text(encoding="utf-8") == "INSIDE_TXT_SENTINEL"
+        assert not (outside / "nested").exists()
+
+        nested_step = client.post(
+            "/api/export-step", json={"output_path": "exports/v1/nested_box.step"}
+        )
+        assert nested_step.status_code == 200
+        nested_payload = nested_step.json()
+        assert nested_payload["ok"] is True
+        assert nested_payload["roundtrip_valid"] is True
+        nested_path = Path(nested_payload["path"])
+        assert nested_path == (workspace / "exports/v1/nested_box.step").resolve()
+        assert nested_path.is_file()
+        assert nested_path.read_bytes().startswith(b"ISO-10303-21")
+
+        nested_stp = client.post(
+            "/api/export-step", json={"output_path": "exports/v2/nested_box.stp"}
+        )
+        assert nested_stp.status_code == 200
+        stp_payload = nested_stp.json()
+        assert stp_payload["ok"] is True
+        assert stp_payload["roundtrip_valid"] is True
+        stp_path = Path(stp_payload["path"])
+        assert stp_path == (workspace / "exports/v2/nested_box.stp").resolve()
+        assert stp_path.is_file()
+        assert stp_path.read_bytes().startswith(b"ISO-10303-21")
