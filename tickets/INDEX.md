@@ -27,6 +27,7 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F005 | Preserve complete rendered cache entries and repair F003 acceptance | todo | F003 | [F005-sandbox-cache-consistency.md](F005-sandbox-cache-consistency.md) |
 | F006 | Guard agent edits and validate critic responses and diff insertions | todo | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
 | F007 | Wire the default prompt runner and protect model and export writes | todo | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
+| F008 | Grade the visual rubric independently in agent evals | todo | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
 
 ## Dependency Graph & Parallel Waves
 
