@@ -22,6 +22,7 @@ OffsetJoin = Literal["arc", "intersection"]
 FillingContinuity = Literal["g0", "g1", "g2"]
 CoonsStyle = Literal["stretch", "coons", "curved"]
 GlueMode = Literal["off", "shift", "full"]
+PointClassification = Literal["in", "out", "on"]
 
 
 @dataclass(frozen=True)
@@ -218,6 +219,34 @@ class MassProperties:
     surface_area: float  # mm^2
     center_of_mass: Vec3  # mm
     inertia_tensor: tuple[tuple[float, float, float], ...]  # unit density
+
+
+@dataclass(frozen=True)
+class PrincipalInertia:
+    moments: Vec3  # principal moments (unit density, mm^5)
+    axes: tuple[Vec3, Vec3, Vec3]  # corresponding unit principal axes
+    radii_of_gyration: Vec3  # mm
+
+
+@dataclass(frozen=True)
+class SurfaceEval:
+    point: Vec3
+    normal: Vec3  # outward face unit normal
+    d1u: Vec3
+    d1v: Vec3
+    gaussian_curvature: float | None = None
+    mean_curvature: float | None = None
+    min_curvature: float | None = None
+    max_curvature: float | None = None
+    min_curvature_dir: Vec3 | None = None
+    max_curvature_dir: Vec3 | None = None
+
+
+@dataclass(frozen=True)
+class CurveEval:
+    point: Vec3
+    tangent: Vec3  # oriented unit tangent
+    curvature: float
 
 
 @dataclass(frozen=True)
@@ -600,6 +629,28 @@ class Kernel(Protocol):
     ) -> ValidationResult: ...
     def bounding_box(self, shape: ShapeId) -> BBox: ...
     def mass_properties(self, shape: ShapeId) -> MassProperties: ...
+    def principal_inertia(self, shape: ShapeId) -> PrincipalInertia: ...
+    def classify_point(
+        self, shape: ShapeId, point: Vec3, tol: float = 1e-6
+    ) -> PointClassification: ...
+    def classify_points(
+        self, shape: ShapeId, points: Sequence[Vec3], tol: float = 1e-6
+    ) -> list[PointClassification]: ...
+    def closest_point(self, shape: ShapeId, point: Vec3) -> DistanceResult: ...
+    def eval_face(
+        self, shape: ShapeId, face: FaceId, u_norm: float = 0.5, v_norm: float = 0.5
+    ) -> SurfaceEval: ...
+    def eval_edge(
+        self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
+    ) -> CurveEval: ...
+    def adjacent_faces(
+        self, shape: ShapeId, face: FaceId
+    ) -> list[EntityDescriptor]: ...
+    def face_edges(self, shape: ShapeId, face: FaceId) -> list[EntityDescriptor]: ...
+    def edge_faces(self, shape: ShapeId, edge: FaceId) -> list[EntityDescriptor]: ...
+    def tangent_edges(
+        self, shape: ShapeId, edge: EdgeId, angle_tol_rad: float = 1e-2
+    ) -> list[EntityDescriptor]: ...
     def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult: ...
     def interference(
         self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0

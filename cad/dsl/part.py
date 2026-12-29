@@ -12,6 +12,7 @@ import numpy as np
 
 from cad.kernel.protocol import (
     BBox,
+    CurveEval,
     DistanceResult,
     EdgeId,
     EntityDescriptor,
@@ -23,8 +24,11 @@ from cad.kernel.protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    PointClassification,
+    PrincipalInertia,
     SectionResult,
     ShapeId,
+    SurfaceEval,
     ValidationResult,
     Vec3,
     WireId,
@@ -34,7 +38,7 @@ from cad.kernel.protocol import (
 
 from .context import current_context
 from .materials import Material
-from .selectors import EdgeSelector, FaceSelector, SolidSelector, Z
+from .selectors import EdgeSelector, EntitySet, FaceSelector, SolidSelector, Z
 
 if TYPE_CHECKING:
     from .curves3d import Wire3D
@@ -49,7 +53,9 @@ def _ids(selection: Selection) -> list[int]:
     return [e.id if isinstance(e, EntityDescriptor) else e for e in selection]
 
 
-def _entity_id(entity: int | EntityDescriptor) -> int:
+def _entity_id(entity: int | EntityDescriptor | EntitySet) -> int:
+    if isinstance(entity, EntitySet):
+        entity = entity.single()
     return entity.id if isinstance(entity, EntityDescriptor) else entity
 
 
@@ -830,13 +836,57 @@ class Part:
         ]
 
     def faces(self) -> FaceSelector:
-        return FaceSelector(_kernel().entities(self.shape_id, "face"))
+        return FaceSelector(
+            _kernel().entities(self.shape_id, "face"), shape_id=self.shape_id
+        )
 
     def edges(self) -> EdgeSelector:
-        return EdgeSelector(_kernel().entities(self.shape_id, "edge"))
+        return EdgeSelector(
+            _kernel().entities(self.shape_id, "edge"), shape_id=self.shape_id
+        )
 
     def solids(self) -> SolidSelector:
-        return SolidSelector(_kernel().entities(self.shape_id, "solid"))
+        return SolidSelector(
+            _kernel().entities(self.shape_id, "solid"), shape_id=self.shape_id
+        )
+
+    def adjacent_faces(
+        self, face: int | EntityDescriptor | FaceSelector
+    ) -> FaceSelector:
+        return FaceSelector(
+            _kernel().adjacent_faces(self.shape_id, FaceId(_entity_id(face))),
+            shape_id=self.shape_id,
+        )
+
+    def edges_of_face(
+        self, face: int | EntityDescriptor | FaceSelector
+    ) -> EdgeSelector:
+        return EdgeSelector(
+            _kernel().face_edges(self.shape_id, FaceId(_entity_id(face))),
+            shape_id=self.shape_id,
+        )
+
+    def faces_of_edge(
+        self, edge: int | EntityDescriptor | EdgeSelector
+    ) -> FaceSelector:
+        return FaceSelector(
+            _kernel().edge_faces(self.shape_id, EdgeId(_entity_id(edge))),
+            shape_id=self.shape_id,
+        )
+
+    def tangent_edges(
+        self,
+        edge: int | EntityDescriptor | EdgeSelector,
+        angle_tol_deg: float = 1.0,
+    ) -> EdgeSelector:
+        return EdgeSelector(
+            _kernel().tangent_edges(
+                self.shape_id,
+                EdgeId(_entity_id(edge)),
+                angle_tol_rad=radians(angle_tol_deg),
+            ),
+            shape_id=self.shape_id,
+        )
 
     def bbox(self) -> BBox:
         return _kernel().bounding_box(self.shape_id)
@@ -857,6 +907,48 @@ class Part:
 
     def mass_properties(self) -> MassProperties:
         return _kernel().mass_properties(self.shape_id)
+
+    def principal_inertia(self) -> PrincipalInertia:
+        return _kernel().principal_inertia(self.shape_id)
+
+    def classify_point(self, point: Vec3, tol: float = 1e-6) -> PointClassification:
+        return _kernel().classify_point(self.shape_id, point, tol=tol)
+
+    def classify_points(
+        self, points: Sequence[Vec3], tol: float = 1e-6
+    ) -> list[PointClassification]:
+        return _kernel().classify_points(self.shape_id, points, tol=tol)
+
+    def contains_point(self, point: Vec3, tol: float = 1e-6) -> bool:
+        """Return True if point lies inside or on the boundary of this solid."""
+        return self.classify_point(point, tol=tol) != "out"
+
+    def closest_point(self, point: Vec3) -> DistanceResult:
+        return _kernel().closest_point(self.shape_id, point)
+
+    def eval_face(
+        self,
+        face: int | EntityDescriptor | FaceSelector,
+        u_norm: float = 0.5,
+        v_norm: float = 0.5,
+    ) -> SurfaceEval:
+        return _kernel().eval_face(
+            self.shape_id,
+            FaceId(_entity_id(face)),
+            u_norm=u_norm,
+            v_norm=v_norm,
+        )
+
+    def eval_edge(
+        self,
+        edge: int | EntityDescriptor | EdgeSelector,
+        t_norm: float = 0.5,
+    ) -> CurveEval:
+        return _kernel().eval_edge(
+            self.shape_id,
+            EdgeId(_entity_id(edge)),
+            t_norm=t_norm,
+        )
 
     def as_multi_solid(self, allow: bool = True) -> Part:
         return replace(self, allow_multi_solid=allow)

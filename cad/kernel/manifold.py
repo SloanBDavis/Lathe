@@ -25,6 +25,7 @@ from .protocol import (
     CoonsStyle,
     Curve2D,
     Curve3D,
+    CurveEval,
     DistanceResult,
     EdgeId,
     Ellipse2D,
@@ -41,8 +42,11 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    PointClassification,
+    PrincipalInertia,
     SectionResult,
     ShapeId,
+    SurfaceEval,
     Tessellation,
     ValidationResult,
     Vec3,
@@ -1350,6 +1354,130 @@ class ManifoldKernel:
             tuple(tuple(float(v) for v in row) for row in props.inertia),
         )
 
+    @_operation
+    def principal_inertia(self, shape: ShapeId) -> PrincipalInertia:
+        mp = self.mass_properties(shape)
+        if not (math.isfinite(mp.volume) and mp.volume > 0.0):
+            raise ValueError("Principal inertia requires a positive-volume solid")
+        tensor = np.asarray(mp.inertia_tensor, dtype=float)
+        vals, vecs = np.linalg.eigh(0.5 * (tensor + tensor.T))
+        order = np.argsort(vals)[::-1]
+        vals = np.maximum(vals[order], 0.0)
+        vecs = vecs[:, order]
+        if float(np.linalg.det(vecs)) < 0.0:
+            vecs[:, 2] = -vecs[:, 2]
+        moments = tuple(float(v) for v in vals)
+        axes = tuple(tuple(float(c) for c in vecs[:, i]) for i in range(3))
+        radii = tuple(float(math.sqrt(v / mp.volume)) for v in vals)
+        return PrincipalInertia(
+            moments=(moments[0], moments[1], moments[2]),
+            axes=(axes[0], axes[1], axes[2]),
+            radii_of_gyration=(radii[0], radii[1], radii[2]),
+        )
+
+    @_operation
+    def classify_points(
+        self, shape: ShapeId, points: Sequence[Vec3], tol: float = 1e-6
+    ) -> list[PointClassification]:
+        if (
+            isinstance(tol, bool)
+            or not isinstance(tol, (int, float))
+            or not math.isfinite(tol)
+            or float(tol) < 0.0
+        ):
+            raise ValueError("Tolerance must be a finite non-negative number")
+        mesh = _mesh(self._shapes[shape])
+        parsed = [_parse_point(pt) for pt in points]
+        if not parsed:
+            return []
+        pts = np.asarray(parsed, dtype=float)
+        _, dists, _ = trimesh.proximity.closest_point_naive(mesh, pts)
+        tol_f = float(tol)
+        results: list[PointClassification] = ["out"] * len(parsed)
+        off_surface = np.nonzero(dists > tol_f)[0]
+        on_surface = np.nonzero(dists <= tol_f)[0]
+        for idx in on_surface:
+            results[int(idx)] = "on"
+        if len(off_surface):
+            wn = _winding_numbers(mesh.triangles, pts[off_surface])
+            for idx, w in zip(off_surface, wn):
+                results[int(idx)] = "in" if w > 0.5 else "out"
+        return results
+
+    @_operation
+    def classify_point(
+        self, shape: ShapeId, point: Vec3, tol: float = 1e-6
+    ) -> PointClassification:
+        return self.classify_points(shape, [point], tol=tol)[0]
+
+    @_operation
+    def closest_point(self, shape: ShapeId, point: Vec3) -> DistanceResult:
+        mesh = _mesh(self._shapes[shape])
+        pt = _parse_point(point)
+        pts = np.asarray([pt], dtype=float)
+        closest, dists, _ = trimesh.proximity.closest_point_naive(mesh, pts)
+        dist = float(dists[0])
+        if dist <= 1e-12 or float(_winding_numbers(mesh.triangles, pts)[0]) > 0.5:
+            return DistanceResult(0.0, pt, pt)
+        foot = tuple(float(c) for c in closest[0])
+        return DistanceResult(dist, pt, (foot[0], foot[1], foot[2]))
+
+    def eval_face(
+        self, shape: ShapeId, face: FaceId, u_norm: float = 0.5, v_norm: float = 0.5
+    ) -> SurfaceEval:
+        del shape, face, u_norm, v_norm
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "eval_face",
+            "Analytic surface evaluation is not supported by ManifoldKernel",
+        )
+
+    def eval_edge(
+        self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
+    ) -> CurveEval:
+        del shape, edge, t_norm
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "eval_edge",
+            "Analytic curve evaluation is not supported by ManifoldKernel",
+        )
+
+    def adjacent_faces(
+        self, shape: ShapeId, face: FaceId
+    ) -> list[EntityDescriptor]:
+        del shape, face
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "adjacent_faces",
+            "B-Rep topology adjacency queries are not supported by ManifoldKernel",
+        )
+
+    def face_edges(self, shape: ShapeId, face: FaceId) -> list[EntityDescriptor]:
+        del shape, face
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "face_edges",
+            "B-Rep topology adjacency queries are not supported by ManifoldKernel",
+        )
+
+    def edge_faces(self, shape: ShapeId, edge: EdgeId) -> list[EntityDescriptor]:
+        del shape, edge
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "edge_faces",
+            "B-Rep topology adjacency queries are not supported by ManifoldKernel",
+        )
+
+    def tangent_edges(
+        self, shape: ShapeId, edge: EdgeId, angle_tol_rad: float = 1e-2
+    ) -> list[EntityDescriptor]:
+        del shape, edge, angle_tol_rad
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "tangent_edges",
+            "B-Rep tangent-chain queries are not supported by ManifoldKernel",
+        )
+
     def _blend(self, shape, edges, d1, d2, rounding, ref_face: FaceId | None = None):
         body = self._shapes[shape]
         if not edges or min(d1, d2) <= 0:
@@ -1641,6 +1769,42 @@ class ManifoldKernel:
     def import_step(self, path: str) -> dict[str, ShapeId]:
         bodies = _read_step(Path(path).read_text(encoding="utf8"))
         return {name: self._store(body) for name, body in bodies.items()}
+
+
+def _parse_point(point: Vec3) -> Vec3:
+    if len(point) != 3:
+        raise ValueError("Expected a 3D point")
+    coords: list[float] = []
+    for c in point:
+        if isinstance(c, bool) or not isinstance(c, (int, float)) or not math.isfinite(c):
+            raise ValueError("Point coordinates must be finite numbers")
+        coords.append(float(c))
+    return coords[0], coords[1], coords[2]
+
+
+def _winding_numbers(triangles: np.ndarray, points: np.ndarray) -> np.ndarray:
+    """Exact generalized winding number (solid angle / 4pi) for watertight meshes."""
+    out = np.empty(len(points), dtype=float)
+    chunk = 64
+    for start in range(0, len(points), chunk):
+        pts = points[start : start + chunk]
+        v0 = triangles[None, :, 0, :] - pts[:, None, :]
+        v1 = triangles[None, :, 1, :] - pts[:, None, :]
+        v2 = triangles[None, :, 2, :] - pts[:, None, :]
+        la = np.linalg.norm(v0, axis=-1)
+        lb = np.linalg.norm(v1, axis=-1)
+        lc = np.linalg.norm(v2, axis=-1)
+        num = np.einsum("ijk,ijk->ij", v0, np.cross(v1, v2))
+        denom = (
+            la * lb * lc
+            + np.einsum("ijk,ijk->ij", v0, v1) * lc
+            + np.einsum("ijk,ijk->ij", v1, v2) * la
+            + np.einsum("ijk,ijk->ij", v2, v0) * lb
+        )
+        out[start : start + chunk] = (
+            2.0 * np.arctan2(num, denom).sum(axis=-1) / (4.0 * math.pi)
+        )
+    return out
 
 
 def _components(size, links):

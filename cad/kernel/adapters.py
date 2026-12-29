@@ -32,6 +32,7 @@ from .protocol import (
     CoonsStyle,
     Curve2D,
     Curve3D,
+    CurveEval,
     DistanceResult,
     EdgeId,
     EntityDescriptor,
@@ -46,8 +47,11 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    PointClassification,
+    PrincipalInertia,
     SectionResult,
     ShapeId,
+    SurfaceEval,
     Tessellation,
     ValidationResult,
     Vec3,
@@ -564,6 +568,48 @@ class _NativeAdapter:
 
     def mass_properties(self, shape: ShapeId) -> MassProperties:
         return self._call("mass_properties", shape)
+
+    def principal_inertia(self, shape: ShapeId) -> PrincipalInertia:
+        return self._call("principal_inertia", shape)
+
+    def classify_point(
+        self, shape: ShapeId, point: Vec3, tol: float = 1e-6
+    ) -> PointClassification:
+        return self._call("classify_point", shape, point, tol=tol)
+
+    def classify_points(
+        self, shape: ShapeId, points: Sequence[Vec3], tol: float = 1e-6
+    ) -> list[PointClassification]:
+        return self._call("classify_points", shape, points, tol=tol)
+
+    def closest_point(self, shape: ShapeId, point: Vec3) -> DistanceResult:
+        return self._call("closest_point", shape, point)
+
+    def eval_face(
+        self, shape: ShapeId, face: FaceId, u_norm: float = 0.5, v_norm: float = 0.5
+    ) -> SurfaceEval:
+        return self._call("eval_face", shape, face, u_norm=u_norm, v_norm=v_norm)
+
+    def eval_edge(
+        self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
+    ) -> CurveEval:
+        return self._call("eval_edge", shape, edge, t_norm=t_norm)
+
+    def adjacent_faces(
+        self, shape: ShapeId, face: FaceId
+    ) -> list[EntityDescriptor]:
+        return self._call("adjacent_faces", shape, face)
+
+    def face_edges(self, shape: ShapeId, face: FaceId) -> list[EntityDescriptor]:
+        return self._call("face_edges", shape, face)
+
+    def edge_faces(self, shape: ShapeId, edge: EdgeId) -> list[EntityDescriptor]:
+        return self._call("edge_faces", shape, edge)
+
+    def tangent_edges(
+        self, shape: ShapeId, edge: EdgeId, angle_tol_rad: float = 1e-2
+    ) -> list[EntityDescriptor]:
+        return self._call("tangent_edges", shape, edge, angle_tol_rad=angle_tol_rad)
 
     def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:
         return self._call("min_distance", a, b)

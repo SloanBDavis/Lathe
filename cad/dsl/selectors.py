@@ -1,10 +1,22 @@
 """Selections use entity centroids, with front facing negative Y."""
 
+from __future__ import annotations
+
 import math
 from collections.abc import Callable, Iterable, Sequence
+from types import MethodType
 from typing import Self
 
-from cad.kernel.protocol import BBox, EntityDescriptor, Vec3
+from cad.kernel.protocol import (
+    BBox,
+    EdgeId,
+    EntityDescriptor,
+    FaceId,
+    ShapeId,
+    Vec3,
+)
+
+from .context import current_context
 
 Axis = Vec3
 X: Axis = (1.0, 0.0, 0.0)
@@ -22,9 +34,55 @@ def _unit(axis: Vec3) -> Vec3:
     return tuple(x / norm for x in axis)
 
 
+def _single_id(entity: int | EntityDescriptor | EntitySet) -> int:
+    if isinstance(entity, EntitySet):
+        entity = entity.single()
+    if isinstance(entity, EntityDescriptor):
+        return entity.id
+    if isinstance(entity, int) and not isinstance(entity, bool):
+        return entity
+    raise TypeError(f"Expected entity handle, descriptor, or singleton selector, got {type(entity).__name__}")
+
+
+def _resolve_shape(
+    bound_shape_id: ShapeId | None, part_or_shape: object | None = None
+) -> ShapeId:
+    if part_or_shape is not None:
+        if hasattr(part_or_shape, "shape_id"):
+            return part_or_shape.shape_id
+        if isinstance(part_or_shape, int) and not isinstance(part_or_shape, bool):
+            return ShapeId(part_or_shape)
+        raise TypeError(f"Expected Part or ShapeId, got {type(part_or_shape).__name__}")
+    if bound_shape_id is not None:
+        return bound_shape_id
+    raise ValueError(
+        "Topology selector requires a selector bound to a Part "
+        "(via part.faces()/part.edges()) or an explicit part argument"
+    )
+
+
+class _DualMethod:
+    """Dispatch a selector query whether called on the class or on a bound instance."""
+
+    def __init__(self, instance_fn, class_fn):
+        self._instance_fn = instance_fn
+        self._class_fn = class_fn
+
+    def __get__(self, obj, objtype=None):
+        if obj is None:
+            return MethodType(self._class_fn, objtype)
+        return MethodType(self._instance_fn, obj)
+
+
 class EntitySet(Sequence[EntityDescriptor]):
-    def __init__(self, entities: Iterable[EntityDescriptor]):
+    def __init__(
+        self,
+        entities: Iterable[EntityDescriptor],
+        *,
+        shape_id: ShapeId | None = None,
+    ):
         self._items = tuple(entities)
+        self._shape_id = shape_id
 
     def __len__(self):
         return len(self._items)
@@ -33,10 +91,10 @@ class EntitySet(Sequence[EntityDescriptor]):
         return self._items[index]
 
     def filter(self, predicate: Callable[[EntityDescriptor], bool]) -> Self:
-        return type(self)(filter(predicate, self))
+        return type(self)(filter(predicate, self), shape_id=self._shape_id)
 
     def sort_by(self, key) -> Self:
-        return type(self)(sorted(self, key=key))
+        return type(self)(sorted(self, key=key), shape_id=self._shape_id)
 
     def first(self) -> EntityDescriptor:
         return self[0]
@@ -154,12 +212,156 @@ class EntitySet(Sequence[EntityDescriptor]):
         )
 
 
+def _face_adjacent_to_instance(
+    self: FaceSelector, face_or_part, face=None
+) -> FaceSelector:
+    if face is None:
+        shape_id = _resolve_shape(self._shape_id)
+        target = face_or_part
+    else:
+        shape_id = _resolve_shape(self._shape_id, face_or_part)
+        target = face
+    adj = current_context().kernel.adjacent_faces(shape_id, FaceId(_single_id(target)))
+    allowed = {f.id for f in self}
+    return FaceSelector([f for f in adj if f.id in allowed], shape_id=shape_id)
+
+
+def _face_adjacent_to_class(
+    cls: type[FaceSelector], part, face
+) -> FaceSelector:
+    shape_id = _resolve_shape(None, part)
+    adj = current_context().kernel.adjacent_faces(shape_id, FaceId(_single_id(face)))
+    return cls(adj, shape_id=shape_id)
+
+
+def _edge_of_face_instance(
+    self: EdgeSelector, face_or_part, face=None
+) -> EdgeSelector:
+    if face is None:
+        shape_id = _resolve_shape(self._shape_id)
+        target = face_or_part
+    else:
+        shape_id = _resolve_shape(self._shape_id, face_or_part)
+        target = face
+    f_edges = current_context().kernel.face_edges(shape_id, FaceId(_single_id(target)))
+    allowed = {e.id for e in self}
+    return EdgeSelector([e for e in f_edges if e.id in allowed], shape_id=shape_id)
+
+
+def _edge_of_face_class(cls: type[EdgeSelector], part, face) -> EdgeSelector:
+    shape_id = _resolve_shape(None, part)
+    f_edges = current_context().kernel.face_edges(shape_id, FaceId(_single_id(face)))
+    return cls(f_edges, shape_id=shape_id)
+
+
+def _edge_shared_by_instance(
+    self: EdgeSelector, face_a_or_part, face_b_or_face_a, face_b=None
+) -> EdgeSelector:
+    if face_b is None:
+        shape_id = _resolve_shape(self._shape_id)
+        fa, fb = face_a_or_part, face_b_or_face_a
+    else:
+        shape_id = _resolve_shape(self._shape_id, face_a_or_part)
+        fa, fb = face_b_or_face_a, face_b
+    kernel = current_context().kernel
+    edges_a = kernel.face_edges(shape_id, FaceId(_single_id(fa)))
+    ids_b = {e.id for e in kernel.face_edges(shape_id, FaceId(_single_id(fb)))}
+    allowed = {e.id for e in self}
+    return EdgeSelector(
+        [e for e in edges_a if e.id in ids_b and e.id in allowed],
+        shape_id=shape_id,
+    )
+
+
+def _edge_shared_by_class(
+    cls: type[EdgeSelector], part, face_a, face_b
+) -> EdgeSelector:
+    shape_id = _resolve_shape(None, part)
+    kernel = current_context().kernel
+    edges_a = kernel.face_edges(shape_id, FaceId(_single_id(face_a)))
+    ids_b = {e.id for e in kernel.face_edges(shape_id, FaceId(_single_id(face_b)))}
+    return cls([e for e in edges_a if e.id in ids_b], shape_id=shape_id)
+
+
+def _edge_tangent_chain_instance(
+    self: EdgeSelector, seed_edge=None, angle_tol_deg: float = 1.0
+) -> EdgeSelector:
+    shape_id = _resolve_shape(self._shape_id)
+    target = self.single() if seed_edge is None else seed_edge
+    chain = current_context().kernel.tangent_edges(
+        shape_id,
+        EdgeId(_single_id(target)),
+        angle_tol_rad=math.radians(angle_tol_deg),
+    )
+    return EdgeSelector(chain, shape_id=shape_id)
+
+
+def _edge_tangent_chain_class(
+    cls: type[EdgeSelector], part, seed_edge, angle_tol_deg: float = 1.0
+) -> EdgeSelector:
+    shape_id = _resolve_shape(None, part)
+    chain = current_context().kernel.tangent_edges(
+        shape_id,
+        EdgeId(_single_id(seed_edge)),
+        angle_tol_rad=math.radians(angle_tol_deg),
+    )
+    return cls(chain, shape_id=shape_id)
+
+
 class FaceSelector(EntitySet):
     """Faces of a part."""
+
+    adjacent_to = _DualMethod(_face_adjacent_to_instance, _face_adjacent_to_class)
+
+    def adjacent(self) -> FaceSelector:
+        """Faces sharing at least one edge with any face in this selection."""
+        shape_id = _resolve_shape(self._shape_id)
+        kernel = current_context().kernel
+        excluded = {f.id for f in self}
+        seen: set[int] = set()
+        result: list[EntityDescriptor] = []
+        for face in self:
+            for neighbor in kernel.adjacent_faces(shape_id, FaceId(face.id)):
+                if neighbor.id not in excluded and neighbor.id not in seen:
+                    seen.add(neighbor.id)
+                    result.append(neighbor)
+        return FaceSelector(result, shape_id=shape_id)
+
+    def edges(self) -> EdgeSelector:
+        """Edges bounding any face in this selection."""
+        shape_id = _resolve_shape(self._shape_id)
+        kernel = current_context().kernel
+        seen: set[int] = set()
+        result: list[EntityDescriptor] = []
+        for face in self:
+            for edge in kernel.face_edges(shape_id, FaceId(face.id)):
+                if edge.id not in seen:
+                    seen.add(edge.id)
+                    result.append(edge)
+        return EdgeSelector(result, shape_id=shape_id)
 
 
 class EdgeSelector(EntitySet):
     """Edges of a part."""
+
+    of_face = _DualMethod(_edge_of_face_instance, _edge_of_face_class)
+    shared_by = _DualMethod(_edge_shared_by_instance, _edge_shared_by_class)
+    tangent_chain = _DualMethod(
+        _edge_tangent_chain_instance, _edge_tangent_chain_class
+    )
+
+    def faces(self) -> FaceSelector:
+        """Faces incident to any edge in this selection."""
+        shape_id = _resolve_shape(self._shape_id)
+        kernel = current_context().kernel
+        seen: set[int] = set()
+        result: list[EntityDescriptor] = []
+        for edge in self:
+            for face in kernel.edge_faces(shape_id, EdgeId(edge.id)):
+                if face.id not in seen:
+                    seen.add(face.id)
+                    result.append(face)
+        return FaceSelector(result, shape_id=shape_id)
 
 
 class SolidSelector(EntitySet):

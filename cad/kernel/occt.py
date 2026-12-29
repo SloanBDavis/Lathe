@@ -66,12 +66,13 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from . import _occt_bop, _occt_curves, _occt_features, _occt_surfaces
+from . import _occt_bop, _occt_curves, _occt_features, _occt_queries, _occt_surfaces
 from .protocol import (
     BBox,
     CoonsStyle,
     Curve2D,
     Curve3D,
+    CurveEval,
     DistanceResult,
     EdgeId,
     EntityDescriptor,
@@ -87,8 +88,11 @@ from .protocol import (
     Mat4,
     OffsetJoin,
     Plane,
+    PointClassification,
+    PrincipalInertia,
     SectionResult,
     ShapeId,
+    SurfaceEval,
     Tessellation,
     ValidationResult,
     Vec3,
@@ -1126,6 +1130,60 @@ class OcctKernel:
             _props(base, "face").Mass(),
             volume.CentreOfMass().Coord(),
             inertia,
+        )
+
+    @_operation()
+    def principal_inertia(self, shape: ShapeId) -> PrincipalInertia:
+        return _occt_queries.principal_inertia(self, shape)
+
+    @_operation()
+    def classify_point(
+        self, shape: ShapeId, point: Vec3, tol: float = 1e-6
+    ) -> PointClassification:
+        return _occt_queries.classify_point(self, shape, point, tol=tol)
+
+    @_operation()
+    def classify_points(
+        self, shape: ShapeId, points: Sequence[Vec3], tol: float = 1e-6
+    ) -> list[PointClassification]:
+        return _occt_queries.classify_points(self, shape, points, tol=tol)
+
+    @_operation()
+    def closest_point(self, shape: ShapeId, point: Vec3) -> DistanceResult:
+        return _occt_queries.closest_point(self, shape, point)
+
+    @_operation()
+    def eval_face(
+        self, shape: ShapeId, face: FaceId, u_norm: float = 0.5, v_norm: float = 0.5
+    ) -> SurfaceEval:
+        return _occt_queries.eval_face(self, shape, face, u_norm=u_norm, v_norm=v_norm)
+
+    @_operation()
+    def eval_edge(
+        self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
+    ) -> CurveEval:
+        return _occt_queries.eval_edge(self, shape, edge, t_norm=t_norm)
+
+    @_operation()
+    def adjacent_faces(
+        self, shape: ShapeId, face: FaceId
+    ) -> list[EntityDescriptor]:
+        return _occt_queries.adjacent_faces(self, shape, face)
+
+    @_operation()
+    def face_edges(self, shape: ShapeId, face: FaceId) -> list[EntityDescriptor]:
+        return _occt_queries.face_edges(self, shape, face)
+
+    @_operation()
+    def edge_faces(self, shape: ShapeId, edge: EdgeId) -> list[EntityDescriptor]:
+        return _occt_queries.edge_faces(self, shape, edge)
+
+    @_operation()
+    def tangent_edges(
+        self, shape: ShapeId, edge: EdgeId, angle_tol_rad: float = 1e-2
+    ) -> list[EntityDescriptor]:
+        return _occt_queries.tangent_edges(
+            self, shape, edge, angle_tol_rad=angle_tol_rad
         )
 
     @_operation()
