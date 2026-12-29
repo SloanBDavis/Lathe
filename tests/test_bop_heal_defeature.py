@@ -451,3 +451,109 @@ def test_adapter_forwarding(monkeypatch):
     assert adapter.wrap_cylinder([Arc2D((0, 0), (1, 1), (2, 0))], 10.0, Plane.xy(), depth=1.0, outward=False) == "wrap_cylinder"
     assert adapter.heal(1, unify_same_domain=False, fix_small_faces=False, sew=True, tolerance=1e-3) == "heal"
     assert adapter.defeature(1, [4], fuzzy_tol=1e-4) == "defeature"
+
+
+# --- F020 Regression Tests (Findings 4-8) ---
+
+
+def test_heal_sew_preserves_internal_cavity_and_disjoint_solids(ctx):
+    """F020 Finding 4: heal(sew=True) must reconstruct cavity containment instead of overlapping solids."""
+    hollow = Part.box(10, 10, 10).cut(Part.box(4, 4, 4).translate(3, 3, 3))
+    assert hollow.mass_properties().volume == pytest.approx(936.0, abs=1e-5)
+    assert hollow.validate().valid
+
+    healed = hollow.heal(sew=True)
+    rep = healed.validate()
+    assert rep.valid and rep.is_closed_manifold and rep.solid_count == 1
+    assert healed.mass_properties().volume == pytest.approx(936.0, abs=1e-5)
+
+    # Disjoint outer solids remain separate valid solids.
+    two_boxes = hollow.union(Part.box(5, 5, 5).translate(20, 0, 0))
+    healed_two = two_boxes.heal(sew=True)
+    rep_two = healed_two.validate(allow_multi_solid=True)
+    assert rep_two.valid and rep_two.is_closed_manifold and rep_two.solid_count == 2
+    assert healed_two.mass_properties().volume == pytest.approx(936.0 + 125.0, abs=1e-4)
+
+
+def test_wrap_cylinder_preserves_spline_area_across_radii(ctx):
+    """F020 Finding 5: Cylindrical wrapping must preserve spline shape and surface area."""
+    from cad.dsl import Surface
+
+    s = Sketch().spline([(0, 0), (1, 2), (4, 3), (6, 0)]).close()
+    planar_area = Surface.planar(s).area()
+    for radius in (5.0, 10.0, 20.0):
+        wrapped = Part.wrap_cylinder(s, radius)
+        assert wrapped.mass_properties().surface_area == pytest.approx(
+            planar_area, rel=1e-5
+        )
+
+
+def test_wrap_cylinder_and_emboss_preserve_sketch_holes(ctx):
+    """F020 Finding 6: wrap_cylinder and emboss_cylinder must map and preserve inner hole loops."""
+    solid_sk = Sketch().rect(8, 8)
+    holed_sk = Sketch().rect(8, 8).rect_hole(4, 4)
+
+    expected_solid = 64.0 * (11.0**2 - 10.0**2) / 20.0
+    expected_holed = (64.0 - 16.0) * (11.0**2 - 10.0**2) / 20.0
+
+    w_solid = Part.wrap_cylinder(solid_sk, 10.0, depth=1.0)
+    w_holed = Part.wrap_cylinder(holed_sk, 10.0, depth=1.0)
+    assert w_solid.validate().valid
+    assert w_holed.validate().valid
+    assert w_solid.mass_properties().volume == pytest.approx(expected_solid, rel=1e-4)
+    assert w_holed.mass_properties().volume == pytest.approx(expected_holed, rel=1e-4)
+
+    # Emboss and deboss on a cylinder also preserve the hole.
+    cyl = Part.cylinder(10.0, 20.0)
+    base_vol = cyl.mass_properties().volume
+    holed_at_mid = Sketch().rect(8, 8, center=(0, 10)).rect_hole(4, 4, center=(0, 10))
+
+    embossed = cyl.emboss_cylinder(holed_at_mid, radius=10.0, depth=1.0)
+    assert embossed.validate().valid
+    assert embossed.mass_properties().volume - base_vol == pytest.approx(
+        expected_holed, rel=1e-3
+    )
+
+    expected_deboss = (64.0 - 16.0) * (10.0**2 - 9.0**2) / 20.0
+    debossed = cyl.emboss_cylinder(holed_at_mid, radius=10.0, depth=1.0, deboss=True)
+    assert debossed.validate().valid
+    assert base_vol - debossed.mass_properties().volume == pytest.approx(
+        expected_deboss, rel=1e-3
+    )
+
+
+def test_normal_projection_only_hits_closest_face(ctx):
+    """F020 Finding 7: Normal projection (direction=None) must keep only the closest branch."""
+    box = Part.box(10, 10, 10)
+    sk = Sketch(Plane.xy(12)).circle(2, (5, 5))
+
+    normal_wires = ctx.kernel.project_wire(sk.to_wire(), box.shape_id)
+    assert len(normal_wires) == 1
+
+    imprinted = box.imprint(sk)
+    assert imprinted.validate().valid
+    assert len(imprinted.faces().top()) == 2
+    assert len(imprinted.faces().bottom()) == 1
+
+    # Explicit directional projection still allows hitting both top and bottom faces.
+    dir_wires = ctx.kernel.project_wire(
+        sk.to_wire(), box.shape_id, direction=(0.0, 0.0, -1.0)
+    )
+    assert len(dir_wires) == 2
+
+
+def test_defeature_raises_when_selected_face_cannot_be_removed(ctx):
+    """F020 Finding 8: Defeaturing must raise KernelError on total or partial removal failure."""
+    box = Part.box(10, 10, 10)
+    with pytest.raises(KernelError) as exc:
+        box.defeature(box.faces().top())
+    assert exc.value.code == "BOOLEAN_FAILED"
+    assert exc.value.op == "defeature"
+
+    # Partial failure: combining a removable hole face with an unremovable box lid must also fail.
+    holed = box.cut(Part.cylinder(2, 12).translate(5, 5, -1))
+    mixed_ids = holed.faces().cylindrical().ids() + holed.faces().top().ids()
+    with pytest.raises(KernelError) as exc_partial:
+        ctx.kernel.defeature(holed.shape_id, mixed_ids)
+    assert exc_partial.value.code == "BOOLEAN_FAILED"
+    assert exc_partial.value.op == "defeature"

@@ -521,3 +521,66 @@ def test_dsl_surfaces_has_no_kernel_backend_imports():
             imported.add(node.module.split(".")[0])
     assert "OCP" not in imported
     assert "manifold3d" not in imported
+
+
+# --- 6. F020 Regression Tests (Findings 1-3) ---
+
+
+def test_ruled_surface_mismatched_rail_segment_counts(ctx):
+    """F020 Finding 1: Ruled surface must preserve all segments when rail edge counts differ."""
+    rail_a = Wire3D().move_to(0, 0, 0).line_to(5, 0, 0).line_to(10, 0, 0)
+    rail_b = Wire3D().move_to(0, 0, 10).line_to(10, 0, 10)
+    sheet = Surface.ruled(rail_a, rail_b)
+    assert sheet.area() == pytest.approx(100.0, rel=1e-6)
+
+    # Also test 3 segments against 2 segments across non-uniform lengths.
+    rail_c = (
+        Wire3D()
+        .move_to(0, 0, 0)
+        .line_to(2, 0, 0)
+        .line_to(7, 0, 0)
+        .line_to(10, 0, 0)
+    )
+    rail_d = Wire3D().move_to(0, 0, 10).line_to(4, 0, 10).line_to(10, 0, 10)
+    sheet_cd = Surface.ruled(rail_c, rail_d)
+    assert sheet_cd.area() == pytest.approx(100.0, rel=1e-6)
+
+
+def test_sew_to_solid_rejects_crossing_shells_and_preserves_nested_cavity(ctx):
+    """F020 Finding 2: Crossing shells raise NON_MANIFOLD; strictly nested cavity succeeds."""
+
+    def cube_faces(d: float) -> list[Surface]:
+        cap = Surface.planar(Sketch().rect(d, d))
+        return [
+            cap,
+            cap.translate(0, 0, d),
+            Surface.extrude(Sketch().rect(d, d), (0, 0, 1), d),
+        ]
+
+    # Crossing shells: smaller 6x6x6 cube shifted to x in [0, 6] extends beyond outer x=5 wall.
+    crossing = cube_faces(10) + [s.translate(3, 1, 2) for s in cube_faces(6)]
+    with pytest.raises(KernelError) as exc:
+        Surface.sew_to_solid(crossing)
+    assert exc.value.code == "NON_MANIFOLD"
+    assert exc.value.op == "sew_shapes"
+
+    # Strictly nested inner cube creates a valid hollow solid (1000 - 64 = 936 mm^3).
+    nested = cube_faces(10) + [s.translate(0, 0, 3) for s in cube_faces(4)]
+    hollow = Surface.sew_to_solid(nested)
+    rep = hollow.validate()
+    assert rep.valid and rep.is_closed_manifold and rep.solid_count == 1
+    assert hollow.mass_properties().volume == pytest.approx(936.0, rel=1e-5)
+
+
+def test_sew_to_solid_accepts_closed_spherical_shell(ctx):
+    """F020 Finding 3: Already closed single-face spherical shell sews cleanly to a solid."""
+    sphere_sheet = Surface.revolve(
+        Wire3D().move_to(0, 0, -5).arc_to((5, 0, 0), (0, 0, 5)),
+        (0, 0, 0),
+        (0, 0, 1),
+    )
+    solid = Surface.sew_to_solid([sphere_sheet])
+    rep = solid.validate()
+    assert rep.valid and rep.is_closed_manifold and rep.solid_count == 1
+    expected_vol = (4.0 / 3.0) * math.pi * (5.0**3)
+    assert solid.mass_properties().volume == pytest.approx(expected_vol, rel=1e-4)

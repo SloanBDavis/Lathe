@@ -1132,8 +1132,9 @@ class ManifoldKernel:
         *,
         depth: float = 0.0,
         outward: bool = True,
+        holes: Sequence[Sequence[Curve2D]] = (),
     ) -> ShapeId:
-        del curves, radius, plane, depth, outward
+        del curves, radius, plane, depth, outward, holes
         raise KernelError(
             "UNSUPPORTED_OP", "wrap_cylinder", "Not supported by ManifoldKernel"
         )

@@ -618,6 +618,103 @@ def _read_dxf_pairs(path: Path) -> list[tuple[int, str]]:
     return pairs
 
 
+_DXF_INSUNITS_TO_MM: dict[int, float] = {
+    0: 1.0,  # Unitless (assume millimeters)
+    1: 25.4,  # Inches
+    2: 304.8,  # Feet
+    4: 1.0,  # Millimeters
+    5: 10.0,  # Centimeters
+    6: 1000.0,  # Meters
+    8: 25.4e-6,  # Microinches
+    9: 0.0254,  # Mils
+    10: 914.4,  # Yards
+    13: 1e-3,  # Microns
+    14: 100.0,  # Decimeters
+}
+
+
+def _extract_header_unit_scale(pairs: Sequence[tuple[int, str]]) -> float:
+    """Read DXF HEADER $INSUNITS and return scale factor to millimeters."""
+    in_header = False
+    curr_var: str | None = None
+    i = 0
+    n = len(pairs)
+    while i < n:
+        code, val = pairs[i]
+        if not in_header:
+            if (
+                code == 0
+                and val.upper() == "SECTION"
+                and i + 1 < n
+                and pairs[i + 1][0] == 2
+                and pairs[i + 1][1].upper() == "HEADER"
+            ):
+                in_header = True
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if code == 0 and val.upper() in ("ENDSEC", "EOF"):
+            break
+        if code == 9:
+            curr_var = val.upper()
+        elif curr_var == "$INSUNITS" and code == 70:
+            try:
+                unit_code = int(val)
+            except ValueError as exc:
+                raise ValueError(f"Invalid DXF $INSUNITS value: {val!r}") from exc
+            if unit_code not in _DXF_INSUNITS_TO_MM:
+                raise ValueError(f"Unsupported DXF $INSUNITS code: {unit_code}")
+            return _DXF_INSUNITS_TO_MM[unit_code]
+        i += 1
+    return 1.0
+
+
+def _ocs_xy_transform(
+    fields: Sequence[tuple[int, str]], etype: str
+) -> tuple[float, float]:
+    """Validate OCS extrusion vector (210/220/230) is parallel to +-Z and return (x_sign, z_sign)."""
+    nx, ny, nz = 0.0, 0.0, 1.0
+    has_ext = False
+    for code, val in fields:
+        if code == 210:
+            nx = float(val)
+            has_ext = True
+        elif code == 220:
+            ny = float(val)
+            has_ext = True
+        elif code == 230:
+            nz = float(val)
+            has_ext = True
+    if not has_ext:
+        return 1.0, 1.0
+    norm = math.hypot(nx, ny, nz)
+    if not math.isfinite(norm) or norm < 1e-12:
+        raise ValueError(f"Degenerate DXF extrusion direction on {etype}")
+    nx, ny, nz = nx / norm, ny / norm, nz / norm
+    if abs(nx) > 1e-6 or abs(ny) > 1e-6 or abs(abs(nz) - 1.0) > 1e-6:
+        raise ValueError(
+            f"Unsupported nonplanar DXF {etype} with extrusion direction ({nx:.6g}, {ny:.6g}, {nz:.6g})"
+        )
+    # By the DXF Arbitrary Axis Algorithm:
+    # N = (0, 0, +1) -> Ax = (+1, 0, 0), Ay = (0, +1, 0)
+    # N = (0, 0, -1) -> Ax = (-1, 0, 0), Ay = (0, +1, 0)
+    return (1.0, 1.0) if nz > 0.0 else (-1.0, -1.0)
+
+
+def _mirror_curve_x(curve: Line2D | Arc2D, x_sign: float) -> Line2D | Arc2D:
+    if x_sign >= 0.0:
+        return curve
+    if isinstance(curve, Line2D):
+        return Line2D((-curve.start[0], curve.start[1]), (-curve.end[0], curve.end[1]))
+    return Arc2D(
+        (-curve.start[0], curve.start[1]),
+        (-curve.mid[0], curve.mid[1]),
+        (-curve.end[0], curve.end[1]),
+    )
+
+
 def _extract_entities_section(
     pairs: Sequence[tuple[int, str]],
 ) -> list[tuple[str, list[tuple[int, str]]]]:
@@ -794,13 +891,16 @@ def _chain_open_curves(
     return closed_loops, open_chains
 
 
-def _sample_arc_points(arc: Arc2D, n: int = 16) -> list[tuple[float, float]]:
+def _arc_circle_params(
+    arc: Arc2D,
+) -> tuple[float, float, float, float, float] | None:
+    """Return (cx, cy, r, start_angle, signed_span) for an Arc2D, or None if collinear."""
     ax, ay = arc.start
     bx, by = arc.mid
     cx, cy = arc.end
     d = 2.0 * (ax * (by - cy) + bx * (cy - ay) + cx * (ay - by))
     if abs(d) < 1e-12:
-        return [arc.start, arc.mid, arc.end]
+        return None
     ux = (
         (ax * ax + ay * ay) * (by - cy)
         + (bx * bx + by * by) * (cy - ay)
@@ -818,41 +918,26 @@ def _sample_arc_points(arc: Arc2D, n: int = 16) -> list[tuple[float, float]]:
     span = (a1 - a0) % math.tau
     if (am - a0) % math.tau > span:
         span -= math.tau
-    return [
-        (
-            ux + r * math.cos(a0 + span * k / n),
-            uy + r * math.sin(a0 + span * k / n),
-        )
-        for k in range(n + 1)
-    ]
+    return ux, uy, r, a0, span
 
 
-def _sample_loop_polygon(loop: Sequence[Curve2D]) -> list[tuple[float, float]]:
-    pts: list[tuple[float, float]] = []
+def _loop_area(loop: Sequence[Curve2D]) -> float:
+    """Compute exact area enclosed by a closed 2D loop of lines, arcs, or a circle."""
+    if len(loop) == 1 and isinstance(loop[0], Circle2D):
+        r = loop[0].radius
+        return math.pi * r * r
+    signed = 0.0
     for curve in loop:
-        if isinstance(curve, Circle2D):
-            cx, cy = curve.center
-            r = curve.radius
-            return [
-                (cx + r * math.cos(math.tau * k / 64), cy + r * math.sin(math.tau * k / 64))
-                for k in range(64)
-            ]
-        if isinstance(curve, Line2D):
-            pts.append(curve.start)
-        elif isinstance(curve, Arc2D):
-            arc_pts = _sample_arc_points(curve, 16)
-            pts.extend(arc_pts[:-1])
-    return pts
-
-
-def _polygon_area(pts: Sequence[tuple[float, float]]) -> float:
-    if len(pts) < 3:
-        return 0.0
-    total = 0.0
-    for i, (x1, y1) in enumerate(pts):
-        x0, y0 = pts[i - 1]
-        total += x0 * y1 - x1 * y0
-    return abs(0.5 * total)
+        if isinstance(curve, (Line2D, Arc2D)):
+            x0, y0 = curve.start
+            x1, y1 = curve.end
+            signed += 0.5 * (x0 * y1 - x1 * y0)
+            if isinstance(curve, Arc2D):
+                params = _arc_circle_params(curve)
+                if params is not None:
+                    _, _, r, _, span = params
+                    signed += 0.5 * r * r * (span - math.sin(span))
+    return abs(signed)
 
 
 def _point_in_polygon(
@@ -871,6 +956,113 @@ def _point_in_polygon(
     return inside
 
 
+def _point_in_loop(
+    pt: tuple[float, float], loop: Sequence[Curve2D], tol: float = 1e-6
+) -> bool:
+    """Analytically test whether pt lies inside a closed loop of lines, arcs, or a circle."""
+    px, py = pt
+    if len(loop) == 1 and isinstance(loop[0], Circle2D):
+        cx, cy = loop[0].center
+        return math.hypot(px - cx, py - cy) < loop[0].radius - tol
+
+    chord_poly = [c.start for c in loop if isinstance(c, (Line2D, Arc2D))]
+    inside = _point_in_polygon(pt, chord_poly) if len(chord_poly) >= 3 else False
+
+    # Each circular arc adds or subtracts (mod 2) the exact circular segment bounded by
+    # the arc and its chord (start -> end).
+    for curve in loop:
+        if not isinstance(curve, Arc2D):
+            continue
+        params = _arc_circle_params(curve)
+        if params is None:
+            continue
+        ux, uy, r, _, _ = params
+        if math.hypot(px - ux, py - uy) < r - tol:
+            ax, ay = curve.start
+            bx, by = curve.end
+            mx, my = curve.mid
+            dx, dy = bx - ax, by - ay
+            c_mid = dx * (my - ay) - dy * (mx - ax)
+            c_pt = dx * (py - ay) - dy * (px - ax)
+            if c_mid * c_pt > 0.0:
+                inside = not inside
+    return inside
+
+
+def _point_near_loop_chord(pt: tuple[float, float], loop: Sequence[Curve2D]) -> bool:
+    """Return True if pt lies numerically on any chord or edge line of loop."""
+    px, py = pt
+    for curve in loop:
+        if isinstance(curve, (Line2D, Arc2D)):
+            ax, ay = curve.start
+            bx, by = curve.end
+            length = math.hypot(bx - ax, by - ay)
+            if length > 1e-12:
+                dist_line = abs((bx - ax) * (py - ay) - (by - ay) * (px - ax)) / length
+                if dist_line < 1e-7:
+                    return True
+    return False
+
+
+def _loop_probe_points(loop: Sequence[Curve2D]) -> list[tuple[float, float]]:
+    """Return representative boundary points on loop for containment classification."""
+    pts: list[tuple[float, float]] = []
+    for curve in loop:
+        if isinstance(curve, Circle2D):
+            cx, cy = curve.center
+            r = curve.radius
+            for k in range(8):
+                ang = math.tau * k / 8.0 + 0.13
+                pts.append((cx + r * math.cos(ang), cy + r * math.sin(ang)))
+        elif isinstance(curve, Line2D):
+            ax, ay = curve.start
+            bx, by = curve.end
+            pts.append((0.5 * (ax + bx), 0.5 * (ay + by)))
+            pts.append((0.25 * ax + 0.75 * bx, 0.25 * ay + 0.75 * by))
+        elif isinstance(curve, Arc2D):
+            pts.append(curve.mid)
+            params = _arc_circle_params(curve)
+            if params is not None:
+                ux, uy, r, a0, span = params
+                a_q = a0 + 0.25 * span
+                pts.append((ux + r * math.cos(a_q), uy + r * math.sin(a_q)))
+    return pts
+
+
+def _loop_inside_loop(
+    inner: Sequence[Curve2D], outer: Sequence[Curve2D], tol: float = 1e-5
+) -> bool:
+    """Return True if closed loop `inner` lies strictly inside closed loop `outer`."""
+    if (
+        len(inner) == 1
+        and isinstance(inner[0], Circle2D)
+        and len(outer) == 1
+        and isinstance(outer[0], Circle2D)
+    ):
+        c_in, c_out = inner[0], outer[0]
+        dist_centers = math.hypot(
+            c_in.center[0] - c_out.center[0], c_in.center[1] - c_out.center[1]
+        )
+        return (
+            c_in.radius < c_out.radius - tol
+            and dist_centers + c_in.radius <= c_out.radius + tol
+        )
+
+    probes = _loop_probe_points(inner)
+    if not probes:
+        return False
+
+    if len(outer) == 1 and isinstance(outer[0], Circle2D):
+        cx, cy = outer[0].center
+        r = outer[0].radius
+        dists = [math.hypot(px - cx, py - cy) for px, py in probes]
+        return max(dists) <= r + tol and min(dists) < r - tol
+
+    non_chord = [pt for pt in probes if not _point_near_loop_chord(pt, outer)]
+    candidates = non_chord if non_chord else probes
+    return all(_point_in_loop(pt, outer, tol=0.0) for pt in candidates)
+
+
 def read_dxf_to_sketch(
     path: str | Path,
     *,
@@ -885,6 +1077,7 @@ def read_dxf_to_sketch(
         raise FileNotFoundError(f"DXF file not found: {dxf_path}")
 
     pairs = _read_dxf_pairs(dxf_path)
+    unit_scale = _extract_header_unit_scale(pairs)
     raw_entities = _extract_entities_section(pairs)
 
     def entity_layer(fields: Sequence[tuple[int, str]]) -> str:
@@ -911,6 +1104,16 @@ def read_dxf_to_sketch(
     closed_loops: list[list[Curve2D]] = []
     open_segments: list[Line2D | Arc2D] = []
     seen_keys: set[tuple] = set()
+    ref_z: float | None = None
+
+    def check_plane_z(z_val: float, etype: str) -> None:
+        nonlocal ref_z
+        if ref_z is None:
+            ref_z = z_val
+        elif abs(z_val - ref_z) > 1e-4:
+            raise ValueError(
+                f"Unsupported nonplanar DXF {etype} at z={z_val:.6g} (expected z={ref_z:.6g})"
+            )
 
     def add_circle(c: Circle2D) -> None:
         key = _dedup_key(c)
@@ -928,50 +1131,76 @@ def read_dxf_to_sketch(
         if etype == "LINE":
             vals = {code: val for code, val in fields}
             try:
-                p0 = (float(vals[10]), float(vals[20]))
-                p1 = (float(vals[11]), float(vals[21]))
+                x0 = float(vals[10]) * unit_scale
+                y0 = float(vals[20]) * unit_scale
+                z0 = float(vals.get(30, "0.0")) * unit_scale
+                x1 = float(vals[11]) * unit_scale
+                y1 = float(vals[21]) * unit_scale
+                z1 = float(vals.get(31, "0.0")) * unit_scale
             except (KeyError, ValueError):
                 continue
-            if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) > 1e-7:
-                add_segment(Line2D(p0, p1))
+            if abs(z1 - z0) > 1e-4:
+                raise ValueError(
+                    f"Unsupported nonplanar 3D DXF LINE spanning z={z0:.6g} to z={z1:.6g}"
+                )
+            check_plane_z(z0, etype)
+            if math.hypot(x1 - x0, y1 - y0) > 1e-7:
+                add_segment(Line2D((x0, y0), (x1, y1)))
 
         elif etype == "CIRCLE":
+            x_sign, z_sign = _ocs_xy_transform(fields, etype)
             vals = {code: val for code, val in fields}
             try:
-                cx = float(vals[10])
-                cy = float(vals[20])
-                r = float(vals[40])
+                cx = float(vals[10]) * unit_scale
+                cy = float(vals[20]) * unit_scale
+                cz = float(vals.get(30, "0.0")) * unit_scale
+                r = float(vals[40]) * unit_scale
             except (KeyError, ValueError):
                 continue
+            check_plane_z(z_sign * cz, etype)
             if r > 1e-7:
-                add_circle(Circle2D((cx, cy), r))
+                add_circle(Circle2D((x_sign * cx, cy), r))
 
         elif etype == "ARC":
+            x_sign, z_sign = _ocs_xy_transform(fields, etype)
             vals = {code: val for code, val in fields}
             try:
-                cx = float(vals[10])
-                cy = float(vals[20])
-                r = float(vals[40])
+                cx = float(vals[10]) * unit_scale
+                cy = float(vals[20]) * unit_scale
+                cz = float(vals.get(30, "0.0")) * unit_scale
+                r = float(vals[40]) * unit_scale
                 start_deg = float(vals[50])
                 end_deg = float(vals[51])
             except (KeyError, ValueError):
                 continue
+            check_plane_z(z_sign * cz, etype)
             if r <= 1e-7:
                 continue
             s_rad = math.radians(start_deg)
             e_rad = math.radians(end_deg)
             span = (e_rad - s_rad) % math.tau
             if span < 1e-7 or abs(span - math.tau) < 1e-7:
-                add_circle(Circle2D((cx, cy), r))
+                add_circle(Circle2D((x_sign * cx, cy), r))
             else:
                 m_rad = s_rad + 0.5 * span
-                p_start = (cx + r * math.cos(s_rad), cy + r * math.sin(s_rad))
-                p_mid = (cx + r * math.cos(m_rad), cy + r * math.sin(m_rad))
-                p_end = (cx + r * math.cos(e_rad), cy + r * math.sin(e_rad))
+                p_start = (
+                    x_sign * (cx + r * math.cos(s_rad)),
+                    cy + r * math.sin(s_rad),
+                )
+                p_mid = (
+                    x_sign * (cx + r * math.cos(m_rad)),
+                    cy + r * math.sin(m_rad),
+                )
+                p_end = (
+                    x_sign * (cx + r * math.cos(e_rad)),
+                    cy + r * math.sin(e_rad),
+                )
                 add_segment(Arc2D(p_start, p_mid, p_end))
 
         elif etype == "LWPOLYLINE":
+            x_sign, z_sign = _ocs_xy_transform(fields, etype)
             flags = 0
+            elev = 0.0
             verts: list[list[float]] = []
             for code, val in fields:
                 if code == 70:
@@ -979,14 +1208,19 @@ def read_dxf_to_sketch(
                         flags = int(val)
                     except ValueError:
                         flags = 0
+                elif code == 38:
+                    try:
+                        elev = float(val) * unit_scale
+                    except ValueError:
+                        elev = 0.0
                 elif code == 10:
                     try:
-                        verts.append([float(val), 0.0, 0.0])
+                        verts.append([float(val) * unit_scale, 0.0, 0.0])
                     except ValueError:
                         continue
                 elif code == 20 and verts:
                     try:
-                        verts[-1][1] = float(val)
+                        verts[-1][1] = float(val) * unit_scale
                     except ValueError:
                         continue
                 elif code == 42 and verts:
@@ -996,6 +1230,7 @@ def read_dxf_to_sketch(
                         continue
             if len(verts) < 2:
                 continue
+            check_plane_z(z_sign * elev, etype)
             is_closed = bool(flags & 1)
             poly_segs: list[Line2D | Arc2D] = []
             count = len(verts) if is_closed else len(verts) - 1
@@ -1004,7 +1239,7 @@ def read_dxf_to_sketch(
                 v1 = verts[(idx + 1) % len(verts)]
                 curve = _bulge_to_curve((v0[0], v0[1]), (v1[0], v1[1]), v0[2])
                 if curve is not None:
-                    poly_segs.append(curve)
+                    poly_segs.append(_mirror_curve_x(curve, x_sign))
             if not poly_segs:
                 continue
             if is_closed and math.hypot(
@@ -1022,27 +1257,47 @@ def read_dxf_to_sketch(
 
     sketch = Sketch(plane or Plane.xy())
     if closed_loops:
-        scored = []
-        for loop in closed_loops:
-            poly = _sample_loop_polygon(loop)
-            area = _polygon_area(poly)
-            scored.append((area, poly, loop))
+        if open_chains:
+            raise ValueError(
+                f"DXF contains {len(open_chains)} unconsumed open curve chain(s) alongside closed profiles"
+            )
+        scored = [(_loop_area(loop), loop) for loop in closed_loops]
         scored.sort(key=lambda item: item[0], reverse=True)
 
-        _, outer_poly, outer_loop = scored[0]
+        _, outer_loop = scored[0]
         sketch._curves = list(outer_loop)
         first_curve = outer_loop[0]
         if isinstance(first_curve, (Line2D, Arc2D)):
             sketch._start = first_curve.start
             sketch._cursor = first_curve.start
 
-        for _, inner_poly, inner_loop in scored[1:]:
-            if inner_poly and _point_in_polygon(inner_poly[0], outer_poly):
-                sketch._holes.append(tuple(inner_loop))
+        inner_loops = [loop for _, loop in scored[1:]]
+        for inner_loop in inner_loops:
+            if not _loop_inside_loop(inner_loop, outer_loop):
+                raise ValueError(
+                    "DXF contains multiple disconnected outer profiles; "
+                    "Sketch supports a single outer loop (filter by layer or split profiles)"
+                )
+
+        # Reject nested islands inside holes (nesting depth >= 2).
+        for i, hole_a in enumerate(inner_loops):
+            for hole_b in inner_loops[i + 1 :]:
+                if _loop_inside_loop(hole_b, hole_a):
+                    raise ValueError(
+                        "DXF contains a nested island profile inside a hole; "
+                        "Sketch supports a single outer loop with holes"
+                    )
+
+        for inner_loop in inner_loops:
+            sketch._holes.append(tuple(inner_loop))
         return sketch
 
     if open_chains:
-        open_chains.sort(key=len, reverse=True)
+        if len(open_chains) > 1:
+            raise ValueError(
+                f"DXF contains {len(open_chains)} disconnected open chains; "
+                "Sketch supports a single open chain"
+            )
         chain = open_chains[0]
         sketch._curves = list(chain)
         if isinstance(chain[0], (Line2D, Arc2D)):

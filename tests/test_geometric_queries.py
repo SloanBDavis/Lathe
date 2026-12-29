@@ -424,3 +424,56 @@ def test_native_adapter_forwarding_unsupported():
         with pytest.raises(KernelError) as exc:
             call()
         assert exc.value.code == "UNSUPPORTED_OP"
+
+
+# ---------------------------------------------------------------------------
+# 7. F020 Regression Tests (Findings 9-12)
+# ---------------------------------------------------------------------------
+
+
+def test_principal_inertia_rejects_open_curved_sheet(dsl_ctx):
+    """F020 Finding 9: Open curved sheet (zero solids) must raise INVALID_INPUT."""
+    sheet = Part.wrap_cylinder(Sketch().rect(8, 8), 10)
+    assert len(sheet.solids()) == 0
+    with pytest.raises(KernelError) as exc:
+        sheet.principal_inertia()
+    assert exc.value.code == "INVALID_INPUT"
+    assert exc.value.op == "principal_inertia"
+
+
+def test_principal_inertia_translation_invariant_at_large_offset(dsl_ctx):
+    """F020 Finding 10: Principal moments must remain accurate and positive under huge translation."""
+    box = Part.box(10, 20, 30)
+    base_pi = box.principal_inertia()
+    far_pi = box.translate(1e9, 1e9, 1e9).principal_inertia()
+
+    assert all(m > 0.0 for m in far_pi.moments)
+    assert far_pi.moments == pytest.approx(base_pi.moments, rel=1e-9)
+    assert far_pi.radii_of_gyration == pytest.approx(base_pi.radii_of_gyration, rel=1e-9)
+    _assert_orthonormal_rh(far_pi.axes)
+
+
+def test_eval_face_rejects_uv_inside_trimmed_hole(dsl_ctx):
+    """F020 Finding 11: Evaluating a face at a UV inside a through-hole must raise INVALID_INPUT."""
+    part = Part.box(10, 10, 10).cut(Part.cylinder(2, 10).translate(5, 5, 0))
+    top_face = part.faces().top()
+
+    # Default (0.5, 0.5) maps to (5, 5, 10), which lies inside the hole.
+    with pytest.raises(KernelError) as exc:
+        part.eval_face(top_face)
+    assert exc.value.code == "INVALID_INPUT"
+    assert exc.value.op == "eval_face"
+
+    # A UV on actual face material still evaluates accurately.
+    ev = part.eval_face(top_face, 0.1, 0.1)
+    assert part.closest_point(ev.point).distance == pytest.approx(0.0, abs=1e-6)
+    assert ev.normal == pytest.approx((0.0, 0.0, 1.0), abs=1e-6)
+
+
+def test_tangent_edges_includes_exact_right_angle_limit(dsl_ctx):
+    """F020 Finding 12: Exact 90-degree tolerance must include perpendicular box edges."""
+    box = Part.box(10, 10, 10)
+    seed = box.edges().first()
+    assert len(box.tangent_edges(seed, angle_tol_deg=89.999)) == 1
+    assert len(box.tangent_edges(seed, angle_tol_deg=90.0)) == 12
+    assert len(box.tangent_edges(seed, angle_tol_deg=90.0001)) == 12

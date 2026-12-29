@@ -8,19 +8,22 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 import numpy as np
+from OCP.Bnd import Bnd_Box
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
-from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeVertex, BRepBuilderAPI_Transform
 from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLProp import BRepLProp_CLProps, BRepLProp_SLProps
 from OCP.BRepTools import BRepTools
+from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
 from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as AncestorMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
-from OCP.gp import gp_Dir, gp_Pnt
+from OCP.gp import gp_Dir, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import (
     TopAbs_EDGE,
@@ -29,10 +32,11 @@ from OCP.TopAbs import (
     TopAbs_ON,
     TopAbs_OUT,
     TopAbs_REVERSED,
+    TopAbs_SHELL,
     TopAbs_SOLID,
     TopAbs_VERTEX,
 )
-from OCP.TopExp import TopExp
+from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopoDS import TopoDS
 
 from .protocol import (
@@ -114,16 +118,59 @@ def _subshape_map(shape, shape_type) -> ShapeMap:
 def principal_inertia(kernel: OcctKernel, shape: ShapeId) -> PrincipalInertia:
     """Compute exact principal moments, right-handed orthonormal axes, and radii of gyration."""
     base = kernel._shapes[shape]
+    solids = _subshape_map(base, TopAbs_SOLID)
+    _require(
+        solids.Extent() > 0,
+        "Principal inertia requires closed solid topology",
+    )
+    _require(
+        not TopExp_Explorer(base, TopAbs_FACE, TopAbs_SOLID).More(),
+        "Principal inertia requires closed solid topology (open faces present)",
+    )
+    shells = _subshape_map(base, TopAbs_SHELL)
+    _require(shells.Extent() > 0, "Principal inertia requires closed solid topology")
+    for i in range(1, shells.Extent() + 1):
+        _require(
+            BRep_Tool.IsClosed_s(TopoDS.Shell(shells.FindKey(i))),
+            "Principal inertia requires closed solid topology (open shell present)",
+        )
+
+    # Shift a temporary copy near the origin before integrating to avoid
+    # parallel-axis catastrophic cancellation at large world offsets.
+    work = base
+    box = Bnd_Box()
+    BRepBndLib.Add_s(base, box)
+    if not box.IsVoid():
+        mn = box.CornerMin()
+        mx = box.CornerMax()
+        cx = 0.5 * (float(mn.X()) + float(mx.X()))
+        cy = 0.5 * (float(mn.Y()) + float(mx.Y()))
+        cz = 0.5 * (float(mn.Z()) + float(mx.Z()))
+        if max(abs(cx), abs(cy), abs(cz)) > 0.0:
+            tr = gp_Trsf()
+            tr.SetTranslation(gp_Vec(-cx, -cy, -cz))
+            work = BRepBuilderAPI_Transform(base, tr, True).Shape()
+
     props = GProp_GProps()
-    BRepGProp.VolumeProperties_s(base, props)
+    BRepGProp.VolumeProperties_s(work, props)
     volume = float(props.Mass())
     _require(
         math.isfinite(volume) and volume > 0.0,
         "Principal inertia requires a positive-volume solid",
     )
     pp = props.PrincipalProperties()
-    m1, m2, m3 = pp.Moments()
-    r1, r2, r3 = pp.RadiusOfGyration()
+    raw_moments = tuple(float(m) for m in pp.Moments())
+    _require(
+        all(math.isfinite(m) for m in raw_moments),
+        "Computed non-finite principal moments",
+    )
+    neg_tol = 1e-6 * max(1.0, *(abs(m) for m in raw_moments))
+    _require(
+        min(raw_moments) >= -neg_tol,
+        f"Computed negative principal moments: {raw_moments}",
+    )
+    m1, m2, m3 = (max(m, 0.0) for m in raw_moments)
+    r1, r2, r3 = (math.sqrt(m / volume) for m in (m1, m2, m3))
     a1 = _clean_vec(pp.FirstAxisOfInertia().Coord())
     a2 = _clean_vec(pp.SecondAxisOfInertia().Coord())
     a3 = _clean_vec(pp.ThirdAxisOfInertia().Coord())
@@ -229,6 +276,14 @@ def eval_face(
     )
     u = umin + u_n * (umax - umin)
     v = vmin + v_n * (vmax - vmin)
+    classifier = BRepTopAdaptor_FClass2d(
+        topo_face, max(1e-7, float(BRep_Tool.Tolerance_s(topo_face)))
+    )
+    state = classifier.Perform(gp_Pnt2d(u, v))
+    _require(
+        state in (TopAbs_IN, TopAbs_ON),
+        f"Requested (u_norm={u_n}, v_norm={v_n}) lies outside the trimmed face domain",
+    )
     surf = BRepAdaptor_Surface(topo_face)
     sl = BRepLProp_SLProps(surf, u, v, 2, 1e-7)
     pt = _clean_vec(sl.Value().Coord())
@@ -419,6 +474,15 @@ def _leaving_tangents(edge, vertex) -> list[Vec3]:
     return tangents
 
 
+def _junction_angle_rad(u1: Vec3, u2: Vec3) -> float:
+    """Angle in [0, pi] between incoming tangent (-u1) and outgoing tangent (u2)."""
+    dot = -(u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2])
+    cx = -(u1[1] * u2[2] - u1[2] * u2[1])
+    cy = -(u1[2] * u2[0] - u1[0] * u2[2])
+    cz = -(u1[0] * u2[1] - u1[1] * u2[0])
+    return math.atan2(math.sqrt(cx * cx + cy * cy + cz * cz), dot)
+
+
 def tangent_edges(
     kernel: OcctKernel,
     shape: ShapeId,
@@ -445,7 +509,7 @@ def tangent_edges(
 
     ve_map = AncestorMap()
     TopExp.MapShapesAndUniqueAncestors_s(base, TopAbs_VERTEX, TopAbs_EDGE, ve_map)
-    cos_tol = math.cos(float(angle_tol_rad))
+    tol_rad = float(angle_tol_rad) + 1e-12
 
     visited: set[int] = {seed_idx}
     order: list[int] = [seed_idx]
@@ -479,7 +543,7 @@ def tangent_edges(
                 leaving_nb = _leaving_tangents(nb_canon, vertex)
                 # G1 continuity across vertex: incoming tangent (-u1) aligns with outgoing (u2).
                 if any(
-                    -(u1[0] * u2[0] + u1[1] * u2[1] + u1[2] * u2[2]) >= cos_tol
+                    _junction_angle_rad(u1, u2) <= tol_rad
                     for u1 in leaving_cur
                     for u2 in leaving_nb
                 ):

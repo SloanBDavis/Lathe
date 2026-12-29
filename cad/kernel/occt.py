@@ -758,9 +758,16 @@ class OcctKernel:
         *,
         depth: float = 0.0,
         outward: bool = True,
+        holes: Sequence[Sequence[Curve2D]] = (),
     ) -> ShapeId:
         return _occt_bop.wrap_cylinder(
-            self, curves, radius, plane, depth=depth, outward=outward
+            self,
+            curves,
+            radius,
+            plane,
+            depth=depth,
+            outward=outward,
+            holes=holes,
         )
 
     @_operation()

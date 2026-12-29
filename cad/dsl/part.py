@@ -384,11 +384,12 @@ class Part:
         depth: float = 0.0,
         outward: bool = True,
     ) -> Part:
+        kwargs: dict[str, object] = {"depth": depth, "outward": outward}
+        if sketch._holes:
+            kwargs["holes"] = sketch._holes
         return cls._new(
             "wrap_cylinder",
-            _kernel().wrap_cylinder(
-                sketch._curves, radius, plane, depth=depth, outward=outward
-            ),
+            _kernel().wrap_cylinder(sketch._curves, radius, plane, **kwargs),
         )
 
     @classmethod

@@ -24,13 +24,16 @@ from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakeVertex,
     BRepBuilderAPI_MakeWire,
     BRepBuilderAPI_Sewing,
 )
-from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepCheck import BRepCheck_Analyzer, BRepCheck_NoError, BRepCheck_Shell
 from OCP.BRepClass import BRepClass_FaceClassifier
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib
+from OCP.BRepLProp import BRepLProp_SLProps
 from OCP.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
 from OCP.BRepOffsetAPI import BRepOffsetAPI_NormalProjection
 from OCP.BRepProj import BRepProj_Projection
@@ -46,7 +49,7 @@ from OCP.collections import (
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
 from OCP.GCPnts import GCPnts_TangentialDeflection
-from OCP.Geom import Geom_CylindricalSurface
+from OCP.Geom import Geom_CylindricalSurface, Geom_Line, Geom_TrimmedCurve
 from OCP.Geom2d import (
     Geom2d_BezierCurve,
     Geom2d_Ellipse,
@@ -55,7 +58,8 @@ from OCP.Geom2d import (
 )
 from OCP.Geom2dAPI import Geom2dAPI_Interpolate, Geom2dAPI_PointsToBSpline
 from OCP.Geom2dConvert import Geom2dConvert
-from OCP.GeomAbs import GeomAbs_Arc
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_C2
+from OCP.GeomAPI import GeomAPI_ExtremaCurveCurve, GeomAPI_ProjectPointOnCurve
 from OCP.gp import gp_Ax2d, gp_Ax3, gp_Dir, gp_Dir2d, gp_Pln, gp_Pnt, gp_Pnt2d, gp_Vec2d
 from OCP.GProp import GProp_GProps
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds
@@ -75,9 +79,11 @@ from OCP.TopAbs import (
     TopAbs_SOLID,
     TopAbs_WIRE,
 )
-from OCP.TopExp import TopExp
-from OCP.TopoDS import TopoDS, TopoDS_Compound
+from OCP.TopExp import TopExp, TopExp_Explorer
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Shell
 
+from . import _occt_surfaces
 from .protocol import (
     Arc2D,
     BBox,
@@ -477,6 +483,153 @@ def section(
     )
 
 
+def _face_normal_at_edge_param(edge, face, param: float) -> tuple[gp_Pnt, gp_Dir | None]:
+    """Evaluate 3D point on edge and unit normal of face at that parameter."""
+    adaptor = BRepAdaptor_Curve(edge)
+    pt = adaptor.Value(param)
+    first, last = BRep_Tool.Range_s(edge)
+    c2d = BRep_Tool.CurveOnSurface_s(edge, face, first, last)
+    if c2d is None:
+        return pt, None
+    uv = c2d.Value(param)
+    sl = BRepLProp_SLProps(BRepAdaptor_Surface(face), uv.X(), uv.Y(), 1, 1e-7)
+    if not sl.IsNormalDefined():
+        return pt, None
+    return pt, sl.Normal()
+
+
+def _source_point_for_normal_projection(
+    pt: gp_Pnt, normal: gp_Dir | None, src_curve: Geom_TrimmedCurve
+) -> gp_Pnt | None:
+    """Recover the source point q on src_curve that projects normally to pt along normal."""
+    if normal is not None:
+        line = Geom_Line(pt, normal)
+        ext = GeomAPI_ExtremaCurveCurve(line, src_curve)
+        best_q: gp_Pnt | None = None
+        best_d = math.inf
+        for idx in range(1, ext.NbExtrema() + 1):
+            if float(ext.Distance(idx)) <= 1e-3:
+                p_line = gp_Pnt()
+                p_src = gp_Pnt()
+                ext.Points(idx, p_line, p_src)
+                d = float(pt.Distance(p_src))
+                if d < best_d:
+                    best_d = d
+                    best_q = p_src
+        if best_q is not None:
+            return best_q
+    proj = GeomAPI_ProjectPointOnCurve(pt, src_curve)
+    if proj.NbPoints() > 0:
+        return proj.NearestPoint()
+    return None
+
+
+def _is_shadowed_by_branch(q: gp_Pnt, d_cur: float, other_edge, other_face) -> bool:
+    """Return True if other_edge is a strictly closer normal projection of q."""
+    vtx = BRepBuilderAPI_MakeVertex(q).Vertex()
+    dist_op = BRepExtrema_DistShapeShape(vtx, other_edge)
+    if not dist_op.IsDone() or dist_op.NbSolution() == 0:
+        return False
+    d_other = float(dist_op.Value())
+    if d_other >= d_cur - 1e-4:
+        return False
+    if d_other <= 1e-7:
+        return True
+
+    p_other = dist_op.PointOnShape2(1)
+    # Verify (q - p_other) is normal to other_face so an unrelated nearby endpoint cannot shadow.
+    o_first, o_last = BRep_Tool.Range_s(other_edge)
+    o_loc = TopLoc_Location()
+    o_c3d = BRep_Tool.Curve_s(other_edge, o_loc, o_first, o_last)
+    if o_c3d is None:
+        return False
+    if not o_loc.IsIdentity():
+        o_c3d = o_c3d.Transformed(o_loc.Transformation())
+    proj_e = GeomAPI_ProjectPointOnCurve(
+        p_other,
+        Geom_TrimmedCurve(o_c3d, o_first, o_last),
+    )
+    if proj_e.NbPoints() == 0:
+        return False
+    u_other = float(proj_e.LowerDistanceParameter())
+    _, n_other = _face_normal_at_edge_param(other_edge, other_face, u_other)
+    if n_other is None:
+        return True
+    dx = q.X() - p_other.X()
+    dy = q.Y() - p_other.Y()
+    dz = q.Z() - p_other.Z()
+    nx, ny, nz = n_other.X(), n_other.Y(), n_other.Z()
+    # Perpendicular distance from q to the normal line at p_other.
+    cx = dy * nz - dz * ny
+    cy = dz * nx - dx * nz
+    cz = dx * ny - dy * nx
+    perp = math.sqrt(cx * cx + cy * cy + cz * cz)
+    return perp <= max(1e-3, 1e-3 * d_other)
+
+
+def _filter_closest_normal_projection_edges(
+    proj: BRepOffsetAPI_NormalProjection, projected_shape
+) -> list:
+    """Keep only minimum-distance normal projection branches per source edge."""
+    all_edges = _subshapes(projected_shape, "edge")
+    if len(all_edges) <= 1:
+        return all_edges
+
+    # Group projected edges by their ancestor source edge.
+    src_map = ShapeMap()
+    groups: dict[int, list[tuple[object, object]]] = {}
+    src_edges_by_idx: dict[int, object] = {}
+    for pe in all_edges:
+        anc = proj.Ancestor(pe)
+        cpl = proj.Couple(pe)
+        idx = src_map.Add(anc)
+        src_edges_by_idx[idx] = TopoDS.Edge(anc)
+        groups.setdefault(idx, []).append((pe, TopoDS.Face(cpl)))
+
+    kept = []
+    for idx, items in groups.items():
+        if len(items) == 1:
+            kept.append(items[0][0])
+            continue
+
+        src_edge = src_edges_by_idx[idx]
+        s_first, s_last = BRep_Tool.Range_s(src_edge)
+        s_loc = TopLoc_Location()
+        s_c3d = BRep_Tool.Curve_s(src_edge, s_loc, s_first, s_last)
+        if s_c3d is None:
+            kept.extend(pe for pe, _ in items)
+            continue
+        if not s_loc.IsIdentity():
+            s_c3d = s_c3d.Transformed(s_loc.Transformation())
+        src_trimmed = Geom_TrimmedCurve(s_c3d, s_first, s_last)
+
+        for i, (pe, face) in enumerate(items):
+            adaptor = BRepAdaptor_Curve(pe)
+            t0 = float(adaptor.FirstParameter())
+            t1 = float(adaptor.LastParameter())
+            shadowed_all = True
+            tested_any = False
+            for frac in (0.1, 0.3, 0.5, 0.7, 0.9):
+                t = t0 + frac * (t1 - t0)
+                pt, normal = _face_normal_at_edge_param(pe, face, t)
+                q = _source_point_for_normal_projection(pt, normal, src_trimmed)
+                if q is None:
+                    continue
+                tested_any = True
+                d_cur = float(pt.Distance(q))
+                if not any(
+                    _is_shadowed_by_branch(q, d_cur, other_pe, other_face)
+                    for j, (other_pe, other_face) in enumerate(items)
+                    if j != i
+                ):
+                    shadowed_all = False
+                    break
+            if not tested_any or not shadowed_all:
+                kept.append(pe)
+
+    return kept
+
+
 def project_wire(
     kernel: OcctKernel,
     wire: WireId,
@@ -511,9 +664,19 @@ def project_wire(
         proj.Build()
         _require(proj.IsDone(), "Normal wire projection failed")
         projected = proj.Projection()
-        wires = _subshapes(projected, "wire")
-        if not wires:
-            wires = _connect_edges_to_wires(projected, 1e-5)
+        all_edges = _subshapes(projected, "edge")
+        kept_edges = _filter_closest_normal_projection_edges(proj, projected)
+        if len(kept_edges) == len(all_edges):
+            wires = _subshapes(projected, "wire")
+            if not wires:
+                wires = _connect_edges_to_wires(projected, 1e-5)
+        elif kept_edges:
+            compound = TopoDS_Compound()
+            builder = BRep_Builder()
+            builder.MakeCompound(compound)
+            for edge in kept_edges:
+                builder.Add(compound, edge)
+            wires = _connect_edges_to_wires(compound, 1e-5)
 
     _require(wires, "Wire projection produced no curves")
     return [WireId(kernel._register(kernel._wires, w)) for w in wires]
@@ -548,19 +711,32 @@ def imprint(
     return kernel._feature(splitter, [base])
 
 
+def _scale_bspline2d_x(bspline, inv_radius: float):
+    """Scale BSpline2D poles along X by inv_radius, preserving knots, multiplicities and weights."""
+    for i in range(1, bspline.NbPoles() + 1):
+        p = bspline.Pole(i)
+        bspline.SetPole(i, gp_Pnt2d(p.X() * inv_radius, p.Y()))
+    return bspline
+
+
 def _curve_2d_to_uv(curve: Curve2D, radius: float):
     """Map a 2D sketch curve in (arc_length, axial_z) to cylinder UV (theta=x/R, z=y)."""
+    inv_r = 1.0 / radius
 
-    def pt2(xy: tuple[float, float]) -> gp_Pnt2d:
+    def raw_pt2(xy: tuple[float, float]) -> gp_Pnt2d:
         _require(len(xy) == 2 and all(map(math.isfinite, xy)), "Nonfinite 2D point")
-        return gp_Pnt2d(float(xy[0]) / radius, float(xy[1]))
+        return gp_Pnt2d(float(xy[0]), float(xy[1]))
 
-    def vec2(xy: tuple[float, float]) -> gp_Vec2d:
+    def raw_vec2(xy: tuple[float, float]) -> gp_Vec2d:
         _require(
             len(xy) == 2 and all(map(math.isfinite, xy)) and math.hypot(*xy) > 1e-12,
             "Expected finite nonzero 2D tangent",
         )
-        return gp_Vec2d(float(xy[0]) / radius, float(xy[1]))
+        return gp_Vec2d(float(xy[0]), float(xy[1]))
+
+    def pt2(xy: tuple[float, float]) -> gp_Pnt2d:
+        _require(len(xy) == 2 and all(map(math.isfinite, xy)), "Nonfinite 2D point")
+        return gp_Pnt2d(float(xy[0]) * inv_r, float(xy[1]))
 
     if isinstance(curve, Line2D):
         p1, p2 = pt2(curve.start), pt2(curve.end)
@@ -577,8 +753,8 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
         center = pt2(curve.center)
         r = float(curve.radius)
         if radius >= 1.0:
-            return Geom2d_Ellipse(gp_Ax2d(center, gp_Dir2d(0.0, 1.0)), r, r / radius)
-        return Geom2d_Ellipse(gp_Ax2d(center, gp_Dir2d(1.0, 0.0)), r / radius, r)
+            return Geom2d_Ellipse(gp_Ax2d(center, gp_Dir2d(0.0, 1.0)), r, r * inv_r)
+        return Geom2d_Ellipse(gp_Ax2d(center, gp_Dir2d(1.0, 0.0)), r * inv_r, r)
 
     if isinstance(curve, Arc2D):
         pts = np.asarray([curve.start, curve.mid, curve.end], dtype=float)
@@ -598,15 +774,15 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
             span -= math.tau
         _require(abs(span) > 1e-12, "Degenerate zero-span 2D arc")
 
-        center = gp_Pnt2d(float(center_xy[0]) / radius, float(center_xy[1]))
+        center = gp_Pnt2d(float(center_xy[0]) * inv_r, float(center_xy[1]))
         if radius >= 1.0:
             el = Geom2d_Ellipse(
-                gp_Ax2d(center, gp_Dir2d(0.0, 1.0)), r_arc, r_arc / radius
+                gp_Ax2d(center, gp_Dir2d(0.0, 1.0)), r_arc, r_arc * inv_r
             )
             t_offset = -math.pi / 2.0
         else:
             el = Geom2d_Ellipse(
-                gp_Ax2d(center, gp_Dir2d(1.0, 0.0)), r_arc / radius, r_arc
+                gp_Ax2d(center, gp_Dir2d(1.0, 0.0)), r_arc * inv_r, r_arc
             )
             t_offset = 0.0
 
@@ -630,21 +806,25 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
             math.isfinite(span) and 1e-12 < abs(span) <= math.tau + 1e-9,
             "Ellipse angular span must be in (0, 2*pi]",
         )
-        periodic = abs(abs(span) - math.tau) < 1e-9
-        n = 64
-        ts = np.linspace(curve.start_rad, curve.end_rad, n + (0 if periodic else 1), endpoint=not periodic)
         c_rot, s_rot = math.cos(curve.rotation_rad), math.sin(curve.rotation_rad)
-        h_pts = HArray1_gp_Pnt2d(1, len(ts))
-        for i, t in enumerate(ts, 1):
-            lx = curve.major_radius * math.cos(t)
-            ly = curve.minor_radius * math.sin(t)
-            x = curve.center[0] + c_rot * lx - s_rot * ly
-            y = curve.center[1] + s_rot * lx + c_rot * ly
-            h_pts.SetValue(i, gp_Pnt2d(x / radius, y))
-        interp = Geom2dAPI_Interpolate(h_pts, periodic, 1e-7)
-        interp.Perform()
-        _require(interp.IsDone(), "Wrapped ellipse interpolation failed")
-        return interp.Curve()
+        el = Geom2d_Ellipse(
+            gp_Ax2d(raw_pt2(curve.center), gp_Dir2d(c_rot, s_rot)),
+            float(curve.major_radius),
+            float(curve.minor_radius),
+        )
+        if abs(abs(span) - math.tau) < 1e-9:
+            bsp = Geom2dConvert.CurveToBSplineCurve_s(el)
+        elif span > 0.0:
+            bsp = Geom2dConvert.CurveToBSplineCurve_s(
+                Geom2d_TrimmedCurve(el, float(curve.start_rad), float(curve.end_rad), True)
+            )
+        else:
+            trimmed = Geom2d_TrimmedCurve(
+                el, float(curve.end_rad), float(curve.start_rad), True
+            )
+            trimmed.Reverse()
+            bsp = Geom2dConvert.CurveToBSplineCurve_s(trimmed)
+        return _scale_bspline2d_x(bsp, inv_r)
 
     if isinstance(curve, Bezier2D):
         pts = [pt2(p) for p in curve.control_points]
@@ -678,10 +858,10 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
             _require(all(a != b for a, b in pairwise(pts)), "Repeated spline point")
             h_pts = HArray1_gp_Pnt2d(1, len(pts))
             for i, p in enumerate(pts, 1):
-                h_pts.SetValue(i, pt2(p))
+                h_pts.SetValue(i, raw_pt2(p))
             interp = Geom2dAPI_Interpolate(h_pts, False, 1e-7)
             if curve.start_tangent is not None and curve.end_tangent is not None:
-                interp.Load(vec2(curve.start_tangent), vec2(curve.end_tangent))
+                interp.Load(raw_vec2(curve.start_tangent), raw_vec2(curve.end_tangent))
             else:
                 tangents = Array1_gp_Vec2d(1, len(pts))
                 flags = HArray1_bool(1, len(pts))
@@ -690,15 +870,16 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
                     tangents.SetValue(i, zero)
                     flags.SetValue(i, False)
                 if curve.start_tangent is not None:
-                    tangents.SetValue(1, vec2(curve.start_tangent))
+                    tangents.SetValue(1, raw_vec2(curve.start_tangent))
                     flags.SetValue(1, True)
                 if curve.end_tangent is not None:
-                    tangents.SetValue(len(pts), vec2(curve.end_tangent))
+                    tangents.SetValue(len(pts), raw_vec2(curve.end_tangent))
                     flags.SetValue(len(pts), True)
                 interp.Load(tangents, flags)
             interp.Perform()
             _require(interp.IsDone(), "Wrapped spline interpolation failed")
-            return interp.Curve()
+            return _scale_bspline2d_x(interp.Curve(), inv_r)
+
         if curve.closed:
             if pts[-1] == pts[0]:
                 pts = pts[:-1]
@@ -708,18 +889,21 @@ def _curve_2d_to_uv(curve: Curve2D, radius: float):
             )
             h_pts = HArray1_gp_Pnt2d(1, len(pts))
             for i, p in enumerate(pts, 1):
-                h_pts.SetValue(i, pt2(p))
+                h_pts.SetValue(i, raw_pt2(p))
             interp = Geom2dAPI_Interpolate(h_pts, True, 1e-7)
             interp.Perform()
             _require(interp.IsDone(), "Closed wrapped spline interpolation failed")
-            return interp.Curve()
+            return _scale_bspline2d_x(interp.Curve(), inv_r)
+
+        # Fit open splines in unscaled (x, y) using the same PointsToBSpline algorithm as planar
+        # wires, then affinely scale B-spline pole X coordinates by 1/R to preserve area and shape.
         _require(all(a != b for a, b in pairwise(pts)), "Repeated spline point")
         arr = Array1_gp_Pnt2d(1, len(pts))
         for i, p in enumerate(pts, 1):
-            arr.SetValue(i, pt2(p))
-        fit = Geom2dAPI_PointsToBSpline(arr)
+            arr.SetValue(i, raw_pt2(p))
+        fit = Geom2dAPI_PointsToBSpline(arr, 3, 8, GeomAbs_C2, 1e-8)
         _require(fit.IsDone(), "Wrapped spline fitting failed")
-        return fit.Curve()
+        return _scale_bspline2d_x(fit.Curve(), inv_r)
 
     raise TypeError(f"Unknown Curve2D type: {type(curve).__name__}")
 
@@ -744,6 +928,31 @@ def _uv_signed_area(curves_2d: Sequence) -> float:
     return 0.5 * area2
 
 
+def _build_wrapped_wire(
+    curves_loop: Sequence[Curve2D],
+    cyl: Geom_CylindricalSurface,
+    radius: float,
+    *,
+    ccw: bool,
+):
+    uv_curves = [_curve_2d_to_uv(curve, radius) for curve in curves_loop]
+    wire_builder = BRepBuilderAPI_MakeWire()
+    for c2d in uv_curves:
+        edge_builder = BRepBuilderAPI_MakeEdge(c2d, cyl)
+        _require(edge_builder.IsDone(), "Failed to create wrapped cylindrical edge")
+        edge = edge_builder.Edge()
+        BRepLib.BuildCurves3d_s(edge)
+        wire_builder.Add(edge)
+        _require(wire_builder.IsDone(), "Disconnected wrapped wire")
+
+    wire = wire_builder.Wire()
+    _require(BRep_Tool.IsClosed_s(wire), "Wrapped cylindrical profile must be closed")
+    signed_area = _uv_signed_area(uv_curves)
+    if (ccw and signed_area < 0.0) or (not ccw and signed_area > 0.0):
+        wire = TopoDS.Wire(wire.Reversed())
+    return wire
+
+
 def wrap_cylinder(
     kernel: OcctKernel,
     curves: Sequence[Curve2D],
@@ -752,6 +961,7 @@ def wrap_cylinder(
     *,
     depth: float = 0.0,
     outward: bool = True,
+    holes: Sequence[Sequence[Curve2D]] = (),
 ) -> ShapeId:
     r = _validate_positive_float(radius, "radius", "wrap_cylinder")
     if (
@@ -776,24 +986,18 @@ def wrap_cylinder(
         )
 
     cyl = Geom_CylindricalSurface(_frame(plane), r)
-    uv_curves = [_curve_2d_to_uv(curve, r) for curve in curves]
-
-    wire_builder = BRepBuilderAPI_MakeWire()
-    for c2d in uv_curves:
-        edge_builder = BRepBuilderAPI_MakeEdge(c2d, cyl)
-        _require(edge_builder.IsDone(), "Failed to create wrapped cylindrical edge")
-        edge = edge_builder.Edge()
-        BRepLib.BuildCurves3d_s(edge)
-        wire_builder.Add(edge)
-        _require(wire_builder.IsDone(), "Disconnected wrapped wire")
-
-    wire = wire_builder.Wire()
-    _require(BRep_Tool.IsClosed_s(wire), "Wrapped cylindrical profile must be closed")
-    if _uv_signed_area(uv_curves) < 0.0:
-        wire = TopoDS.Wire(wire.Reversed())
-
-    face_builder = BRepBuilderAPI_MakeFace(cyl, wire, True)
+    outer_wire = _build_wrapped_wire(curves, cyl, r, ccw=True)
+    face_builder = BRepBuilderAPI_MakeFace(cyl, outer_wire, True)
     _require(face_builder.IsDone(), "Failed to build cylindrical face")
+
+    for hole_curves in holes:
+        if not hole_curves:
+            raise KernelError(
+                "INVALID_INPUT", "wrap_cylinder", "Empty hole curve sequence"
+            )
+        hole_wire = _build_wrapped_wire(hole_curves, cyl, r, ccw=False)
+        face_builder.Add(hole_wire)
+
     face = face_builder.Face()
     if not BRepCheck_Analyzer(face).IsValid():
         fixer = ShapeFix_Face(face)
@@ -803,6 +1007,11 @@ def wrap_cylinder(
         BRepCheck_Analyzer(face).IsValid() and _props(face, "face").Mass() > 0.0,
         "Invalid wrapped cylindrical face",
     )
+    if holes:
+        _require(
+            len(_subshapes(face, "wire")) == 1 + len(holes),
+            "Wrapped cylindrical face failed to preserve all hole loops",
+        )
 
     if d == 0.0:
         return kernel._store(face)
@@ -896,29 +1105,31 @@ def heal(
                 builder.Add(compound, s)
             work = compound
     elif sew:
-        shells = [s for s in _subshapes(work, "shell") if BRep_Tool.IsClosed_s(s)]
-        if shells:
-            sf_tool = ShapeFix_Solid()
-            sf_tool.SetPrecision(tol)
-            built_solids = []
-            for shell in shells:
-                solid = sf_tool.SolidFromShell(shell)
-                sf = ShapeFix_Solid(solid)
-                sf.SetPrecision(tol)
-                sf.Perform()
-                fixed = sf.Solid()
-                if _props(fixed, "solid").Mass() < 0.0:
-                    fixed = TopoDS.Solid(fixed.Reversed())
-                built_solids.append(fixed)
-            if len(built_solids) == 1:
-                work = built_solids[0]
+        closed_shells = [
+            s for s in _subshapes(work, "shell") if _occt_surfaces._is_closed_manifold_shell(s)
+        ]
+        # Also wrap any standalone closed face (e.g. sphere unwrapped by Sewing).
+        free_faces = TopExp_Explorer(work, TopAbs_FACE, TopAbs_SHELL)
+        open_free_faces = False
+        b_shell = BRep_Builder()
+        while free_faces.More():
+            face = TopoDS.Face(free_faces.Current())
+            wrapped = TopoDS_Shell()
+            b_shell.MakeShell(wrapped)
+            b_shell.Add(wrapped, face)
+            if BRepCheck_Shell(wrapped).Closed() == BRepCheck_NoError:
+                wrapped.Closed(True)
+            if _occt_surfaces._is_closed_manifold_shell(wrapped):
+                closed_shells.append(wrapped)
             else:
-                compound = TopoDS_Compound()
-                builder = BRep_Builder()
-                builder.MakeCompound(compound)
-                for s in built_solids:
-                    builder.Add(compound, s)
-                work = compound
+                open_free_faces = True
+            free_faces.Next()
+
+        all_shells = _subshapes(work, "shell")
+        if closed_shells and len(closed_shells) >= len(all_shells) and not open_free_faces:
+            work = _occt_surfaces._build_solids_from_closed_shells(
+                closed_shells, tolerance=tol, op="heal"
+            )
 
     return kernel._store(work)
 
@@ -955,4 +1166,23 @@ def defeature(
         builder.AddFaceToRemove(face)
     builder.Build()
     _require(builder.IsDone(), "Defeaturing did not complete")
+
+    result = builder.Shape()
+    if result.IsNull() or result.IsSame(base) or not builder.HasDeleted():
+        raise KernelError(
+            "BOOLEAN_FAILED",
+            "defeature",
+            "Defeaturing did not remove any selected faces",
+        )
+
+    result_faces = ShapeMap()
+    TopExp.MapShapes_s(result, TopAbs_FACE, result_faces)
+    for face in selected:
+        if not builder.IsDeleted(face) or result_faces.Contains(face):
+            raise KernelError(
+                "BOOLEAN_FAILED",
+                "defeature",
+                "Defeaturing failed to remove all selected faces",
+            )
+
     return kernel._feature(builder, [base])
