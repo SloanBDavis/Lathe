@@ -162,13 +162,23 @@ class Part:
 
     @classmethod
     def loft(cls, sketches: Sequence[Sketch], ruled: bool = False) -> Part:
+        if not sketches:
+            return cls._new("loft", _kernel().loft([], ruled))
         counts = {len(s._holes) for s in sketches}
         if len(counts) > 1:
             raise ValueError("All loft sketches must have the same number of holes")
         kernel = _kernel()
-        result = cls._new("loft", kernel.loft([s.to_wire() for s in sketches], ruled))
-        for i in range(len(sketches[0]._holes)):
-            wires = [kernel.make_wire(s._holes[i], s.plane) for s in sketches]
+        outer_wires = [s.to_wire() for s in sketches]
+        hole_count = len(sketches[0]._holes)
+        hole_wires = [
+            [kernel.make_wire(h, s.plane) for h in s._holes] for s in sketches
+        ]
+        if hole_count:
+            for outer, holes in zip(outer_wires, hole_wires, strict=True):
+                kernel.make_face(outer, holes)
+        result = cls._new("loft", kernel.loft(outer_wires, ruled))
+        for i in range(hole_count):
+            wires = [section_holes[i] for section_holes in hole_wires]
             result = result.cut(cls._new("loft", kernel.loft(wires, ruled)))
         return result
 

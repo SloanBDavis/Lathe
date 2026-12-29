@@ -280,6 +280,7 @@ def test_multi_solid_options(ctx):
 @pytest.mark.parametrize("backend", ["occt", "manifold"])
 def test_loft_holes(backend):
     from cad.kernel import get_kernel
+    from cad.kernel.protocol import KernelError
 
     kernel = get_kernel(backend)
     try:
@@ -298,6 +299,31 @@ def test_loft_holes(backend):
                 ValueError, match="All loft sketches must have the same number of holes"
             ):
                 Part.loft([sections[0], Sketch(Plane.xy(10)).rect(12, 12)])
+
+            invalid_cases = [
+                # Hole completely outside the outer profile.
+                [
+                    Sketch(Plane.xy(z)).rect(12, 12).rect_hole(2, 2, (30, 0))
+                    for z in (0, 10)
+                ],
+                # Hole crossing the outer boundary.
+                [
+                    Sketch(Plane.xy(z)).rect(12, 12).rect_hole(4, 4, (6, 0))
+                    for z in (0, 10)
+                ],
+                # Overlapping holes inside the outer profile.
+                [
+                    Sketch(Plane.xy(z))
+                    .rect(12, 12)
+                    .rect_hole(4, 4, (-1, 0))
+                    .rect_hole(4, 4, (1, 0))
+                    for z in (0, 10)
+                ],
+            ]
+            for bad_sections in invalid_cases:
+                with pytest.raises(KernelError) as exc:
+                    Part.loft(bad_sections, ruled=True)
+                assert exc.value.code == "INVALID_INPUT"
     finally:
         kernel.close()
 
@@ -353,3 +379,42 @@ def test_interference_cache(ctx, monkeypatch):
     (hit,) = ctx.check_interferences({"x": b.shape_id, "y": a.shape_id})
     assert (hit.part_a, hit.part_b) == ("x", "y")
     assert query.call_count == 3
+
+
+def test_zero_clearance_full_containment_and_runtime_cache(ctx, tmp_path, monkeypatch):
+    from unittest.mock import Mock
+
+    from cad.runtime import BuildOptions
+    from cad.runtime._worker import _verify
+    from cad.runtime.sandbox import _report
+
+    query = Mock(wraps=ctx.kernel.interference)
+    monkeypatch.setattr(ctx.kernel, "interference", query)
+
+    a = Part.box(10, 10, 10) | Part.box(10, 10, 10).translate(9, 0, 0)
+    b = Part.box(2, 2, 2).translate(2, 2, 2) | Part.box(2, 2, 2).translate(3, 2, 2)
+    asm = Assembly().add("a", a).add("b", b)
+
+    expect_clearance(a, b, 0.0)
+    (record,) = ctx.expectations
+    assert not record.passed
+    assert record.actual == pytest.approx(-12.0, abs=1e-5)
+    assert record.message == "Parts overlap by 12 mm³"
+    assert query.call_count == 1
+
+    # Cached assembly query retains the 12 mm³ collision without re-running interference.
+    (cached_hit,) = asm.check_interferences()
+    assert cached_hit.overlap_volume == pytest.approx(12.0, abs=1e-5)
+    assert cached_hit.min_distance == pytest.approx(0.0, abs=1e-6)
+    assert query.call_count == 1
+
+    # Runtime report verification also reuses the cached collision and records the failure.
+    report = _report(tmp_path / "model.py", BuildOptions(), "test")
+    _verify(ctx, ctx.named_parts, report)
+    assert query.call_count == 1
+    (rep_hit,) = report.interferences
+    assert rep_hit.overlap_volume == pytest.approx(12.0, abs=1e-5)
+    assert rep_hit.min_distance == pytest.approx(0.0, abs=1e-6)
+    (rep_assertion,) = report.assertions
+    assert not rep_assertion.passed
+    assert rep_assertion.actual == pytest.approx(-12.0, abs=1e-5)

@@ -152,44 +152,250 @@ def _has_self_intersection(loop: np.ndarray, eps: float = 1e-9) -> bool:
     max_x = np.maximum(p1[:, 0], p2[:, 0])
     min_y = np.minimum(p1[:, 1], p2[:, 1])
     max_y = np.maximum(p1[:, 1], p2[:, 1])
-    i_idx, j_idx = np.triu_indices(n, k=2)
-    non_adjacent = ~((i_idx == 0) & (j_idx == n - 1))
-    i_idx, j_idx = i_idx[non_adjacent], j_idx[non_adjacent]
-    overlap = (
-        (max_x[i_idx] >= min_x[j_idx] - eps)
-        & (max_x[j_idx] >= min_x[i_idx] - eps)
-        & (max_y[i_idx] >= min_y[j_idx] - eps)
-        & (max_y[j_idx] >= min_y[i_idx] - eps)
+    span_x = float((max_x - min_x).mean()) / max(
+        float(max_x.max() - min_x.min()), 1e-12
     )
-    for i, j in zip(i_idx[overlap], j_idx[overlap]):
-        if _segments_intersect(p1[i], p2[i], p1[j], p2[j], eps):
-            return True
+    span_y = float((max_y - min_y).mean()) / max(
+        float(max_y.max() - min_y.min()), 1e-12
+    )
+    if span_x <= span_y:
+        s0, s1, o0, o1 = min_x, max_x, min_y, max_y
+    else:
+        s0, s1, o0, o1 = min_y, max_y, min_x, max_x
+    order = np.argsort(s0, kind="mergesort")
+    s0, s1, o0, o1 = s0[order], s1[order], o0[order], o1[order]
+    block = 256
+    chunk = 2048
+    for start in range(0, n, block):
+        stop = min(start + block, n)
+        block_max = float(s1[start:stop].max())
+        end = int(np.searchsorted(s0, block_max + eps, side="right"))
+        for j_start in range(start, end, chunk):
+            j_stop = min(j_start + chunk, end)
+            mask = (
+                (s1[start:stop, None] >= s0[None, j_start:j_stop] - eps)
+                & (o1[start:stop, None] >= o0[None, j_start:j_stop] - eps)
+                & (o1[None, j_start:j_stop] >= o0[start:stop, None] - eps)
+            )
+            if j_start == start:
+                i_pos = np.arange(start, stop)[:, None]
+                j_pos = np.arange(j_start, j_stop)[None, :]
+                mask &= i_pos < j_pos
+            li, lj = np.nonzero(mask)
+            if not len(li):
+                continue
+            orig_i = order[start + li]
+            orig_j = order[j_start + lj]
+            diff = np.abs(orig_i - orig_j)
+            keep = (diff > 1) & (diff < n - 1)
+            for i, j in zip(orig_i[keep], orig_j[keep]):
+                if _segments_intersect(p1[i], p2[i], p1[j], p2[j], eps):
+                    return True
     return False
 
 
 def _loops_intersect(
     loop_a: np.ndarray, loop_b: np.ndarray, eps: float = 1e-7
 ) -> bool:
+    if len(loop_a) == 0 or len(loop_b) == 0:
+        return False
     a1, a2 = loop_a, np.roll(loop_a, -1, axis=0)
     b1, b2 = loop_b, np.roll(loop_b, -1, axis=0)
-    a_min_x = np.minimum(a1[:, 0], a2[:, 0])[:, None]
-    a_max_x = np.maximum(a1[:, 0], a2[:, 0])[:, None]
-    a_min_y = np.minimum(a1[:, 1], a2[:, 1])[:, None]
-    a_max_y = np.maximum(a1[:, 1], a2[:, 1])[:, None]
-    b_min_x = np.minimum(b1[:, 0], b2[:, 0])[None, :]
-    b_max_x = np.maximum(b1[:, 0], b2[:, 0])[None, :]
-    b_min_y = np.minimum(b1[:, 1], b2[:, 1])[None, :]
-    b_max_y = np.maximum(b1[:, 1], b2[:, 1])[None, :]
-    overlap = (
-        (a_max_x >= b_min_x - eps)
-        & (b_max_x >= a_min_x - eps)
-        & (a_max_y >= b_min_y - eps)
-        & (b_max_y >= a_min_y - eps)
+    a_min_x = np.minimum(a1[:, 0], a2[:, 0])
+    a_max_x = np.maximum(a1[:, 0], a2[:, 0])
+    a_min_y = np.minimum(a1[:, 1], a2[:, 1])
+    a_max_y = np.maximum(a1[:, 1], a2[:, 1])
+    b_min_x = np.minimum(b1[:, 0], b2[:, 0])
+    b_max_x = np.maximum(b1[:, 0], b2[:, 0])
+    b_min_y = np.minimum(b1[:, 1], b2[:, 1])
+    b_max_y = np.maximum(b1[:, 1], b2[:, 1])
+    tot_x = max(
+        float(max(a_max_x.max(), b_max_x.max()) - min(a_min_x.min(), b_min_x.min())),
+        1e-12,
     )
-    i_idx, j_idx = np.nonzero(overlap)
-    for i, j in zip(i_idx, j_idx):
-        if _segments_intersect(a1[i], a2[i], b1[j], b2[j], eps):
-            return True
+    tot_y = max(
+        float(max(a_max_y.max(), b_max_y.max()) - min(a_min_y.min(), b_min_y.min())),
+        1e-12,
+    )
+    span_x = (float((a_max_x - a_min_x).mean()) + float((b_max_x - b_min_x).mean())) / (
+        2.0 * tot_x
+    )
+    span_y = (float((a_max_y - a_min_y).mean()) + float((b_max_y - b_min_y).mean())) / (
+        2.0 * tot_y
+    )
+    if span_x <= span_y:
+        sa0, sa1, oa0, oa1 = a_min_x, a_max_x, a_min_y, a_max_y
+        sb0, sb1, ob0, ob1 = b_min_x, b_max_x, b_min_y, b_max_y
+    else:
+        sa0, sa1, oa0, oa1 = a_min_y, a_max_y, a_min_x, a_max_x
+        sb0, sb1, ob0, ob1 = b_min_y, b_max_y, b_min_x, b_max_x
+    ord_a = np.argsort(sa0, kind="mergesort")
+    ord_b = np.argsort(sb0, kind="mergesort")
+    sa0, sa1, oa0, oa1 = sa0[ord_a], sa1[ord_a], oa0[ord_a], oa1[ord_a]
+    sb0, sb1, ob0, ob1 = sb0[ord_b], sb1[ord_b], ob0[ord_b], ob1[ord_b]
+    b_prefix_max = np.maximum.accumulate(sb1)
+    n_a = len(loop_a)
+    block = 256
+    chunk = 2048
+    for start in range(0, n_a, block):
+        stop = min(start + block, n_a)
+        block_min = float(sa0[start])
+        block_max = float(sa1[start:stop].max())
+        lo = int(np.searchsorted(b_prefix_max, block_min - eps, side="left"))
+        hi = int(np.searchsorted(sb0, block_max + eps, side="right"))
+        for j_start in range(lo, hi, chunk):
+            j_stop = min(j_start + chunk, hi)
+            mask = (
+                (sa1[start:stop, None] >= sb0[None, j_start:j_stop] - eps)
+                & (sb1[None, j_start:j_stop] >= sa0[start:stop, None] - eps)
+                & (oa1[start:stop, None] >= ob0[None, j_start:j_stop] - eps)
+                & (ob1[None, j_start:j_stop] >= oa0[start:stop, None] - eps)
+            )
+            li, lj = np.nonzero(mask)
+            if not len(li):
+                continue
+            for i, j in zip(ord_a[start + li], ord_b[j_start + lj]):
+                if _segments_intersect(a1[i], a2[i], b1[j], b2[j], eps):
+                    return True
+    return False
+
+
+def _segment_segment_dist2(
+    p1: np.ndarray, q1: np.ndarray, p2: np.ndarray, q2: np.ndarray
+) -> np.ndarray:
+    """Exact squared distance between pairs of closed 3D line segments."""
+    d1 = q1 - p1
+    d2 = q2 - p2
+    r = p1 - p2
+    a = np.einsum("ij,ij->i", d1, d1)
+    e = np.einsum("ij,ij->i", d2, d2)
+    f = np.einsum("ij,ij->i", d2, r)
+    c = np.einsum("ij,ij->i", d1, r)
+    b = np.einsum("ij,ij->i", d1, d2)
+    denom = a * e - b * b
+    parallel = denom <= 1e-24 * a * e
+    safe_denom = np.where(parallel, 1.0, denom)
+    s = np.where(parallel, 0.0, np.clip((b * f - c * e) / safe_denom, 0.0, 1.0))
+    t_nom = b * s + f
+    safe_a = np.where(a > 0.0, a, 1.0)
+    safe_e = np.where(e > 0.0, e, 1.0)
+    t = np.where(
+        t_nom < 0.0,
+        0.0,
+        np.where(t_nom > e, 1.0, np.where(e > 0.0, t_nom / safe_e, 0.0)),
+    )
+    s = np.where(
+        t_nom < 0.0,
+        np.where(a > 0.0, np.clip(-c / safe_a, 0.0, 1.0), 0.0),
+        np.where(
+            t_nom > e,
+            np.where(a > 0.0, np.clip((b - c) / safe_a, 0.0, 1.0), 0.0),
+            s,
+        ),
+    )
+    diff = (p1 + s[:, None] * d1) - (p2 + t[:, None] * d2)
+    return np.einsum("ij,ij->i", diff, diff)
+
+
+def _has_non_topological_edge_contact(
+    mesh: trimesh.Trimesh, eps: float = 1e-7
+) -> bool:
+    """Detect collinear edge overlaps, endpoints on other edges, or crossing edges."""
+    edges = mesh.edges_unique
+    n = len(edges)
+    if n < 2:
+        return False
+    verts = mesh.vertices
+    p0 = verts[edges[:, 0]]
+    p1 = verts[edges[:, 1]]
+    lo = np.minimum(p0, p1)
+    hi = np.maximum(p0, p1)
+    spans = hi - lo
+    total = np.maximum(hi.max(axis=0) - lo.min(axis=0), 1e-12)
+    axis = int(np.argmin(spans.mean(axis=0) / total))
+    ax1 = (axis + 1) % 3
+    ax2 = (axis + 2) % 3
+    order = np.argsort(lo[:, axis], kind="mergesort")
+    u = edges[order, 0]
+    v = edges[order, 1]
+    s_lo = lo[order]
+    s_hi = hi[order]
+    s_p0 = p0[order]
+    s_p1 = p1[order]
+    eps2 = eps * eps
+    block = 128
+    chunk = 1024
+    for start in range(0, n, block):
+        stop = min(start + block, n)
+        block_max = float(s_hi[start:stop, axis].max())
+        end = int(np.searchsorted(s_lo[:, axis], block_max + eps, side="right"))
+        for j_start in range(start, end, chunk):
+            j_stop = min(j_start + chunk, end)
+            mask = (
+                (
+                    s_hi[start:stop, axis][:, None]
+                    >= s_lo[j_start:j_stop, axis][None, :] - eps
+                )
+                & (
+                    s_hi[start:stop, ax1][:, None]
+                    >= s_lo[j_start:j_stop, ax1][None, :] - eps
+                )
+                & (
+                    s_hi[j_start:j_stop, ax1][None, :]
+                    >= s_lo[start:stop, ax1][:, None] - eps
+                )
+                & (
+                    s_hi[start:stop, ax2][:, None]
+                    >= s_lo[j_start:j_stop, ax2][None, :] - eps
+                )
+                & (
+                    s_hi[j_start:j_stop, ax2][None, :]
+                    >= s_lo[start:stop, ax2][:, None] - eps
+                )
+            )
+            if j_start == start:
+                i_idx = np.arange(start, stop)[:, None]
+                j_idx = np.arange(j_start, j_stop)[None, :]
+                mask &= i_idx < j_idx
+            li, lj = np.nonzero(mask)
+            if not len(li):
+                continue
+            ii = start + li
+            jj = j_start + lj
+            share_v = (
+                (u[ii] == u[jj])
+                | (u[ii] == v[jj])
+                | (v[ii] == u[jj])
+                | (v[ii] == v[jj])
+            )
+            non_adj = ~share_v
+            if np.any(non_adj):
+                ni, nj = ii[non_adj], jj[non_adj]
+                if np.any(
+                    _segment_segment_dist2(s_p0[ni], s_p1[ni], s_p0[nj], s_p1[nj])
+                    <= eps2
+                ):
+                    return True
+            if np.any(share_v):
+                ai, aj = ii[share_v], jj[share_v]
+                u_i, v_i, u_j, v_j = u[ai], v[ai], u[aj], v[aj]
+                w = np.where((u_i == u_j) | (u_i == v_j), u_i, v_i)
+                oa = np.where(u_i == w, v_i, u_i)
+                ob = np.where(u_j == w, v_j, u_j)
+                da = verts[oa] - verts[w]
+                db = verts[ob] - verts[w]
+                pos = np.einsum("ij,ij->i", da, db) > 0
+                if np.any(pos):
+                    da_p, db_p = da[pos], db[pos]
+                    cross = np.cross(da_p, db_p)
+                    c2 = np.einsum("ij,ij->i", cross, cross)
+                    la2 = np.einsum("ij,ij->i", da_p, da_p)
+                    lb2 = np.einsum("ij,ij->i", db_p, db_p)
+                    if np.any(
+                        (c2 <= eps2 * np.maximum(la2, lb2))
+                        & (c2 <= 1e-18 * la2 * lb2)
+                    ):
+                        return True
     return False
 
 
@@ -402,7 +608,7 @@ class ManifoldKernel:
                 or float((h_cs - outer_cs).area()) > 1e-6
                 or float((outer_cs - h_cs).area()) > outer_area - h_area + 1e-5
                 or _loops_intersect(p, h_2d)
-                or float((accum_holes ^ h_cs).area()) > 1e-6
+                or not (accum_holes ^ h_cs).is_empty()
                 or any(_loops_intersect(prev, h_2d) for prev in prev_holes)
             ):
                 raise ValueError(
@@ -760,6 +966,9 @@ class ManifoldKernel:
                     issues.append("Non-manifold shared edge detected")
                 else:
                     issues.append("Non-manifold pinch vertex detected")
+                closed = False
+            elif _has_non_topological_edge_contact(mesh):
+                issues.append("Non-manifold edge contact detected")
                 closed = False
         if count == 0:
             issues.append("No solids")

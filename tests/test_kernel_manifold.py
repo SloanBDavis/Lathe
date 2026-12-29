@@ -540,3 +540,131 @@ def test_interference_parity_with_occt_and_aabb_broadphase(k, monkeypatch):
     box_far = k.transform(box_a, mat4_translate(25, 0, 0))
     assert k.interference({"a": box_a, "b": box_far}, clearance_tol=5.0) == []
     assert calls == []
+
+
+def test_validate_partial_edge_contact_and_positive_gap_control(k):
+    def box(x, y, z, w, h, d):
+        return k.transform(k.make_box(w, h, d, Plane.xy()), mat4_translate(x, y, z))
+
+    two_solid_contact = k.boolean(
+        "union", box(0, 0, 0, 10, 10, 10), [box(10, 10, 2, 5, 5, 3)]
+    )
+    bridged_contact = k.boolean(
+        "union",
+        box(0, 0, 0, 10, 10, 10),
+        [
+            box(10, 10, 2, 5, 5, 3),
+            box(1, 1, 1, 3, 3, 15),
+            box(1, 1, 13, 14, 14, 3),
+            box(12, 12, 3, 2, 2, 11),
+        ],
+    )
+    for shape, expected_solids in ((two_solid_contact, 2), (bridged_contact, 1)):
+        for allow_multi in (False, True):
+            rep = k.validate(shape, allow_multi_solid=allow_multi)
+            assert not rep.valid and not rep.is_closed_manifold
+            assert rep.solid_count == expected_solids
+            assert any("Non-manifold" in issue for issue in rep.issues)
+
+    # Positive-gap controls pass cleanly under the matching solid-count policy.
+    two_solid_gap = k.boolean(
+        "union", box(0, 0, 0, 10, 10, 10), [box(10.01, 10, 2, 5, 5, 3)]
+    )
+    rep_two = k.validate(two_solid_gap, allow_multi_solid=True)
+    assert rep_two.valid and rep_two.is_closed_manifold and rep_two.solid_count == 2
+
+    bridged_gap = k.boolean(
+        "union",
+        box(0, 0, 0, 10, 10, 10),
+        [
+            box(10.01, 10, 2, 5, 5, 3),
+            box(1, 1, 1, 3, 3, 15),
+            box(1, 1, 13, 14, 14, 3),
+            box(12, 12, 3, 2, 2, 11),
+        ],
+    )
+    rep_bridged = k.validate(bridged_gap)
+    assert (
+        rep_bridged.valid
+        and rep_bridged.is_closed_manifold
+        and rep_bridged.solid_count == 1
+    )
+
+
+def test_large_spline_within_worker_budget_and_distant_block_crossing(k, tmp_path):
+    from cad.runtime import BuildOptions, build_model
+
+    # 1,500-control closed circular spline -> 24,000 sampled edges within worker limit.
+    script = tmp_path / "spline_model.py"
+    script.write_text(
+        """\
+import math
+from cad.dsl import Plane, Sketch
+pts = [
+    (10.0 * math.cos(i * math.tau / 1500), 10.0 * math.sin(i * math.tau / 1500))
+    for i in range(1500)
+]
+RESULT = Sketch(Plane.xy()).spline(pts, closed=True).extrude(5.0)
+""",
+        encoding="utf-8",
+    )
+    report = build_model(script, BuildOptions(kernel="manifold", render_views=False))
+    assert report.ok and report.stage_reached == 2, report.errors
+    assert report.bodies[0].volume == pytest.approx(500.0 * math.pi, rel=1e-3)
+
+    # Crossing between segments separated by multiple sweep blocks (> 512 edges apart).
+    n = 1000
+    pts = [
+        (10.0 * math.cos(i * math.tau / n), 10.0 * math.sin(i * math.tau / n))
+        for i in range(n)
+    ]
+    # Pull vertex 500 across the interior past edge (0 -> 1) on the far side.
+    pts[500] = (12.0, 0.0)
+    with pytest.raises(KernelError) as exc:
+        _polygon(k, pts, Plane.xy())
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_wire")
+
+    # Crossing between two large loops separated across distant blocks.
+    outer = _polygon(
+        k,
+        [
+            (20.0 * math.cos(i * math.tau / 700), 20.0 * math.sin(i * math.tau / 700))
+            for i in range(700)
+        ],
+        Plane.xy(),
+    )
+    hole_pts = [
+        (5.0 * math.cos(i * math.tau / 700), 5.0 * math.sin(i * math.tau / 700))
+        for i in range(700)
+    ]
+    valid_hole = _polygon(k, hole_pts, Plane.xy())
+    assert k.validate(k.extrude(k.make_face(outer, [valid_hole]), 2.0)).valid
+
+    # Pull vertex 350 outward at (-5, 0) -> (-25, 0) so the hole stays simple
+    # while crossing the outer boundary at (-20, 0).
+    hole_pts[350] = (-25.0, 0.0)
+    crossing_hole = _polygon(k, hole_pts, Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [crossing_hole])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+
+def test_nested_small_holes_rejected_and_disjoint_small_holes_accepted(k):
+    outer = k.make_wire([Circle2D((0, 0), 10.0)], Plane.xy())
+    big_hole = k.make_wire([Circle2D((0, 0), 2.0)], Plane.xy())
+    tiny_nested = k.make_wire([Circle2D((0, 0), 0.0005)], Plane.xy())
+    tiny_disjoint_a = k.make_wire([Circle2D((-5, 0), 0.0005)], Plane.xy())
+    tiny_disjoint_b = k.make_wire([Circle2D((5, 0), 0.0005)], Plane.xy())
+
+    for holes in ([big_hole, tiny_nested], [tiny_nested, big_hole]):
+        with pytest.raises(KernelError) as exc:
+            k.make_face(outer, holes)
+        assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Disjoint tiny holes (both with each other and alongside a larger hole) pass.
+    for holes in (
+        [tiny_disjoint_a, tiny_disjoint_b],
+        [big_hole, tiny_disjoint_b],
+    ):
+        solid = k.extrude(k.make_face(outer, holes), 2.0)
+        assert k.validate(solid).valid

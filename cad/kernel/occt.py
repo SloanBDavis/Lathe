@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from functools import wraps
 from itertools import combinations, pairwise
@@ -44,7 +45,7 @@ from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeRevol,
     BRepPrimAPI_MakeSphere,
 )
-from OCP.BRepTools import BRepTools
+from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
 from OCP.collections import Array1_gp_Pnt, List_TopoDS_Shape, Sequence_TDF_Label
 from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
@@ -69,6 +70,7 @@ from OCP.TopAbs import (
     TopAbs_SHELL,
     TopAbs_SOLID,
     TopAbs_VERTEX,
+    TopAbs_WIRE,
 )
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
@@ -173,6 +175,66 @@ def _subshapes(shape, kind):
     items = ShapeMap()
     TopExp.MapShapes_s(shape, typ, items)
     return [cast(items.FindKey(i)) for i in range(1, items.Extent() + 1)]
+
+
+def _has_disconnected_vertex_fan(shape) -> bool:
+    """Return True if any vertex has incident face corners forming multiple fans."""
+    v_map = ShapeMap()
+    e_map = ShapeMap()
+    TopExp.MapShapes_s(shape, TopAbs_VERTEX, v_map)
+    TopExp.MapShapes_s(shape, TopAbs_EDGE, e_map)
+    corners_by_vertex: dict[int, list[tuple[tuple[int, int], tuple[int, int]]]] = (
+        defaultdict(list)
+    )
+    for face in _subshapes(shape, "face"):
+        wires = TopExp_Explorer(face, TopAbs_WIRE)
+        while wires.More():
+            wire = TopoDS.Wire(wires.Current())
+            edges = []
+            explorer = BRepTools_WireExplorer(wire, face)
+            while explorer.More():
+                edge = explorer.Current()
+                if not BRep_Tool.Degenerated_s(edge):
+                    edges.append(edge)
+                explorer.Next()
+            for idx in range(len(edges)):
+                prev_edge = edges[idx - 1]
+                curr_edge = edges[idx]
+                vertex = TopExp.LastVertex_s(prev_edge, True)
+                if not vertex.IsSame(TopExp.FirstVertex_s(curr_edge, True)):
+                    continue
+                vid = v_map.FindIndex(vertex)
+                eid_prev = e_map.FindIndex(prev_edge)
+                eid_curr = e_map.FindIndex(curr_edge)
+                if not (vid and eid_prev and eid_curr):
+                    continue
+                # Distinguish the two ends of closed edges (e.g. circles or torus seams).
+                side_prev = 0 if prev_edge.Orientation() == TopAbs_REVERSED else 1
+                side_curr = 1 if curr_edge.Orientation() == TopAbs_REVERSED else 0
+                corners_by_vertex[vid].append(
+                    ((eid_prev, side_prev), (eid_curr, side_curr))
+                )
+            wires.Next()
+
+    for corners in corners_by_vertex.values():
+        if len(corners) <= 1:
+            continue
+        by_end: dict[tuple[int, int], list[int]] = defaultdict(list)
+        for ci, (t_in, t_out) in enumerate(corners):
+            by_end[t_in].append(ci)
+            by_end[t_out].append(ci)
+        seen = {0}
+        stack = [0]
+        while stack:
+            ci = stack.pop()
+            for token in corners[ci]:
+                for nb in by_end[token]:
+                    if nb not in seen:
+                        seen.add(nb)
+                        stack.append(nb)
+        if len(seen) != len(corners):
+            return True
+    return False
 
 
 def _shape_list(shapes):
@@ -734,12 +796,18 @@ class OcctKernel:
         TopExp.MapShapesAndUniqueAncestors_s(
             base, TopAbs_VERTEX, TopAbs_SHELL, global_vs
         )
+        vertex_issue = False
         for i in range(1, global_vs.Extent() + 1):
             shell_count = global_vs.FindFromIndex(i).Size()
             if shell_count > 1:
                 issues.append(f"Non-manifold vertex shared by {shell_count} shells")
                 closed = False
+                vertex_issue = True
                 break
+
+        if not vertex_issue and _has_disconnected_vertex_fan(base):
+            issues.append("Non-manifold vertex with disconnected face fan")
+            closed = False
 
         if brep_valid and solids:
             analyzer = BOPAlgo_ArgumentAnalyzer()
@@ -781,7 +849,29 @@ class OcctKernel:
 
     @_operation()
     def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:
-        query = BRepExtrema_DistShapeShape(self._shapes[a], self._shapes[b])
+        shape_a, shape_b = self._shapes[a], self._shapes[b]
+        solids_a = _subshapes(shape_a, "solid")
+        solids_b = _subshapes(shape_b, "solid")
+        if solids_a and solids_b:
+            best: DistanceResult | None = None
+            for solid_a in solids_a:
+                for solid_b in solids_b:
+                    query = BRepExtrema_DistShapeShape(solid_a, solid_b)
+                    _require(
+                        query.IsDone() and query.NbSolution(), "Distance query failed"
+                    )
+                    distance = query.Value()
+                    if best is None or distance < best.distance:
+                        best = DistanceResult(
+                            distance,
+                            query.PointOnShape1(1).Coord(),
+                            query.PointOnShape2(1).Coord(),
+                        )
+                        if distance <= 0.0:
+                            return best
+            assert best is not None
+            return best
+        query = BRepExtrema_DistShapeShape(shape_a, shape_b)
         _require(query.IsDone() and query.NbSolution(), "Distance query failed")
         return DistanceResult(
             query.Value(),

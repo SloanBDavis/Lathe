@@ -466,3 +466,51 @@ def test_interference_boundary_and_skips_boolean_when_separated(k, monkeypatch):
     assert near_pair.min_distance == pytest.approx(0.25, abs=1e-6)
     assert near_pair.overlap_volume == pytest.approx(0.0, abs=1e-6)
     assert calls == []
+
+
+def test_min_distance_and_interference_full_containment_compounds(k):
+    def box(x, y, z, w, h, d):
+        return k.transform(k.make_box(w, h, d, Plane.xy()), mat4_translate(x, y, z))
+
+    a = k.boolean("union", box(0, 0, 0, 10, 10, 10), [box(9, 0, 0, 10, 10, 10)])
+    b = k.boolean("union", box(2, 2, 2, 2, 2, 2), [box(3, 2, 2, 2, 2, 2)])
+    assert k.validate(a).valid and k.validate(a).solid_count == 1
+    assert k.validate(b).valid and k.validate(b).solid_count == 1
+
+    for first, second in ((a, b), (b, a)):
+        dist = k.min_distance(first, second)
+        assert dist.distance == pytest.approx(0.0, abs=1e-6)
+        assert dist.point_a == pytest.approx(dist.point_b, abs=1e-6)
+        for tol in (0.0, 3.0):
+            (hit,) = k.interference({"first": first, "second": second}, clearance_tol=tol)
+            assert hit.min_distance == pytest.approx(0.0, abs=1e-6)
+            assert hit.overlap_volume == pytest.approx(12.0, abs=1e-5)
+
+
+def test_validate_single_shell_bridged_pinch_vertex_and_controls(k):
+    def box(x, y, z, w, h, d):
+        return k.transform(k.make_box(w, h, d, Plane.xy()), mat4_translate(x, y, z))
+
+    bridged = k.boolean(
+        "union",
+        box(0, 0, 0, 10, 10, 10),
+        [
+            box(10, 10, 10, 10, 10, 10),
+            box(1, 1, 1, 3, 3, 15),
+            box(1, 1, 13, 14, 14, 3),
+        ],
+    )
+    for allow_multi in (False, True):
+        rep = k.validate(bridged, allow_multi_solid=allow_multi)
+        assert not rep.valid and not rep.is_closed_manifold
+        assert rep.solid_count == 1
+        assert any("Non-manifold vertex" in issue for issue in rep.issues)
+
+    # Seam and degenerate-pole controls remain valid and closed.
+    for control in (
+        k.make_sphere(5.0, (0, 0, 0)),
+        k.make_cylinder(3.0, 8.0, Plane.xy()),
+        k.make_cone(3.0, 0.0, 8.0, Plane.xy()),
+    ):
+        rep = k.validate(control)
+        assert rep.valid and rep.is_closed_manifold and rep.solid_count == 1
