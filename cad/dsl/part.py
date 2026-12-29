@@ -235,6 +235,122 @@ class Part:
     def mirror(self, plane: Plane) -> Part:
         return self._modified("mirror", _kernel().mirror(self.shape_id, plane))
 
+    def hole(
+        self,
+        diameter: float,
+        depth: float | None = None,
+        *,
+        plane: Plane | None = None,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> Part:
+        """Drill along the negative plane normal, through all by default."""
+        from .features import make_hole_cutter
+
+        return self.cut(make_hole_cutter(self, diameter, depth, plane, center))
+
+    def counterbore_hole(
+        self,
+        diameter: float,
+        cbore_diameter: float,
+        cbore_depth: float,
+        depth: float | None = None,
+        *,
+        plane: Plane | None = None,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> Part:
+        from .features import make_counterbore_cutter
+
+        return self.cut(
+            make_counterbore_cutter(
+                self, diameter, cbore_diameter, cbore_depth, depth, plane, center
+            )
+        )
+
+    def countersink_hole(
+        self,
+        diameter: float,
+        csink_diameter: float,
+        csink_angle_deg: float = 90.0,
+        depth: float | None = None,
+        *,
+        plane: Plane | None = None,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> Part:
+        from .features import make_countersink_cutter
+
+        return self.cut(
+            make_countersink_cutter(
+                self, diameter, csink_diameter, csink_angle_deg, depth, plane, center
+            )
+        )
+
+    def metric_clearance_hole(
+        self,
+        spec: str,
+        *,
+        fit: Literal["close", "normal", "loose"] = "normal",
+        head: Literal["none", "cbore", "csink"] = "none",
+        depth: float | None = None,
+        plane: Plane | None = None,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> Part:
+        from .features import metric_spec
+
+        size = metric_spec(spec)
+        fits = {
+            "close": size.clearance_close,
+            "normal": size.clearance_normal,
+            "loose": size.clearance_loose,
+        }
+        if fit not in fits:
+            raise ValueError(f"Unknown clearance fit: {fit}")
+        d = fits[fit]
+        if head == "none":
+            return self.hole(d, depth, plane=plane, center=center)
+        if head == "cbore":
+            return self.counterbore_hole(
+                d, size.cbore_d, size.cbore_depth, depth, plane=plane, center=center
+            )
+        if head == "csink":
+            return self.countersink_hole(
+                d, size.csink_d, depth=depth, plane=plane, center=center
+            )
+        raise ValueError(f"Unknown head style: {head}")
+
+    def metric_tapped_hole(
+        self,
+        spec: str,
+        depth: float | None = None,
+        *,
+        plane: Plane | None = None,
+        center: tuple[float, float] = (0.0, 0.0),
+    ) -> Part:
+        """Cut the coarse tap drill only, leaving threads unmodeled."""
+        from .features import metric_spec
+
+        return self.hole(
+            metric_spec(spec).tap_drill_d, depth, plane=plane, center=center
+        )
+
+    def rib(self, sketch: Sketch, thickness: float, symmetric: bool = True) -> Part:
+        return self.union(sketch.extrude(thickness, symmetric=symmetric))
+
+    def pattern_grid(
+        self, nx: int, ny: int, dx: float, dy: float, *, plane: Plane | None = None
+    ) -> list[Part]:
+        """Row-major grid starting at this part, with X varying fastest."""
+        if nx < 1 or ny < 1:
+            raise ValueError("Grid counts must be positive")
+        plane = plane or _XY
+        frame = Plane.from_normal(plane.origin, plane.normal, plane.x_dir)
+        x = np.array(frame.x_dir) * dx
+        y = np.cross(frame.normal, frame.x_dir) * dy
+        return [
+            self if i == j == 0 else self.translate(*(i * x + j * y))
+            for j in range(ny)
+            for i in range(nx)
+        ]
+
     def pattern_linear(self, count: int, spacing: Vec3) -> list[Part]:
         if count < 1:
             raise ValueError("Expected positive count")
