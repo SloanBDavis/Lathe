@@ -33,11 +33,13 @@ from .protocol import (
     EdgeId,
     EntityDescriptor,
     FaceId,
+    FilletShape,
     Interference,
     KernelCapabilities,
     KernelError,
     MassProperties,
     Mat4,
+    OffsetJoin,
     Plane,
     ShapeId,
     Tessellation,
@@ -119,8 +121,21 @@ class _NativeAdapter:
         return self._call("make_sphere", radius, center)
 
     def extrude(
-        self, face: FaceId, distance: float, symmetric: bool = False
+        self,
+        face: FaceId,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_rad: float = 0.0,
     ) -> ShapeId:
+        if draft_angle_rad != 0.0:
+            return self._call(
+                "extrude",
+                face,
+                distance,
+                symmetric,
+                draft_angle_rad=draft_angle_rad,
+            )
         return self._call("extrude", face, distance, symmetric)
 
     def revolve(
@@ -142,8 +157,30 @@ class _NativeAdapter:
     ) -> ShapeId:
         return self._call("boolean", op, target, tools)
 
-    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
+    def fillet(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        radius: float,
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        if fillet_shape != "rational":
+            return self._call(
+                "fillet", shape, edges, radius, fillet_shape=fillet_shape
+            )
         return self._call("fillet", shape, edges, radius)
+
+    def fillet_variable(
+        self,
+        shape: ShapeId,
+        edge_radii: Sequence[tuple[EdgeId, Sequence[tuple[float, float]]]],
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        return self._call(
+            "fillet_variable", shape, edge_radii, fillet_shape=fillet_shape
+        )
 
     def chamfer(
         self,
@@ -151,13 +188,66 @@ class _NativeAdapter:
         edges: Sequence[EdgeId],
         d1: float,
         d2: float | None = None,
+        *,
+        ref_face: FaceId | None = None,
     ) -> ShapeId:
+        if ref_face is not None:
+            return self._call("chamfer", shape, edges, d1, d2, ref_face=ref_face)
         return self._call("chamfer", shape, edges, d1, d2)
 
-    def shell(
-        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+    def chamfer_angle(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        distance: float,
+        angle_rad: float,
+        ref_face: FaceId,
     ) -> ShapeId:
-        return self._call("shell", shape, open_faces, thickness)
+        return self._call("chamfer_angle", shape, edges, distance, angle_rad, ref_face)
+
+    def shell(
+        self,
+        shape: ShapeId,
+        open_faces: Sequence[FaceId],
+        thickness: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId:
+        kwargs: dict[str, object] = {}
+        if join != "arc":
+            kwargs["join"] = join
+        if tolerance != 1e-5:
+            kwargs["tolerance"] = tolerance
+        return self._call("shell", shape, open_faces, thickness, **kwargs)
+
+    def offset_3d(
+        self,
+        shape: ShapeId,
+        distance: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId:
+        return self._call("offset_3d", shape, distance, join=join, tolerance=tolerance)
+
+    def thicken(
+        self,
+        target: ShapeId | FaceId,
+        thickness: float,
+        *,
+        symmetric: bool = False,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        return self._call(
+            "thicken",
+            target,
+            thickness,
+            symmetric=symmetric,
+            join=join,
+            tolerance=tolerance,
+        )
 
     def draft(
         self,

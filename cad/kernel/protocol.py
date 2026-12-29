@@ -17,6 +17,8 @@ WireId = NewType("WireId", int)
 
 Vec3 = tuple[float, float, float]
 Mat4 = tuple[float, ...]  # 16-element row-major rigid transform (mm)
+FilletShape = Literal["rational", "quasi_angular", "polynomial"]
+OffsetJoin = Literal["arc", "intersection"]
 
 
 @dataclass(frozen=True)
@@ -233,7 +235,12 @@ class Kernel(Protocol):
     ) -> ShapeId: ...
     def make_sphere(self, radius: float, center: Vec3) -> ShapeId: ...
     def extrude(
-        self, face: FaceId, distance: float, symmetric: bool = False
+        self,
+        face: FaceId,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_rad: float = 0.0,
     ) -> ShapeId: ...
     def revolve(
         self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
@@ -253,17 +260,64 @@ class Kernel(Protocol):
         tools: Sequence[ShapeId],
     ) -> ShapeId: ...
     def fillet(
-        self, shape: ShapeId, edges: Sequence[EdgeId], radius: float
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        radius: float,
+        *,
+        fillet_shape: FilletShape = "rational",
     ) -> ShapeId: ...
+    def fillet_variable(
+        self,
+        shape: ShapeId,
+        edge_radii: Sequence[tuple[EdgeId, Sequence[tuple[float, float]]]],
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        """Variable-radius fillet. Each item is (edge_id, [(u_norm, radius), ...]) with u_norm in [0, 1]."""
+        ...
     def chamfer(
         self,
         shape: ShapeId,
         edges: Sequence[EdgeId],
         d1: float,
         d2: float | None = None,
+        *,
+        ref_face: FaceId | None = None,
+    ) -> ShapeId: ...
+    def chamfer_angle(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        distance: float,
+        angle_rad: float,
+        ref_face: FaceId,
     ) -> ShapeId: ...
     def shell(
-        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+        self,
+        shape: ShapeId,
+        open_faces: Sequence[FaceId],
+        thickness: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId: ...
+    def offset_3d(
+        self,
+        shape: ShapeId,
+        distance: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId: ...
+    def thicken(
+        self,
+        target: ShapeId | FaceId,
+        thickness: float,
+        *,
+        symmetric: bool = False,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-4,
     ) -> ShapeId: ...
     def draft(
         self,

@@ -13,11 +13,14 @@ import numpy as np
 from cad.kernel.protocol import (
     BBox,
     DistanceResult,
+    EdgeId,
     EntityDescriptor,
     FaceId,
+    FilletShape,
     Kernel,
     MassProperties,
     Mat4,
+    OffsetJoin,
     Plane,
     ShapeId,
     ValidationResult,
@@ -40,6 +43,10 @@ Selection = Sequence[int | EntityDescriptor]
 
 def _ids(selection: Selection) -> list[int]:
     return [e.id if isinstance(e, EntityDescriptor) else e for e in selection]
+
+
+def _entity_id(entity: int | EntityDescriptor) -> int:
+    return entity.id if isinstance(entity, EntityDescriptor) else entity
 
 
 def _face(profile: Sketch | FaceId) -> FaceId:
@@ -135,11 +142,23 @@ class Part:
 
     @classmethod
     def extrude(
-        cls, sketch_or_face: Sketch | FaceId, distance: float, symmetric: bool = False
+        cls,
+        sketch_or_face: Sketch | FaceId,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_deg: float = 0.0,
     ) -> Part:
-        return cls._new(
-            "extrude", _kernel().extrude(_face(sketch_or_face), distance, symmetric)
-        )
+        if draft_angle_deg != 0.0:
+            shape = _kernel().extrude(
+                _face(sketch_or_face),
+                distance,
+                symmetric,
+                draft_angle_rad=radians(draft_angle_deg),
+            )
+        else:
+            shape = _kernel().extrude(_face(sketch_or_face), distance, symmetric)
+        return cls._new("extrude", shape)
 
     @classmethod
     def revolve(
@@ -210,19 +229,139 @@ class Part:
     __sub__ = cut
     __and__ = intersect
 
-    def fillet(self, edges: Selection, radius: float) -> Part:
+    def fillet(
+        self,
+        edges: Selection,
+        radius: float,
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> Part:
+        if fillet_shape != "rational":
+            shape = _kernel().fillet(
+                self.shape_id, _ids(edges), radius, fillet_shape=fillet_shape
+            )
+        else:
+            shape = _kernel().fillet(self.shape_id, _ids(edges), radius)
+        return self._modified("fillet", shape)
+
+    def fillet_variable(
+        self,
+        edges: Selection,
+        r_start: float | Sequence[tuple[float, float]],
+        r_end: float | None = None,
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> Part:
+        if isinstance(r_start, (int, float)) and not isinstance(r_start, bool):
+            if r_end is None or isinstance(r_end, bool):
+                raise ValueError("r_end is required when r_start is a scalar radius")
+            stations: tuple[tuple[float, float], ...] = (
+                (0.0, float(r_start)),
+                (1.0, float(r_end)),
+            )
+        else:
+            if r_end is not None:
+                raise ValueError(
+                    "r_end must be omitted when passing (u_norm, radius) stations"
+                )
+            stations = tuple((float(u), float(r)) for u, r in r_start)
+        edge_radii = [(EdgeId(eid), stations) for eid in _ids(edges)]
         return self._modified(
-            "fillet", _kernel().fillet(self.shape_id, _ids(edges), radius)
+            "fillet_variable",
+            _kernel().fillet_variable(
+                self.shape_id, edge_radii, fillet_shape=fillet_shape
+            ),
         )
 
-    def chamfer(self, edges: Selection, d1: float, d2: float | None = None) -> Part:
+    def chamfer(
+        self,
+        edges: Selection,
+        d1: float,
+        d2: float | None = None,
+        *,
+        ref_face: int | EntityDescriptor | None = None,
+    ) -> Part:
+        if ref_face is not None:
+            shape = _kernel().chamfer(
+                self.shape_id,
+                _ids(edges),
+                d1,
+                d2,
+                ref_face=FaceId(_entity_id(ref_face)),
+            )
+        else:
+            shape = _kernel().chamfer(self.shape_id, _ids(edges), d1, d2)
+        return self._modified("chamfer", shape)
+
+    def chamfer_angle(
+        self,
+        edges: Selection,
+        distance: float,
+        angle_deg: float,
+        ref_face: int | EntityDescriptor,
+    ) -> Part:
         return self._modified(
-            "chamfer", _kernel().chamfer(self.shape_id, _ids(edges), d1, d2)
+            "chamfer_angle",
+            _kernel().chamfer_angle(
+                self.shape_id,
+                _ids(edges),
+                distance,
+                radians(angle_deg),
+                FaceId(_entity_id(ref_face)),
+            ),
         )
 
-    def shell(self, open_faces: Selection, thickness: float) -> Part:
+    def shell(
+        self,
+        open_faces: Selection,
+        thickness: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> Part:
+        if join != "arc" or tolerance != 1e-5:
+            shape = _kernel().shell(
+                self.shape_id,
+                _ids(open_faces),
+                thickness,
+                join=join,
+                tolerance=tolerance,
+            )
+        else:
+            shape = _kernel().shell(self.shape_id, _ids(open_faces), thickness)
+        return self._modified("shell", shape)
+
+    def offset_3d(
+        self,
+        distance: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> Part:
         return self._modified(
-            "shell", _kernel().shell(self.shape_id, _ids(open_faces), thickness)
+            "offset_3d",
+            _kernel().offset_3d(
+                self.shape_id, distance, join=join, tolerance=tolerance
+            ),
+        )
+
+    def thicken(
+        self,
+        thickness: float,
+        *,
+        symmetric: bool = False,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-4,
+    ) -> Part:
+        return self._modified(
+            "thicken",
+            _kernel().thicken(
+                self.shape_id,
+                thickness,
+                symmetric=symmetric,
+                join=join,
+                tolerance=tolerance,
+            ),
         )
 
     def draft(

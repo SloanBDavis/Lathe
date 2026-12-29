@@ -243,8 +243,16 @@ class Sketch:
             self.to_wire(), [kernel.make_wire(h, self.plane) for h in self._holes]
         )
 
-    def extrude(self, distance: float, symmetric: bool = False) -> Part:
-        return Part.extrude(self, distance, symmetric)
+    def extrude(
+        self,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_deg: float = 0.0,
+    ) -> Part:
+        return Part.extrude(
+            self, distance, symmetric, draft_angle_deg=draft_angle_deg
+        )
 
     def revolve(
         self, axis_origin: Vec3, axis_dir: Vec3, angle_deg: float = 360.0

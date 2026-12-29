@@ -26,22 +26,17 @@ from OCP.BRepBuilderAPI import (
 )
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepOffsetAPI import (
-    BRepOffsetAPI_DraftAngle,
-    BRepOffsetAPI_MakeOffsetShape,
     BRepOffsetAPI_MakePipe,
-    BRepOffsetAPI_MakeThickSolid,
     BRepOffsetAPI_ThruSections,
 )
 from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeBox,
     BRepPrimAPI_MakeCone,
     BRepPrimAPI_MakeCylinder,
-    BRepPrimAPI_MakePrism,
     BRepPrimAPI_MakeRevol,
     BRepPrimAPI_MakeSphere,
 )
@@ -78,6 +73,7 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
+from . import _occt_features
 from .protocol import (
     Arc2D,
     BBox,
@@ -87,6 +83,7 @@ from .protocol import (
     EdgeId,
     EntityDescriptor,
     FaceId,
+    FilletShape,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -94,6 +91,7 @@ from .protocol import (
     Line2D,
     MassProperties,
     Mat4,
+    OffsetJoin,
     Plane,
     ShapeId,
     Spline2D,
@@ -521,22 +519,15 @@ class OcctKernel:
 
     @_operation()
     def extrude(
-        self, face: FaceId, distance: float, symmetric: bool = False
+        self,
+        face: FaceId,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_rad: float = 0.0,
     ) -> ShapeId:
-        _positive(abs(distance))
-        profile = self._faces[face]
-        vector = gp_Vec(_normal(profile)) * distance
-        if symmetric:
-            tr = gp_Trsf()
-            tr.SetTranslation(vector * (-0.5))
-            profile = profile.Moved(TopLoc_Location(tr))
-        result = BRepPrimAPI_MakePrism(profile, vector, True).Shape()
-        return self._store(
-            result,
-            {
-                self._register(self._faces, f): (face,)
-                for f in _subshapes(result, "face")
-            },
+        return _occt_features.extrude(
+            self, face, distance, symmetric, draft_angle_rad=draft_angle_rad
         )
 
     @_operation()
@@ -612,14 +603,29 @@ class OcctKernel:
         return [by_id[h] for h in dict.fromkeys(handles)]
 
     @_operation("FILLET_FAILED")
-    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
-        _positive(radius)
-        base = self._shapes[shape]
-        builder = BRepFilletAPI_MakeFillet(base)
-        for edge in self._selection(base, "edge", edges):
-            builder.Add(radius, edge)
-        builder.Build()
-        return self._feature(builder, [base], boundary_history=True)
+    def fillet(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        radius: float,
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        return _occt_features.fillet(
+            self, shape, edges, radius, fillet_shape=fillet_shape
+        )
+
+    @_operation("FILLET_FAILED")
+    def fillet_variable(
+        self,
+        shape: ShapeId,
+        edge_radii: Sequence[tuple[EdgeId, Sequence[tuple[float, float]]]],
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        return _occt_features.fillet_variable(
+            self, shape, edge_radii, fillet_shape=fillet_shape
+        )
 
     @_operation("FILLET_FAILED")
     def chamfer(
@@ -628,54 +634,70 @@ class OcctKernel:
         edges: Sequence[EdgeId],
         d1: float,
         d2: float | None = None,
+        *,
+        ref_face: FaceId | None = None,
     ) -> ShapeId:
-        _positive(d1, d1 if d2 is None else d2)
-        base = self._shapes[shape]
-        builder = BRepFilletAPI_MakeChamfer(base)
-        for edge in self._selection(base, "edge", edges):
-            if d2 is None:
-                builder.Add(d1, edge)
-            else:
-                face = next(
-                    f
-                    for f in _subshapes(base, "face")
-                    if any(e.IsSame(edge) for e in _subshapes(f, "edge"))
-                )
-                builder.Add(d1, d2, edge, face)
-        builder.Build()
-        return self._feature(builder, [base], boundary_history=True)
+        return _occt_features.chamfer(self, shape, edges, d1, d2, ref_face=ref_face)
+
+    @_operation("FILLET_FAILED")
+    def chamfer_angle(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        distance: float,
+        angle_rad: float,
+        ref_face: FaceId,
+    ) -> ShapeId:
+        return _occt_features.chamfer_angle(
+            self, shape, edges, distance, angle_rad, ref_face
+        )
 
     @_operation("SHELL_FAILED")
     def shell(
-        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+        self,
+        shape: ShapeId,
+        open_faces: Sequence[FaceId],
+        thickness: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
     ) -> ShapeId:
         """Positive wall thickness offsets inward, negative outward."""
-        _positive(abs(thickness))
-        base = self._shapes[shape]
-        remove = self._selection(base, "face", open_faces) if open_faces else []
-        if remove:
-            builder = BRepOffsetAPI_MakeThickSolid()
-            builder.MakeThickSolidByJoin(base, _shape_list(remove), -thickness, 1e-5)
-        else:
-            builder = BRepOffsetAPI_MakeOffsetShape()
-            builder.PerformByJoin(base, -thickness, 1e-5)
-        _require(builder.IsDone(), "Offset failed")
-        result = builder.Shape()
-        if not remove:
-            # Without openings OCCT produces just the offset solid.
-            outer, inner = (base, result) if thickness > 0 else (result, base)
-            cut = BRepAlgoAPI_Cut(outer, inner)
-            _require(cut.IsDone(), "Cavity cut failed")
-            result = cut.Shape()
-        _require(BRepCheck_Analyzer(result).IsValid(), "Invalid shell geometry")
-        volume = _props(result, "solid").Mass()
-        _positive(volume)
-        if thickness > 0:
-            _require(
-                volume < _props(base, "solid").Mass(),
-                "Offset did not create an inward cavity",
-            )
-        return self._feature(builder, [base], boundary_history=True, result=result)
+        return _occt_features.shell(
+            self, shape, open_faces, thickness, join=join, tolerance=tolerance
+        )
+
+    @_operation("SHELL_FAILED")
+    def offset_3d(
+        self,
+        shape: ShapeId,
+        distance: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId:
+        return _occt_features.offset_3d(
+            self, shape, distance, join=join, tolerance=tolerance
+        )
+
+    @_operation("SHELL_FAILED")
+    def thicken(
+        self,
+        target: ShapeId | FaceId,
+        thickness: float,
+        *,
+        symmetric: bool = False,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        return _occt_features.thicken(
+            self,
+            target,
+            thickness,
+            symmetric=symmetric,
+            join=join,
+            tolerance=tolerance,
+        )
 
     @_operation()
     def draft(
@@ -686,15 +708,9 @@ class OcctKernel:
         angle_rad: float,
         neutral_plane: Plane,
     ) -> ShapeId:
-        base = self._shapes[shape]
-        builder = BRepOffsetAPI_DraftAngle(base)
-        plane = gp_Pln(_frame(neutral_plane))
-        _require(math.isfinite(angle_rad), "Invalid angle")
-        for face in self._selection(base, "face", faces):
-            builder.Add(face, gp_Dir(*pull_dir), angle_rad, plane)
-            _require(builder.AddDone(), "Failed to add draft face")
-        builder.Build()
-        return self._feature(builder, [base])
+        return _occt_features.draft(
+            self, shape, faces, pull_dir, angle_rad, neutral_plane
+        )
 
     @_operation()
     def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:

@@ -26,12 +26,14 @@ from .protocol import (
     EdgeId,
     EntityDescriptor,
     FaceId,
+    FilletShape,
     Interference,
     KernelCapabilities,
     KernelError,
     Line2D,
     MassProperties,
     Mat4,
+    OffsetJoin,
     Plane,
     ShapeId,
     Tessellation,
@@ -656,8 +658,19 @@ class ManifoldKernel:
 
     @_operation
     def extrude(
-        self, face: FaceId, distance: float, symmetric: bool = False
+        self,
+        face: FaceId,
+        distance: float,
+        symmetric: bool = False,
+        *,
+        draft_angle_rad: float = 0.0,
     ) -> ShapeId:
+        if draft_angle_rad != 0.0:
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "extrude",
+                "ManifoldKernel does not support drafted extrude",
+            )
         section, plane = self._faces[face]
         offset = -abs(distance) / 2 if symmetric else min(0, distance)
         solid = Manifold.extrude(section, abs(distance)).translate((0, 0, offset))
@@ -992,7 +1005,7 @@ class ManifoldKernel:
             tuple(tuple(float(v) for v in row) for row in props.inertia),
         )
 
-    def _blend(self, shape, edges, d1, d2, rounding):
+    def _blend(self, shape, edges, d1, d2, rounding, ref_face: FaceId | None = None):
         body = self._shapes[shape]
         if not edges or min(d1, d2) <= 0:
             raise ValueError("Expected edges and positive blend distances")
@@ -1007,6 +1020,16 @@ class ManifoldKernel:
                 raise ValueError(
                     "Select straight edges between planar faces of this shape"
                 )
+            if ref_face is not None:
+                if ref_face == b.id:
+                    a, b = b, a
+                elif ref_face != a.id:
+                    raise KernelError(
+                        "INVALID_INPUT",
+                        "chamfer",
+                        f"Edge {key} does not lie on reference face {ref_face}",
+                        entity_ids=[key, ref_face],
+                    )
             u, v = map(np.asarray, (a.normal_or_axis, b.normal_or_axis))
             point = np.array(edge.centroid)
             # Global half-space trims are local only for supporting face planes.
@@ -1040,12 +1063,60 @@ class ManifoldKernel:
         edges: Sequence[EdgeId],
         d1: float,
         d2: float | None = None,
+        *,
+        ref_face: FaceId | None = None,
     ) -> ShapeId:
-        return self._blend(shape, edges, d1, d1 if d2 is None else d2, False)
+        return self._blend(
+            shape, edges, d1, d1 if d2 is None else d2, False, ref_face=ref_face
+        )
 
     @_operation
-    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
+    def chamfer_angle(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        distance: float,
+        angle_rad: float,
+        ref_face: FaceId,
+    ) -> ShapeId:
+        del shape, edges, distance, angle_rad, ref_face
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "chamfer_angle",
+            "ManifoldKernel does not support distance-angle chamfers",
+        )
+
+    @_operation
+    def fillet(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        radius: float,
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        if fillet_shape != "rational":
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "fillet",
+                f"ManifoldKernel does not support fillet_shape={fillet_shape!r}",
+            )
         return self._blend(shape, edges, radius, radius, True)
+
+    @_operation
+    def fillet_variable(
+        self,
+        shape: ShapeId,
+        edge_radii: Sequence[tuple[EdgeId, Sequence[tuple[float, float]]]],
+        *,
+        fillet_shape: FilletShape = "rational",
+    ) -> ShapeId:
+        del shape, edge_radii, fillet_shape
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "fillet_variable",
+            "ManifoldKernel does not support variable-radius fillets",
+        )
 
     def _region(self, shape, key):
         owner, indices, group, face = self._regions[key]
@@ -1055,8 +1126,21 @@ class ManifoldKernel:
 
     @_operation
     def shell(
-        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+        self,
+        shape: ShapeId,
+        open_faces: Sequence[FaceId],
+        thickness: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
     ) -> ShapeId:
+        if join != "arc":
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "shell",
+                f"ManifoldKernel does not support shell join={join!r}",
+            )
+        del tolerance
         body = self._shapes[shape]
         distance = abs(thickness)
         if not distance:
@@ -1093,6 +1177,39 @@ class ManifoldKernel:
         if interior.is_empty() or interior.volume() <= 0:
             raise ValueError("Wall thickness leaves no interior")
         return self._store(body - interior)
+
+    @_operation
+    def offset_3d(
+        self,
+        shape: ShapeId,
+        distance: float,
+        *,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-5,
+    ) -> ShapeId:
+        del shape, distance, join, tolerance
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "offset_3d",
+            "ManifoldKernel does not support 3D solid offset",
+        )
+
+    @_operation
+    def thicken(
+        self,
+        target: ShapeId | FaceId,
+        thickness: float,
+        *,
+        symmetric: bool = False,
+        join: OffsetJoin = "arc",
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        del target, thickness, symmetric, join, tolerance
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "thicken",
+            "ManifoldKernel does not support surface thickening",
+        )
 
     @_operation
     def draft(
