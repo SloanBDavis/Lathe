@@ -1,0 +1,364 @@
+"""Build-scoped geometry handles and values in millimeters, Z-up, radians."""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import Literal, NewType, Protocol
+
+import numpy as np
+
+ShapeId = NewType("ShapeId", int)  # Solid, Shell, or Compound
+FaceId = NewType("FaceId", int)
+EdgeId = NewType("EdgeId", int)
+WireId = NewType("WireId", int)
+
+Vec3 = tuple[float, float, float]
+Mat4 = tuple[float, ...]  # 16-element row-major rigid transform (mm)
+
+
+@dataclass(frozen=True)
+class Plane:
+    origin: Vec3
+    normal: Vec3
+    x_dir: Vec3
+
+    @classmethod
+    def xy(cls, z: float = 0.0) -> Plane:
+        return cls((0, 0, z), (0, 0, 1), (1, 0, 0))
+
+    @classmethod
+    def xz(cls, y: float = 0.0) -> Plane:
+        # Local Y points along world Z.
+        return cls((0, y, 0), (0, -1, 0), (1, 0, 0))
+
+    @classmethod
+    def yz(cls, x: float = 0.0) -> Plane:
+        return cls((x, 0, 0), (1, 0, 0), (0, 1, 0))
+
+    @classmethod
+    def from_normal(
+        cls, origin: Vec3, normal: Vec3, x_dir: Vec3 | None = None
+    ) -> Plane:
+        """Project the preferred X direction into the plane."""
+        n = _unit(normal)
+        if x_dir is None:
+            x_dir = (1, 0, 0) if abs(n[0]) < 0.99 else (0, 1, 0)
+        y = np.cross(n, _unit(x_dir))
+        if math.hypot(*y) < 1e-12:
+            raise ValueError("x_dir must not be parallel to normal")
+        return cls(origin, n, _unit(np.cross(y, n)))
+
+
+def _unit(v: Vec3) -> Vec3:
+    length = math.hypot(*v)
+    if not length or not math.isfinite(length):
+        raise ValueError("direction must be finite and nonzero")
+    x, y, z = v
+    return float(x / length), float(y / length), float(z / length)
+
+
+# --- 2D curve segments (in Plane local 2D coords, mm) ---
+@dataclass(frozen=True)
+class Line2D:
+    start: tuple[float, float]
+    end: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Arc2D:
+    start: tuple[float, float]
+    mid: tuple[float, float]
+    end: tuple[float, float]
+
+
+@dataclass(frozen=True)
+class Circle2D:
+    center: tuple[float, float]
+    radius: float
+
+
+@dataclass(frozen=True)
+class Spline2D:
+    points: Sequence[tuple[float, float]]
+    closed: bool = False
+
+
+Curve2D = Line2D | Arc2D | Circle2D | Spline2D
+
+
+# --- Normalized descriptors & results ---
+@dataclass(frozen=True)
+class BBox:
+    min_pt: Vec3
+    max_pt: Vec3
+
+    @property
+    def size(self) -> Vec3:
+        return tuple(b - a for a, b in zip(self.min_pt, self.max_pt))
+
+    @property
+    def center(self) -> Vec3:
+        return tuple((a + b) / 2 for a, b in zip(self.min_pt, self.max_pt))
+
+
+@dataclass(frozen=True)
+class EntityDescriptor:
+    id: int
+    kind: Literal["solid", "face", "edge", "vertex"]
+    geom_type: Literal[
+        "plane",
+        "cylinder",
+        "cone",
+        "sphere",
+        "torus",
+        "nurbs",
+        "line",
+        "circle",
+        "ellipse",
+        "bspline",
+        "point",
+        "solid",
+    ]
+    bbox: BBox
+    centroid: Vec3
+    area_or_length: float
+    normal_or_axis: Vec3 | None = None
+    radius: float | None = None
+    signature: str = (
+        ""  # stable geometric hash (quantized type + centroid + normal + measure)
+    )
+
+
+@dataclass(frozen=True)
+class MassProperties:
+    volume: float  # mm^3
+    surface_area: float  # mm^2
+    center_of_mass: Vec3  # mm
+    inertia_tensor: tuple[tuple[float, float, float], ...]  # unit density
+
+
+@dataclass(frozen=True)
+class ValidationResult:
+    valid: bool
+    is_closed_manifold: bool
+    solid_count: int
+    issues: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class DistanceResult:
+    distance: float
+    point_a: Vec3
+    point_b: Vec3
+
+
+@dataclass(frozen=True)
+class Interference:
+    part_a: str
+    part_b: str
+    overlap_volume: float  # > 0 => collision
+    min_distance: float  # 0 if touching/colliding
+
+
+@dataclass(frozen=True)
+class Tessellation:
+    positions: np.ndarray  # float32 (N, 3)
+    normals: np.ndarray  # float32 (N, 3)
+    indices: np.ndarray  # uint32  (T, 3)
+    edge_positions: np.ndarray  # float32 (E, 3) line-list pairs
+    face_tri_ranges: np.ndarray  # uint32  (F, 2) [start_tri, tri_count]
+    edge_seg_ranges: np.ndarray  # uint32  (K, 2) [start_seg, seg_count]
+    faces: tuple[EntityDescriptor, ...]
+    edges: tuple[EntityDescriptor, ...]
+
+
+@dataclass(frozen=True)
+class KernelCapabilities:
+    name: str
+    version: str
+    variable_fillet: bool
+    draft: bool
+    loft_with_guides: bool
+    op_history: bool  # supports modified/generated face tracking
+    step_assembly_io: bool
+    usd_brep_native: bool
+
+
+InterferenceResult = Interference
+TessellationMesh = Tessellation
+KernelErrorCode = Literal[
+    "INVALID_INPUT",
+    "NON_MANIFOLD",
+    "BOOLEAN_FAILED",
+    "FILLET_FAILED",
+    "SHELL_FAILED",
+    "UNSUPPORTED_OP",
+    "IO_ERROR",
+]
+
+
+class KernelError(Exception):
+    def __init__(
+        self,
+        code: KernelErrorCode,
+        op: str,
+        message: str,
+        entity_ids: Sequence[int] = (),
+    ):
+        super().__init__(f"[{code}] {op}: {message}")
+        self.code = code
+        self.op = op
+        self.message = message
+        self.entity_ids = tuple(entity_ids)
+
+
+class Kernel(Protocol):
+    """Thin, stateless-handle B-Rep kernel boundary. One instance per build."""
+
+    def capabilities(self) -> KernelCapabilities: ...
+    def close(self) -> None: ...  # frees native arena
+
+    # 1. 2D Construction
+    def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId: ...
+    def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId: ...
+
+    # 2. 3D Primitives & Feature Generation
+    def make_box(self, dx: float, dy: float, dz: float, plane: Plane) -> ShapeId: ...
+    def make_cylinder(self, radius: float, height: float, plane: Plane) -> ShapeId: ...
+    def make_cone(
+        self, r1: float, r2: float, height: float, plane: Plane
+    ) -> ShapeId: ...
+    def make_sphere(self, radius: float, center: Vec3) -> ShapeId: ...
+    def extrude(
+        self, face: FaceId, distance: float, symmetric: bool = False
+    ) -> ShapeId: ...
+    def revolve(
+        self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId: ...
+    def sweep(self, profile: FaceId, path: WireId) -> ShapeId: ...
+    def loft(
+        self, profiles: Sequence[WireId | FaceId], ruled: bool = False
+    ) -> ShapeId: ...
+
+    # 3. Booleans, Local Modifiers & Transforms
+    def boolean(
+        self,
+        op: Literal["union", "cut", "intersect"],
+        target: ShapeId,
+        tools: Sequence[ShapeId],
+    ) -> ShapeId: ...
+    def fillet(
+        self, shape: ShapeId, edges: Sequence[EdgeId], radius: float
+    ) -> ShapeId: ...
+    def chamfer(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        d1: float,
+        d2: float | None = None,
+    ) -> ShapeId: ...
+    def shell(
+        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+    ) -> ShapeId: ...
+    def draft(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        pull_dir: Vec3,
+        angle_rad: float,
+        neutral_plane: Plane,
+    ) -> ShapeId: ...
+    def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId: ...
+    def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId: ...
+
+    # 4. Topology & Engineering Queries
+    def entities(
+        self, shape: ShapeId, kind: Literal["solid", "face", "edge", "vertex"]
+    ) -> list[EntityDescriptor]: ...
+    def validate(self, shape: ShapeId) -> ValidationResult: ...
+    def bounding_box(self, shape: ShapeId) -> BBox: ...
+    def mass_properties(self, shape: ShapeId) -> MassProperties: ...
+    def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult: ...
+    def interference(
+        self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
+    ) -> list[Interference]: ...
+
+    # 5. Tessellation (for viewer + headless renderer) & Exchange
+    def tessellate(
+        self,
+        shape: ShapeId,
+        linear_deflection: float = 0.05,
+        angular_deflection: float = 0.25,
+    ) -> Tessellation: ...
+    def import_step(self, path: str) -> dict[str, ShapeId]: ...
+    def export_step(
+        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+    ) -> None: ...
+
+    # 6. Optional provenance hook (returns {new_face_id: source_face_ids} if op_history=True)
+    def last_face_history(self) -> Mapping[FaceId, tuple[FaceId, ...]] | None: ...
+
+
+def compute_entity_signature(
+    kind: str,
+    geom_type: str,
+    centroid: Vec3,
+    area_or_length: float,
+    normal_or_axis: Vec3 | None = None,
+    radius: float | None = None,
+    precision: int = 3,
+) -> str:
+    """Hash geometric properties independently of backend handle allocation."""
+
+    def quantize(value: float) -> float:
+        return round(float(value), precision) or 0.0
+
+    properties = (
+        kind,
+        geom_type,
+        tuple(map(quantize, centroid)),
+        quantize(area_or_length),
+        None if normal_or_axis is None else tuple(map(quantize, normal_or_axis)),
+        None if radius is None else quantize(radius),
+    )
+    return hashlib.sha256(repr(properties).encode()).hexdigest()[:16]
+
+
+def mat4_identity() -> Mat4:
+    return mat4_translate(0.0, 0.0, 0.0)
+
+
+def mat4_translate(dx: float, dy: float, dz: float) -> Mat4:
+    return (1.0, 0.0, 0.0, dx, 0.0, 1.0, 0.0, dy, 0.0, 0.0, 1.0, dz, 0.0, 0.0, 0.0, 1.0)
+
+
+def mat4_rotate_axis(
+    axis: Vec3, angle_rad: float, origin: Vec3 = (0.0, 0.0, 0.0)
+) -> Mat4:
+    """Right-handed Rodrigues rotation about an axis through origin."""
+    x, y, z = direction = _unit(axis)
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    c = math.cos(angle_rad)
+    rotation = (
+        c * np.eye(3)
+        + (1 - c) * np.outer(direction, direction)
+        + math.sin(angle_rad) * skew
+    )
+    matrix = np.eye(4)
+    matrix[:3, :3] = rotation
+    matrix[:3, 3] = origin - rotation @ origin
+    return tuple(matrix.ravel().tolist())
+
+
+def mat4_multiply(a: Mat4, b: Mat4) -> Mat4:
+    """Compose transforms applying b first, then a."""
+    product = np.reshape(a, (4, 4)) @ np.reshape(b, (4, 4))
+    return tuple(product.ravel().tolist())
+
+
+def mat4_apply_point(m: Mat4, pt: Vec3) -> Vec3:
+    x, y, z, _ = np.reshape(m, (4, 4)) @ (*pt, 1.0)
+    return float(x), float(y), float(z)

@@ -27,3 +27,4 @@ dist/
 *.png
 !evals/**/*.png
 .cad-agent/
+.cad-cache/
