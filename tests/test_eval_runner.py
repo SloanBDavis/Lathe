@@ -27,21 +27,21 @@ from evals import (
 
 
 def test_discover_cases_counts_and_filters():
-    """Verify discover_cases() finds all 20 cases (6 + 5 + 4 + 5) and filters cleanly."""
+    """Verify discover_cases() finds all 21 cases (6 + 5 + 5 + 5) and filters cleanly."""
     all_cases = discover_cases()
-    assert len(all_cases) == 20
+    assert len(all_cases) == 21
 
     tier_counts = {
         t: len([c for c in all_cases if c.tier == t]) for t in (1, 2, 3, 4)
     }
-    assert tier_counts == {1: 6, 2: 5, 3: 4, 4: 5}
+    assert tier_counts == {1: 6, 2: 5, 3: 5, 4: 5}
 
     t1 = discover_cases(tiers=[1])
     assert len(t1) == 6
     assert all(c.tier == 1 for c in t1)
 
     t3_t4 = discover_cases(tiers=[3, 4])
-    assert len(t3_t4) == 9
+    assert len(t3_t4) == 10
 
     subset = discover_cases(
         case_ids=["t1_l_bracket", "t4_flange_face_pick", "t4_step_shaft_keyway"]
