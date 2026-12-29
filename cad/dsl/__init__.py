@@ -19,6 +19,8 @@ from cad.kernel.protocol import (
     FaceId,
     GlueMode,
     Helix3D,
+    HlrEdge2D,
+    HlrProjection,
     Interference,
     KernelError,
     Line2D,
@@ -59,6 +61,7 @@ from .context import (
     feature,
 )
 from .curves3d import Wire3D
+from .drawing import write_dxf, write_svg
 from .kinematics import Joint, PoseCheckResult, PoseSweepReport
 from .materials import (
     ABS,
@@ -149,6 +152,8 @@ __all__ = [
     "FaceSelector",
     "GlueMode",
     "Helix3D",
+    "HlrEdge2D",
+    "HlrProjection",
     "Interference",
     "Joint",
     "KernelError",
@@ -198,4 +203,6 @@ __all__ = [
     "mat4_rotate_axis",
     "mat4_rotate_axis_deg",
     "mat4_translate",
+    "write_dxf",
+    "write_svg",
 ]

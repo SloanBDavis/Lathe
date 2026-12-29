@@ -6,15 +6,18 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from itertools import combinations, product
+from pathlib import Path
 
 import numpy as np
 
 from cad.kernel.protocol import (
     BBox,
     DistanceResult,
+    HlrProjection,
     Interference,
     KernelError,
     Mat4,
+    Plane,
     Vec3,
     mat4_identity,
     mat4_multiply,
@@ -378,6 +381,114 @@ class Assembly:
         current_context().kernel.export_step(
             parts, path, colors=colors or None, groups=groups or None
         )
+
+    def project_hlr(
+        self,
+        view: str | Vec3 = "iso",
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection:
+        from .drawing import resolve_view_dir
+
+        if not self.nodes:
+            raise ValueError("Empty assembly has no shapes to project")
+        shape_ids = [node.placed.shape_id for node in self.nodes.values()]
+        return current_context().kernel.project_hlr(
+            shape_ids,
+            resolve_view_dir(view),
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+
+    def export_svg(
+        self,
+        output_path: str | Path,
+        *,
+        view: str | Vec3 = "3view",
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        show_dims: bool = True,
+        margin_mm: float = 10.0,
+        title: str = "",
+        deflection: float = 0.05,
+    ) -> Path:
+        from .drawing import THREE_VIEW_ORDER, write_svg
+
+        if isinstance(view, str) and view.strip().lower() == "3view":
+            views = {
+                name: self.project_hlr(
+                    name,
+                    up=up,
+                    include_hidden=include_hidden,
+                    include_outlines=include_outlines,
+                    include_smooth=include_smooth,
+                    section_plane=section_plane,
+                    deflection=deflection,
+                )
+                for name in THREE_VIEW_ORDER
+            }
+            return write_svg(
+                views,
+                output_path,
+                margin_mm=margin_mm,
+                show_hidden=include_hidden,
+                show_dims=show_dims,
+                title=title or self.name,
+            )
+        proj = self.project_hlr(
+            view,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+        return write_svg(
+            proj,
+            output_path,
+            margin_mm=margin_mm,
+            show_hidden=include_hidden,
+            show_dims=show_dims,
+            title=title or self.name,
+        )
+
+    def export_dxf(
+        self,
+        output_path: str | Path,
+        *,
+        view: str | Vec3 = "top",
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> Path:
+        from .drawing import write_dxf
+
+        proj = self.project_hlr(
+            view,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+        return write_dxf(proj, output_path, include_hidden=include_hidden)
 
     def verify_poses(
         self,

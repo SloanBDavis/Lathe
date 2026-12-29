@@ -20,7 +20,7 @@ from cad.dsl import (
 )
 from cad.dsl.part import _validate_shape
 from cad.kernel import get_kernel
-from cad.kernel.protocol import ValidationResult
+from cad.kernel.protocol import Plane, ValidationResult
 
 from .artifacts import write_glb, write_pick_map
 from .models import (
@@ -357,6 +357,82 @@ def _execute(ctx, config, report):
             [tuple(pair) for pair in args["highlights"] or []],
         )
         return None
+    if action == "export_drawing":
+        from cad.dsl.drawing import (
+            THREE_VIEW_ORDER,
+            resolve_view_dir,
+            write_dxf,
+            write_svg,
+        )
+
+        out_path = Path(args["output"])
+        suffix = out_path.suffix.lower()
+        if suffix not in (".svg", ".dxf"):
+            raise ValueError(
+                f"Unsupported drawing format {suffix!r}; expected .svg or .dxf"
+            )
+        view = str(args.get("view") or ("3view" if suffix == ".svg" else "top")).lower()
+        include_hidden = bool(args.get("include_hidden", True))
+        section_plane = None
+        if args.get("plane"):
+            spec = SectionPlaneSpec.model_validate(args["plane"])
+            section_plane = Plane.from_normal(spec.origin, spec.normal)
+        shape_ids = [part.shape_id for part in parts.values()]
+        title = args.get("title") or Path(report.model_path).stem
+
+        if suffix == ".svg":
+            if view == "3view":
+                views = {
+                    name: kernel.project_hlr(
+                        shape_ids,
+                        resolve_view_dir(name),
+                        include_hidden=include_hidden,
+                        section_plane=section_plane,
+                    )
+                    for name in THREE_VIEW_ORDER
+                }
+                write_svg(
+                    views,
+                    out_path,
+                    show_hidden=include_hidden,
+                    title=title,
+                )
+                edge_count = sum(len(p.edges) for p in views.values())
+            else:
+                proj = kernel.project_hlr(
+                    shape_ids,
+                    resolve_view_dir(view),
+                    include_hidden=include_hidden,
+                    section_plane=section_plane,
+                )
+                write_svg(
+                    proj,
+                    out_path,
+                    show_hidden=include_hidden,
+                    title=title,
+                )
+                edge_count = len(proj.edges)
+        else:
+            if view == "3view":
+                raise ValueError(
+                    "DXF export requires a single view (front, back, top, bottom, left, right, iso); got '3view'"
+                )
+            proj = kernel.project_hlr(
+                shape_ids,
+                resolve_view_dir(view),
+                include_hidden=include_hidden,
+                section_plane=section_plane,
+            )
+            write_dxf(proj, out_path, include_hidden=include_hidden)
+            edge_count = len(proj.edges)
+
+        return {
+            "ok": True,
+            "output_path": str(out_path),
+            "format": suffix.lstrip("."),
+            "view": view,
+            "edge_count": edge_count,
+        }
     raise ValueError(f"Unknown action {action}")
 
 

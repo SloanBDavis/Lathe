@@ -23,6 +23,14 @@ FillingContinuity = Literal["g0", "g1", "g2"]
 CoonsStyle = Literal["stretch", "coons", "curved"]
 GlueMode = Literal["off", "shift", "full"]
 PointClassification = Literal["in", "out", "on"]
+HlrLayer = Literal[
+    "visible",
+    "hidden",
+    "outline_visible",
+    "outline_hidden",
+    "smooth",
+    "section",
+]
 
 
 @dataclass(frozen=True)
@@ -293,6 +301,24 @@ class SectionResult:
 
 
 @dataclass(frozen=True)
+class HlrEdge2D:
+    layer: HlrLayer
+    kind: Literal["line", "circle", "arc", "polyline"]
+    points: tuple[tuple[float, float], ...]
+    center: tuple[float, float] | None = None
+    radius: float | None = None
+    start_rad: float | None = None
+    end_rad: float | None = None
+
+
+@dataclass(frozen=True)
+class HlrProjection:
+    edges: tuple[HlrEdge2D, ...]
+    bbox_min: tuple[float, float]
+    bbox_max: tuple[float, float]
+
+
+@dataclass(frozen=True)
 class KernelCapabilities:
     name: str
     version: str
@@ -306,6 +332,7 @@ class KernelCapabilities:
     freeform_surfaces: bool = False
     fuzzy_booleans: bool = False
     defeaturing: bool = False
+    hlr_projection: bool = False
 
 
 InterferenceResult = Interference
@@ -680,6 +707,18 @@ class Kernel(Protocol):
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
     ) -> None: ...
+    def project_hlr(
+        self,
+        shapes: Sequence[ShapeId],
+        view_dir: Vec3,
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection: ...
 
     # 6. Optional provenance hook (returns {new_face_id: source_face_ids} if op_history=True)
     def last_face_history(self) -> Mapping[FaceId, tuple[FaceId, ...]] | None: ...

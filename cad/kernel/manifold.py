@@ -34,6 +34,7 @@ from .protocol import (
     FilletShape,
     FillingContinuity,
     GlueMode,
+    HlrProjection,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -743,6 +744,24 @@ class ManifoldKernel:
             "UNSUPPORTED_OP",
             "sew_shapes",
             "Surface sewing is not supported by ManifoldKernel",
+        )
+
+    def project_hlr(
+        self,
+        shapes: Sequence[ShapeId],
+        view_dir: Vec3,
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "project_hlr",
+            "2D HLR projection is not supported by ManifoldKernel",
         )
 
     def _loop(self, key):

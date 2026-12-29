@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from inspect import Parameter, signature
 from math import isfinite, radians
+from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -19,6 +20,7 @@ from cad.kernel.protocol import (
     FaceId,
     FilletShape,
     GlueMode,
+    HlrProjection,
     Kernel,
     MassProperties,
     Mat4,
@@ -966,3 +968,108 @@ class Part:
         part = replace(self, name=name, color=self.color if color is None else color)
         current_context().named_parts[name] = part
         return part
+
+    def project_hlr(
+        self,
+        view: str | Vec3 = "iso",
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection:
+        from .drawing import resolve_view_dir
+
+        return _kernel().project_hlr(
+            [self.shape_id],
+            resolve_view_dir(view),
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+
+    def export_svg(
+        self,
+        output_path: str | Path,
+        *,
+        view: str | Vec3 = "3view",
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        show_dims: bool = True,
+        margin_mm: float = 10.0,
+        title: str = "",
+        deflection: float = 0.05,
+    ) -> Path:
+        from .drawing import THREE_VIEW_ORDER, write_svg
+
+        if isinstance(view, str) and view.strip().lower() == "3view":
+            views = {
+                name: self.project_hlr(
+                    name,
+                    up=up,
+                    include_hidden=include_hidden,
+                    include_outlines=include_outlines,
+                    include_smooth=include_smooth,
+                    section_plane=section_plane,
+                    deflection=deflection,
+                )
+                for name in THREE_VIEW_ORDER
+            }
+            return write_svg(
+                views,
+                output_path,
+                margin_mm=margin_mm,
+                show_hidden=include_hidden,
+                show_dims=show_dims,
+                title=title or self.name,
+            )
+        proj = self.project_hlr(
+            view,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+        return write_svg(
+            proj,
+            output_path,
+            margin_mm=margin_mm,
+            show_hidden=include_hidden,
+            show_dims=show_dims,
+            title=title or self.name,
+        )
+
+    def export_dxf(
+        self,
+        output_path: str | Path,
+        *,
+        view: str | Vec3 = "top",
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> Path:
+        from .drawing import write_dxf
+
+        proj = self.project_hlr(
+            view,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
+        return write_dxf(proj, output_path, include_hidden=include_hidden)

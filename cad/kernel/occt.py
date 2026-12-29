@@ -66,7 +66,14 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from . import _occt_bop, _occt_curves, _occt_features, _occt_queries, _occt_surfaces
+from . import (
+    _occt_bop,
+    _occt_curves,
+    _occt_features,
+    _occt_hlr,
+    _occt_queries,
+    _occt_surfaces,
+)
 from .protocol import (
     BBox,
     CoonsStyle,
@@ -80,6 +87,7 @@ from .protocol import (
     FilletShape,
     FillingContinuity,
     GlueMode,
+    HlrProjection,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -350,6 +358,7 @@ class OcctKernel:
             freeform_surfaces=True,
             fuzzy_booleans=True,
             defeaturing=True,
+            hlr_projection=True,
         )
 
     def _register(self, arena, shape):
@@ -1501,3 +1510,28 @@ class OcctKernel:
                 suffix += 1
             result[key] = self._store(shape)
         return result
+
+    @_operation()
+    def project_hlr(
+        self,
+        shapes: Sequence[ShapeId],
+        view_dir: Vec3,
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection:
+        return _occt_hlr.project_hlr(
+            self,
+            shapes,
+            view_dir,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )

@@ -384,6 +384,36 @@ def _cmd_export_step(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_export_drawing(args: argparse.Namespace) -> int:
+    model_raw = Path(args.model)
+    output_raw = Path(args.output)
+    _check_output_path(model_raw, output_raw)
+
+    from cad.runtime.models import SectionPlaneSpec
+    from cad.runtime.sandbox import BuildOptions, export_model_drawing
+
+    options = BuildOptions(
+        kernel=args.kernel,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout if args.timeout is not None else BuildOptions.timeout_s,
+    )
+    section_plane = (
+        SectionPlaneSpec(origin=(0.0, 0.0, args.section_z), normal=(0.0, 0.0, 1.0))
+        if args.section_z is not None
+        else None
+    )
+    result = export_model_drawing(
+        model_raw.resolve(),
+        output_raw.resolve(),
+        view=args.view,
+        include_hidden=args.hidden,
+        section_plane=section_plane,
+        options=options,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def _cmd_mcp(args: argparse.Namespace) -> int:
     from cad.agent.mcp_server import run_mcp_stdio
 
@@ -772,6 +802,50 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.set_defaults(func=_cmd_export_step)
 
+    # 5b. cad export-drawing
+    p_export_drawing = subparsers.add_parser(
+        "export-drawing",
+        help="Export 2D HLR vector technical drawing to SVG or DXF.",
+    )
+    p_export_drawing.add_argument("model", help="Path to model.py script.")
+    p_export_drawing.add_argument(
+        "--output", required=True, help="Output drawing file path (.svg or .dxf)."
+    )
+    p_export_drawing.add_argument(
+        "--view",
+        choices=(
+            "front",
+            "back",
+            "top",
+            "bottom",
+            "left",
+            "right",
+            "iso",
+            "iso_back",
+            "3view",
+        ),
+        default=None,
+        help="Projection view preset (default: 3view for SVG, top for DXF).",
+    )
+    p_export_drawing.add_argument(
+        "--hidden",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Include hidden edges (use --no-hidden to omit). Default: included.",
+    )
+    p_export_drawing.add_argument(
+        "--section-z",
+        type=float,
+        default=None,
+        help="Optional Z-height (mm) for a horizontal section plane.",
+    )
+    p_export_drawing.add_argument(
+        "--kernel",
+        default="occt",
+        help="Kernel backend name. Default: occt.",
+    )
+    p_export_drawing.set_defaults(func=_cmd_export_drawing)
+
     p_bom = subparsers.add_parser("bom", help="Generate a bill of materials.")
     p_bom.add_argument("model", help="Path to model.py script.")
     p_bom.add_argument("--format", choices=("table", "json", "csv"), default="table")
@@ -779,7 +853,15 @@ def build_parser() -> argparse.ArgumentParser:
     p_bom.add_argument("--kernel", default="occt", help="Kernel backend name.")
     p_bom.set_defaults(func=_cmd_bom)
 
-    for command in (p_build, p_inspect, p_measure, p_render, p_export, p_bom):
+    for command in (
+        p_build,
+        p_inspect,
+        p_measure,
+        p_render,
+        p_export,
+        p_export_drawing,
+        p_bom,
+    ):
         command.add_argument(
             "--timeout",
             type=float,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from pathlib import Path
 from typing import Literal, Self
 
 from cad.kernel.protocol import (
@@ -33,6 +34,18 @@ class Sketch:
         self._holes: list[tuple[Curve2D, ...]] = []
         self._start: Point | None = None
         self._cursor: Point | None = None
+
+    @classmethod
+    def from_dxf(
+        cls,
+        path: str | Path,
+        *,
+        layer: str | None = None,
+        plane: Plane | None = None,
+    ) -> Sketch:
+        from .drawing import read_dxf_to_sketch
+
+        return read_dxf_to_sketch(path, layer=layer, plane=plane or Plane.xy())
 
     def rect(self, width: float, height: float, center: Point = (0, 0)) -> Self:
         x, y = center

@@ -317,6 +317,28 @@ def export_model_step(
     )
 
 
+def export_model_drawing(
+    model_path: str | Path,
+    output_path: str | Path,
+    *,
+    view: str | None = None,
+    include_hidden: bool = True,
+    section_plane: SectionPlaneSpec | None = None,
+    title: str = "",
+    options: BuildOptions | None = None,
+) -> dict[str, Any]:
+    return _query(
+        model_path,
+        options,
+        "export_drawing",
+        output=str(Path(output_path).resolve()),
+        view=view,
+        include_hidden=include_hidden,
+        plane=section_plane.model_dump() if section_plane else None,
+        title=title,
+    )
+
+
 def inspect_model_entities(
     model_path: str | Path,
     body: str,

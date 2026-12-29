@@ -40,6 +40,7 @@ from .protocol import (
     FilletShape,
     FillingContinuity,
     GlueMode,
+    HlrProjection,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -644,6 +645,30 @@ class _NativeAdapter:
         if groups is not None:
             kwargs["groups"] = groups
         return self._call("export_step", parts, path, **kwargs)
+
+    def project_hlr(
+        self,
+        shapes: Sequence[ShapeId],
+        view_dir: Vec3,
+        *,
+        up: Vec3 = (0.0, 0.0, 1.0),
+        include_hidden: bool = True,
+        include_outlines: bool = True,
+        include_smooth: bool = False,
+        section_plane: Plane | None = None,
+        deflection: float = 0.05,
+    ) -> HlrProjection:
+        return self._call(
+            "project_hlr",
+            shapes,
+            view_dir,
+            up=up,
+            include_hidden=include_hidden,
+            include_outlines=include_outlines,
+            include_smooth=include_smooth,
+            section_plane=section_plane,
+            deflection=deflection,
+        )
 
 
 class SmlibKernel(_NativeAdapter):
