@@ -24,6 +24,9 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F002 | Fix `ManifoldKernel` Hole Winding, 3D Loft Alignment, Boolean Cylinder Classification, Non-Orthogonal Draft & Axis-Crossing Revolve | done | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
 | F003 | Fix Sandbox Runtime Entity ID Consistency, Per-Sample Sweep Isolation, Stage 1 Error Handling & Cache Preservation | done | T007 | [F003-sandbox-runtime-correctness-fixes.md](F003-sandbox-runtime-correctness-fixes.md) |
 | F004 | Verify that Tier 4 models use the STEP fixture | todo | T012 | [F004-step-import-verification.md](F004-step-import-verification.md) |
+| F005 | Preserve complete rendered cache entries and repair F003 acceptance | todo | F003 | [F005-sandbox-cache-consistency.md](F005-sandbox-cache-consistency.md) |
+| F006 | Guard agent edits and validate critic responses and diff insertions | todo | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
+| F007 | Wire the default prompt runner and protect model and export writes | todo | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
 
 ## Dependency Graph & Parallel Waves
 
