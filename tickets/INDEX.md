@@ -30,6 +30,7 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F008 | Grade the visual rubric independently in agent evals | done | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
 | F009 | Reject custom view outputs hard-linked to the model | todo | F006 | [F009-agent-view-hard-links.md](F009-agent-view-hard-links.md) |
 | F010 | Reject hard-linked STEP targets and shadowed parameter defaults | todo | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
+| F011 | Protect CLI model sources and eval baselines from output collisions | todo | T014 | [F011-cli-output-collisions.md](F011-cli-output-collisions.md) |
 
 ## Dependency Graph & Parallel Waves
 
