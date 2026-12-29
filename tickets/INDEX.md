@@ -32,6 +32,14 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F010 | Reject hard-linked STEP targets and shadowed parameter defaults | done | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
 | F011 | Protect CLI model sources and eval baselines from output collisions | done | T014 | [F011-cli-output-collisions.md](F011-cli-output-collisions.md) |
 | F012 | Reject global PARAMS rebinding in nested scopes | done | F010 | [F012-server-global-params-rebinding.md](F012-server-global-params-rebinding.md) |
+| F013 | Fix `OcctKernel` Single-Solid & Non-Manifold Validation, 2D Sketch Winding Extrusion, and Kernel Contract Parity | todo | none | [F013-occt-validity-winding-and-contract-fixes.md](F013-occt-validity-winding-and-contract-fixes.md) |
+| F014 | Fix `ManifoldKernel` Single-Solid & Non-Manifold Validation, 2D Sketch Integrity, Rigid Transforms & Interference Parity | todo | F013 | [F014-manifold-validity-sketch-and-contract-fixes.md](F014-manifold-validity-sketch-and-contract-fixes.md) |
+| F015 | Fix DSL & Runtime Verification Correctness, Deduplicate Interference Checks, and Add `Assembly.bbox()` / Degree Transform Helper | todo | F013 | [F015-dsl-runtime-verification-correctness-and-dedup.md](F015-dsl-runtime-verification-correctness-and-dedup.md) |
+| T015 | Minimum Clearance Verification, `Param` Enum Choices & CLI/Toolset Ergonomics | todo | F015 | [T015-minimum-clearance-param-enums-and-cli-ergonomics.md](T015-minimum-clearance-param-enums-and-cli-ergonomics.md) |
+| T016 | Articulated Assembly Kinematics, Joints/Mates, Named Poses, Motion Sweeps & Grouped Exploded Views | todo | T015 | [T016-articulated-kinematics-joints-poses-and-exploded-groups.md](T016-articulated-kinematics-joints-poses-and-exploded-groups.md) |
+| T017 | Engineering Materials, Assembly Mass Properties (Parallel-Axis Inertia), BOM Export & XCAF STEP Assembly Wiring | todo | T016, T019 | [T017-materials-mass-properties-and-bom-export.md](T017-materials-mass-properties-and-bom-export.md) |
+| T018 | Standard Mechanical Features (ISO Holes, Counterbore/Countersink, Grid Patterns, Ribs) & 2D Sketch Helpers | todo | F015 | [T018-standard-mechanical-features-and-sketch-helpers.md](T018-standard-mechanical-features-and-sketch-helpers.md) |
+| T019 | Hierarchical Colored XCAF STEP Assembly Export with Prototype Instancing | todo | F013, F014 | [T019-xcaf-hierarchical-colored-step-export.md](T019-xcaf-hierarchical-colored-step-export.md) |
 
 ## Dependency Graph & Parallel Waves
 
@@ -94,3 +102,59 @@ Wave 7 (Final Wiring & E2E Verification)
 - **Zero-collision kernel registry:** `cad/kernel/__init__.py` (created in `T001`) lazily resolves built-in backends (`occt`, `manifold`, `smlib`, `rust_brep`) by module path via `importlib`, so `T002` and `T003` never modify `__init__.py`.
 - **Frontend isolation:** `T006` lives entirely inside `viewer/` with its own `package.json` and `pnpm-lock.yaml`, parallelizing cleanly against Python work in Wave 2+.
 - **Eval corpus isolation:** `T011` owns `evals/cases/t1_*` and `evals/cases/t2_*`; `T012` owns `evals/cases/t3_*` and `evals/cases/t4_*`; `T013` owns `evals/__init__.py`, `evals/schema.py`, and `evals/runner.py`.
+
+---
+
+## Audit & Hardening Wave Plan (`F013`–`F015`, `T015`–`T019`)
+
+Derived from the Principal CAD Architect audit (`/workspace/cad-agent-runs/audit-2026-12-29/AUDIT_REPORT.md`). Every parallel wave below has **zero shared files** between sibling tickets so parallel Neon and Astra workers can execute in separate git worktrees without merge conflicts.
+
+```text
+Audit Wave 0 (Kernel Protocol + OCCT Correctness Gate)
+  [F013] OCCT Single-Solid & Non-Manifold Validation, 2D Sketch Winding & Contract Parity
+  (cad/kernel/protocol.py, adapters.py, occt.py, tests/kernel_conformance.py, test_kernel_occt.py)
+     │
+     ├──────────────────────────────────────────────┐
+     ▼                                              ▼
+Audit Wave 1 (2-way parallel — zero shared files)
+  [F014] Manifold Validity, 2D Sketch &             [F015] DSL & Runtime Verification Correctness,
+         Rigid Transform / Interference Parity             Interference Dedup & Expect Fixes
+  (cad/kernel/manifold.py,                          (cad/dsl/context.py, part.py, assembly.py,
+   tests/test_kernel_manifold.py)                    __init__.py, cad/runtime/_worker.py,
+     │                                               tests/test_dsl.py, test_sandbox_runtime.py)
+     │                                                 │
+     │             ┌───────────────────────────────────┴────────────────────────────────┐
+     │             ▼                                                                    ▼
+     │   Audit Wave 2 (2-way parallel — zero shared files)
+     │     [T015] Min-Clearance Verification,                                   [T018] Standard Mechanical
+     │            Param Enum Choices & CLI Ergonomics                                  Features & 2D Sketch Helpers
+     │     (cad/dsl/params.py, context.py, __init__.py,                         (cad/dsl/features.py, sketch.py,
+     │      cad/runtime/models.py, sandbox.py,                                   part.py,
+     │      cad/agent/tools.py, cad/cli.py,                                      tests/test_features_and_sketch.py)
+     │      viewer/src/types.ts, ParamPanel.tsx,
+     │      tests/test_dsl_params_clearance.py, test_cli_e2e.py)
+     │             │
+     │             ▼
+     ├─────────────┼──────────────────────────────────┐
+     ▼             ▼                                  │
+Audit Wave 3 (2-way parallel — zero shared files)     │
+  [T019] Hierarchical Colored XCAF STEP               [T016] Articulated Assembly Kinematics, Joints/Mates,
+         Export with Prototype Instancing                    Named Poses, Motion Sweeps & Grouped Exploded Views
+  (cad/kernel/protocol.py, occt.py,                   (cad/dsl/kinematics.py, assembly.py, __init__.py,
+   manifold.py, adapters.py,                           cad/runtime/renderer.py, _worker.py,
+   tests/test_step_xcaf.py)                            tests/test_kinematics.py, test_renderer.py)
+     │                                                   │
+     └─────────────────────────┬─────────────────────────┘
+                               ▼
+Audit Wave 4 (Capstone Integration)
+  [T017] Engineering Materials, Assembly Mass Properties (Parallel-Axis Inertia), BOM Export & STEP Wiring
+  (cad/dsl/materials.py, part.py, assembly.py, __init__.py, cad/runtime/_worker.py, cad/cli.py,
+   tests/test_materials_bom.py)
+```
+
+### Audit Wave File-Ownership Guardrails
+
+- **Wave 1 (`F014` ∥ `F015`):** `F014` touches only `cad/kernel/manifold.py` + `tests/test_kernel_manifold.py`; `F015` touches only `cad/dsl/*` + `cad/runtime/_worker.py` + DSL/sandbox tests.
+- **Wave 2 (`T015` ∥ `T018`):** `T015` owns `params.py`, `context.py`, `__init__.py`, `models.py`, `sandbox.py`, `tools.py`, `cli.py`, and `viewer/`; `T018` owns `features.py`, `sketch.py`, and `part.py` (methods attach directly to `Sketch` and `Part`, avoiding `__init__.py`).
+- **Wave 3 (`T016` ∥ `T019`):** `T016` owns `cad/dsl/kinematics.py`, `assembly.py`, `__init__.py`, `cad/runtime/renderer.py`, `_worker.py`; `T019` owns `cad/kernel/*` + `tests/test_step_xcaf.py`.
+- **Wave 4 (`T017`):** Integrates `materials.py` + `Assembly.bom()` / `Assembly.mass_properties()` + `cad bom` CLI + wires `T016` groups/colors into `T019` `export_step()`.
