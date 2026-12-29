@@ -30,6 +30,7 @@ from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepOffsetAPI import (
     BRepOffsetAPI_DraftAngle,
+    BRepOffsetAPI_MakeOffsetShape,
     BRepOffsetAPI_MakePipe,
     BRepOffsetAPI_MakeThickSolid,
     BRepOffsetAPI_ThruSections,
@@ -44,6 +45,9 @@ from OCP.BRepPrimAPI import (
 )
 from OCP.BRepTools import BRepTools
 from OCP.collections import Array1_gp_Pnt, List_TopoDS_Shape, Sequence_TDF_Label
+from OCP.collections import (
+    IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
+)
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
 from OCP.GC import GC_MakeArcOfCircle
 from OCP.GCPnts import GCPnts_TangentialDeflection
@@ -65,7 +69,7 @@ from OCP.TopAbs import (
     TopAbs_SOLID,
     TopAbs_VERTEX,
 )
-from OCP.TopExp import TopExp
+from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
@@ -179,6 +183,8 @@ def _shape_list(shapes):
 def _bbox(shape):
     box = Bnd_Box()
     BRepBndLib.AddOptimal_s(shape, box, False, False)
+    if box.IsVoid():
+        BRepBndLib.Add_s(shape, box)
     return BBox(box.CornerMin().Coord(), box.CornerMax().Coord())
 
 
@@ -281,7 +287,7 @@ class OcctKernel:
 
     def _register(self, arena, shape):
         _require(not shape.IsNull(), "Null shape")
-        key = self._reverse.Add(shape)
+        key = (self._reverse.Add(shape), shape.Orientation())
         if key not in self._ids:
             self._ids[key] = self._next_id
             self._next_id += 1
@@ -305,10 +311,13 @@ class OcctKernel:
         _require(faces, "Empty result")
         output = {self._register(self._faces, f): set() for f in faces}
 
+        # A cut can reverse a tool face while retaining its IsSame identity.
+        by_index = {self._reverse.FindIndex(self._faces[h]): h for h in output}
+
         def record(item, source):
             if item.ShapeType() == TopAbs_FACE:
-                dest = self._ids.get(self._reverse.FindIndex(item))
-                if dest in output:
+                dest = by_index.get(self._reverse.FindIndex(item))
+                if dest is not None:
                     output[dest].add(source)
 
         for shape in sources:
@@ -416,6 +425,10 @@ class OcctKernel:
         self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
     ) -> ShapeId:
         _positive(abs(angle_rad))
+        _require(
+            np.isfinite([axis_origin, axis_dir]).all() and any(axis_dir),
+            "Expected a finite axis with nonzero direction",
+        )
         axis = gp_Ax1(gp_Pnt(*axis_origin), gp_Dir(*axis_dir))
         return self._store(
             BRepPrimAPI_MakeRevol(self._faces[face], axis, angle_rad, True).Shape()
@@ -467,10 +480,11 @@ class OcctKernel:
 
     def _selection(self, shape, kind, handles):
         _require(handles, f"Empty {kind} selection")
-        choices = {
-            self._reverse.FindIndex(item): item for item in _subshapes(shape, kind)
-        }
-        by_id = {self._ids[key]: item for key, item in choices.items() if key}
+        by_id = {}
+        for item in _subshapes(shape, kind):
+            key = (self._reverse.FindIndex(item), item.Orientation())
+            if key in self._ids:
+                by_id[self._ids[key]] = item
         return [by_id[h] for h in dict.fromkeys(handles)]
 
     @_operation("FILLET_FAILED")
@@ -515,8 +529,12 @@ class OcctKernel:
         _positive(abs(thickness))
         base = self._shapes[shape]
         remove = self._selection(base, "face", open_faces) if open_faces else []
-        builder = BRepOffsetAPI_MakeThickSolid()
-        builder.MakeThickSolidByJoin(base, _shape_list(remove), -thickness, 1e-5)
+        if remove:
+            builder = BRepOffsetAPI_MakeThickSolid()
+            builder.MakeThickSolidByJoin(base, _shape_list(remove), -thickness, 1e-5)
+        else:
+            builder = BRepOffsetAPI_MakeOffsetShape()
+            builder.PerformByJoin(base, -thickness, 1e-5)
         _require(builder.IsDone(), "Offset failed")
         result = builder.Shape()
         if not remove:
@@ -526,9 +544,11 @@ class OcctKernel:
             _require(cut.IsDone(), "Cavity cut failed")
             result = cut.Shape()
         _require(BRepCheck_Analyzer(result).IsValid(), "Invalid shell geometry")
+        volume = _props(result, "solid").Mass()
+        _positive(volume)
         if thickness > 0:
             _require(
-                0 < _props(result, "solid").Mass() < _props(base, "solid").Mass(),
+                volume < _props(base, "solid").Mass(),
                 "Offset did not create an inward cavity",
             )
         return self._feature(builder, [base], boundary_history=True, result=result)
@@ -634,16 +654,38 @@ class OcctKernel:
     def validate(self, shape: ShapeId) -> ValidationResult:
         base = self._shapes[shape]
         issues = []
-        solids = len(_subshapes(base, "solid"))
+        solids = _subshapes(base, "solid")
         shells = _subshapes(base, "shell")
         if not BRepCheck_Analyzer(base).IsValid():
             issues.append("BRepCheck found invalid topology or geometry")
         if not solids:
             issues.append("No solids")
-        closed = bool(shells) and all(BRep_Tool.IsClosed_s(s) for s in shells)
-        if not closed:
-            issues.append("Missing or open shell")
-        return ValidationResult(not issues, closed, solids, tuple(issues))
+        for solid in solids:
+            if not _props(solid, "solid").Mass() > 0:
+                issues.append("Inverted or zero-volume solid")
+
+        closed = bool(shells)
+        if not shells:
+            issues.append("Missing shell")
+        if TopExp_Explorer(base, TopAbs_FACE, TopAbs_SHELL).More():
+            issues.append("Face outside a shell")
+            closed = False
+        for shell in shells:
+            if not BRep_Tool.IsClosed_s(shell):
+                issues.append("Open shell")
+                closed = False
+            edges = EdgeFaceMap()
+            TopExp.MapShapesAndAncestors_s(shell, TopAbs_EDGE, TopAbs_FACE, edges)
+            for i in range(1, edges.Extent() + 1):
+                if BRep_Tool.Degenerated_s(TopoDS.Edge(edges.FindKey(i))):
+                    continue
+                # Seam edges contribute two uses of the same face.
+                count = edges.FindFromIndex(i).Size()
+                if count != 2:
+                    issues.append(f"Non-manifold edge with {count} face uses")
+                    closed = False
+                    break
+        return ValidationResult(not issues, closed, len(solids), tuple(issues))
 
     @_operation()
     def bounding_box(self, shape: ShapeId) -> BBox:
@@ -795,8 +837,16 @@ class OcctKernel:
         roots = Sequence_TDF_Label()
         tool.GetFreeShapes(roots)
 
+        def label_name(label):
+            attr = TDataStd_Name()
+            if label.FindAttribute(TDataStd_Name.GetID_s(), attr):
+                return attr.Get().ToExtString()
+            return ""
+
         def visit(label, location):
+            instance_name = ""
             if XCAFDoc_ShapeTool.IsReference_s(label):
+                instance_name = label_name(label)
                 target = TDF_Label()
                 _require(
                     XCAFDoc_ShapeTool.GetReferredShape_s(label, target),
@@ -812,13 +862,7 @@ class OcctKernel:
             else:
                 shape = XCAFDoc_ShapeTool.GetShape_s(label)
                 if not shape.IsNull():
-                    attr = TDataStd_Name()
-                    name = (
-                        attr.Get().ToExtString()
-                        if label.FindAttribute(TDataStd_Name.GetID_s(), attr)
-                        else ""
-                    )
-                    yield name, shape.Moved(location)
+                    yield instance_name or label_name(label), shape.Moved(location)
 
         return [
             part

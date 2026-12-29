@@ -2,6 +2,15 @@ from math import pi
 
 import numpy as np
 import pytest
+from OCP.BRepBuilderAPI import BRepBuilderAPI_Sewing
+from OCP.gp import gp_Trsf, gp_Vec
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.STEPCAFControl import STEPCAFControl_Writer
+from OCP.TCollection import TCollection_ExtendedString
+from OCP.TDataStd import TDataStd_Name
+from OCP.TDocStd import TDocStd_Document
+from OCP.TopLoc import TopLoc_Location
+from OCP.XCAFDoc import XCAFDoc_DocumentTool
 
 from cad.kernel.occt import OcctKernel
 from cad.kernel.protocol import (
@@ -205,3 +214,94 @@ def test_closed_spline(k):
     shape = k.extrude(face, 2)
     assert k.validate(shape).valid
     assert any(edge.geom_type == "bspline" for edge in k.entities(shape, "edge"))
+
+
+def test_pocket_floor_orientation_and_history(k):
+    box = k.make_box(20, 20, 10, Plane.xy())
+    cutter = k.transform(k.make_box(10, 10, 10, Plane.xy(5)), mat4_translate(5, 5, 0))
+    bottom = min(k.entities(cutter, "face"), key=lambda f: f.centroid[2])
+    pocket = k.boolean("cut", box, [cutter])
+    floor = next(
+        f
+        for f in k.entities(pocket, "face")
+        if f.centroid == pytest.approx((10, 10, 5))
+    )
+    assert floor.normal_or_axis == pytest.approx((0, 0, 1))
+    assert floor.id != bottom.id
+    assert k.last_face_history()[floor.id] == (bottom.id,)
+    bounds = k.bounding_box(k.extrude(floor.id, 2))
+    assert (bounds.min_pt[2], bounds.max_pt[2]) == pytest.approx((5, 7))
+
+
+def test_closed_outward_shell(k):
+    box = k.make_box(20, 20, 10, Plane.xy())
+    result = k.shell(box, [], -1)
+    history = _check_history(k, result, _face_ids(k, box))
+    assert k.mass_properties(result).volume == pytest.approx(1761.27, abs=0.01)
+    for face in k.entities(result, "face"):
+        # Rounded edges and corners come from two and three box faces.
+        assert (
+            len(history[face.id])
+            == {"plane": 1, "cylinder": 2, "sphere": 3}[face.geom_type]
+        )
+
+
+def test_validate_partitioned_shell(k):
+    # Split the sides at the partition so its four edges each have three uses.
+    sewing = BRepBuilderAPI_Sewing()
+    sewing.SetNonManifoldMode(True)
+    for z in (0, 5):
+        half = k.make_box(20, 20, 5, Plane.xy(z))
+        for face in k.entities(half, "face"):
+            if z == 5 and face.normal_or_axis[2] < 0:
+                continue  # Keep just one copy of the partition.
+            sewing.Add(k._faces[face.id])
+    sewing.Perform()
+    report = k.validate(k._store(sewing.SewedShape()))
+    assert not report.valid and not report.is_closed_manifold
+    assert any("3 face uses" in issue for issue in report.issues)
+
+
+def test_validate_inverted_solid(k):
+    box = k.make_box(20, 20, 10, Plane.xy())
+    report = k.validate(k._store(k._shapes[box].Reversed()))
+    assert not report.valid
+    assert any("Inverted" in issue for issue in report.issues)
+
+
+def test_step_component_names(k, tmp_path):
+    doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
+    tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+    assembly = tool.NewShape()
+    box = k.make_box(20, 20, 10, Plane.xy())
+    prototype = tool.AddShape(k._shapes[box], False)
+    TDataStd_Name.Set_s(prototype, TCollection_ExtendedString("bolt", True))
+    for name, dx in [("bolt_left", 0), ("bolt_right", 50)]:
+        tr = gp_Trsf()
+        tr.SetTranslation(gp_Vec(dx, 0, 0))
+        component = tool.AddComponent(assembly, prototype, TopLoc_Location(tr))
+        TDataStd_Name.Set_s(component, TCollection_ExtendedString(name, True))
+    tool.UpdateAssemblies()
+    path = tmp_path / "assembly.step"
+    writer = STEPCAFControl_Writer()
+    writer.SetNameMode(True)
+    assert writer.Transfer(doc)
+    assert writer.Write(str(path)) == IFSelect_RetDone
+    loaded = k.import_step(str(path))
+    assert loaded.keys() == {"bolt_left", "bolt_right"}
+    assert k.bounding_box(loaded["bolt_right"]).center == pytest.approx((60, 10, 5))
+
+
+@pytest.mark.parametrize(
+    "origin, direction",
+    [
+        ((0, 0, 0), (np.nan, 0, 1)),
+        ((0, np.inf, 0), (0, 0, 1)),
+        ((0, 0, 0), (0, 0, 0)),
+    ],
+)
+def test_revolve_invalid_axis(k, origin, direction):
+    profile = k.make_face(k.make_wire([Circle2D((4, 0), 1)], Plane.xz()))
+    with pytest.raises(KernelError) as exc:
+        k.revolve(profile, origin, direction, pi / 2)
+    assert exc.value.code == "INVALID_INPUT" and exc.value.op == "revolve"
