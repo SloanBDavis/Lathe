@@ -15,6 +15,7 @@ from cad.dsl import (
     mat4_translate,
 )
 from cad.dsl.kinematics import solve_forward_kinematics
+from cad.kernel.manifold import ManifoldKernel
 from cad.kernel.occt import OcctKernel
 
 
@@ -235,3 +236,43 @@ def test_pose_failure_reaches_stage_two(ctx, cube, tmp_path):
     assert report.errors[0].code == "ASSERTION_FAILED"
     assert "close" in report.errors[0].message
     assert report.assertions[0].clearances[0].min_distance == pytest.approx(0.1)
+
+
+@pytest.fixture(params=[OcctKernel, ManifoldKernel])
+def pose_context(request):
+    kernel = request.param()
+    try:
+        with build_context(kernel) as context:
+            yield context
+    finally:
+        kernel.close()
+
+
+def test_empty_sweep_checks_default_pose(pose_context):
+    part = Part.box(1, 1, 1)
+    model = Assembly().add("a", part).add("b", part)
+    report = expect_poses_valid(model, sweep={})
+    assert len(report.results) == 1 and not report.passed
+    assert not pose_context.expectations[-1].passed
+    with pytest.raises(ValueError, match="at least one sample"):
+        model.verify_poses(poses=[])
+
+
+def test_strict_overlap_threshold(pose_context):
+    part = Part.box(0.009, 0.009, 0.009)
+    model = Assembly().add("a", part).add("b", part)
+    result = model.verify_poses(overlap_tol=0).results[0]
+    assert not result.passed
+    assert result.interferences[0].overlap_volume == pytest.approx(0.009**3)
+    assert model.verify_poses(overlap_tol=8e-7).passed
+
+
+@pytest.mark.parametrize("kind,size", [("ball", 3), ("cylindrical", 2)])
+def test_direct_joint_defaults(pose_context, kind, size):
+    part = Part.box(1, 1, 1)
+    model = Assembly().add("a", part).add("b", part)
+    with pytest.raises(ValueError, match="finite component"):
+        model.add_joint(Joint("j", "a", "b", kind, default=0.0))
+    model.add_joint(Joint("j", "a", "b", kind))
+    assert model.joints["j"].default == (0.0,) * size
+    assert model.solve_pose().nodes["b"].transform == mat4_identity()

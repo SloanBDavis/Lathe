@@ -311,7 +311,7 @@ class Assembly:
         excluded = self.adjacent_pairs() if exclude_adjacent else set()
         excluded.update(tuple(sorted(pair)) for pair in exclude_pairs)
         if poses is None:
-            poses = (self.poses or {"default": {}}) if sweep is None else {}
+            poses = (self.poses or {"default": {}}) if not sweep else {}
 
         def samples():
             if isinstance(poses, Mapping):
@@ -328,6 +328,11 @@ class Assembly:
                 for i, point in enumerate(product(*ranges)):
                     yield f"sweep[{i}]", dict(zip(sweep, point))
 
+        # Kernels discard overlaps <= 1e-6 mm³ unless the distance query
+        # includes contact (with a 1e-9 mm epsilon). Filter candidates below.
+        query_clearance = min_clearance
+        if overlap_tol < 1e-6:
+            query_clearance = max(query_clearance, 1e-8)
         results = []
         for name, pose in samples():
             values = {key: j.default for key, j in self.joints.items()}
@@ -340,7 +345,7 @@ class Assembly:
                 solved = self.solve_pose(pose)
                 pairs = [
                     p
-                    for p in solved.check_interferences(min_clearance)
+                    for p in solved.check_interferences(query_clearance)
                     if tuple(sorted((p.part_a, p.part_b))) not in excluded
                 ]
             except (ValueError, KernelError) as exc:
@@ -362,6 +367,8 @@ class Assembly:
                     min((p.min_distance for p in pairs), default=None),
                 )
             )
+        if not results:
+            raise ValueError("Pose verification requires at least one sample")
         return PoseSweepReport(all(r.passed for r in results), tuple(results))
 
 

@@ -4,7 +4,7 @@ import math
 from collections import defaultdict, deque
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Any, Literal
+from typing import Any, Literal, cast
 
 from cad.kernel.protocol import (
     Interference,
@@ -18,6 +18,7 @@ from cad.kernel.protocol import (
 
 JointKind = Literal["fixed", "revolute", "prismatic", "cylindrical", "ball"]
 JointValue = float | tuple[float, float] | tuple[float, float, float]
+_UNSET = cast(JointValue, object())
 
 
 @dataclass(frozen=True)
@@ -29,8 +30,13 @@ class Joint:
     origin: Vec3 = (0.0, 0.0, 0.0)
     axis: Vec3 = (0.0, 0.0, 1.0)
     limits: tuple[float, float] | tuple[tuple[float, float], ...] | None = None
-    default: JointValue = 0.0
+    default: JointValue = _UNSET
     child_offset: Mat4 | None = None
+
+    def __post_init__(self) -> None:
+        if self.default is _UNSET:
+            zero = {"ball": (0.0, 0.0, 0.0), "cylindrical": (0.0, 0.0)}
+            object.__setattr__(self, "default", zero.get(self.kind, 0.0))
 
     def motion(self, value: JointValue) -> Mat4:
         if self.kind == "fixed":
