@@ -216,3 +216,28 @@ def test_table_and_kernel_independence():
             and "from OCP" not in src
             and "manifold3d" not in src
         ), path
+
+
+def test_countersink_preserves_raised_step(kernel):
+    plate = Part.box(20, 20, 10, centered=(True, True, False))
+    step = Part.box(5.9, 20, 3).translate(4.1, -10, 10)
+    plane = Plane.xy(10)
+    flat = plate.countersink_hole(4, 8, plane=plane)
+    stepped = plate.union(step).countersink_hole(4, 8, plane=plane)
+    assert volume(plate) - volume(flat) == curved(152 * pi / 3, kernel)
+    assert volume(stepped) - volume(flat) == pytest.approx(volume(step), abs=1e-5)
+
+
+def test_m3_countersink_depth_boundary(kernel):
+    plate = Part.box(20, 20, 10, centered=(True, True, False))
+    drilled = plate.metric_clearance_hole("M3", head="csink", depth=1.5)
+    seat = pi * 1.5 * (3.2**2 + 3.2 * 1.7 + 1.7**2) / 3
+    assert volume(plate) - volume(drilled) == curved(seat, kernel)
+    with pytest.raises(ValueError, match="too short"):
+        plate.metric_clearance_hole("M3", head="csink", depth=1.499999)
+
+
+def test_through_hole_from_remote_plane(kernel):
+    plate = Part.box(20, 20, 10, centered=(True, True, False))
+    drilled = plate.hole(2, plane=Plane.xy(50))
+    assert volume(plate) - volume(drilled) == curved(10 * pi, kernel)

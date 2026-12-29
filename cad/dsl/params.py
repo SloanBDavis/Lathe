@@ -5,6 +5,8 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
+from .context import current_context
+
 _TYPES = {float: "number", int: "integer", bool: "boolean", str: "string"}
 
 
@@ -97,7 +99,19 @@ class Params:
 
     @classmethod
     def from_overrides(cls, overrides: Mapping[str, Any] | None = None) -> Self:
-        return cls(**(overrides or {}))
+        params = cls(**(overrides or {}))
+        # The worker loads parameters before build(), then asks the class
+        # for samples. Keep the initial values local to that build.
+        cls._build_inputs().setdefault(cls, params.to_dict())
+        return params
+
+    @staticmethod
+    def _build_inputs() -> dict[type, dict[str, Any]]:
+        try:
+            ctx = current_context()
+        except RuntimeError:
+            return {}
+        return vars(ctx).setdefault("_initial_params", {})
 
     def to_dict(self) -> dict[str, Any]:
         return {key: getattr(self, key) for key in self._fields()}
@@ -114,14 +128,16 @@ class Params:
     @classmethod
     def sweep_samples(cls, max_samples: int = 16) -> list[tuple[str, dict[str, Any]]]:
         defaults = cls().to_dict()
+        initial = cls._build_inputs().get(cls, defaults)
         bounds = {"min": {}, "max": {}}
-        samples = []
+        samples = [("default", defaults)] if initial != defaults else []
         singles = []
         for key, param in cls._fields().items():
             if param.choices is not None:
                 for choice in dict.fromkeys(param.choices):
-                    if choice != param.default:
-                        samples.append((f"{key}_{choice}", defaults | {key: choice}))
+                    values = defaults | {key: choice}
+                    if values != defaults and values != initial:
+                        samples.append((f"{key}_{choice}", values))
                 continue
             for side, rounding in (("min", math.ceil), ("max", math.floor)):
                 value = getattr(param, side)
@@ -142,6 +158,6 @@ class Params:
         for label, values in extremes + singles:
             if len(samples) >= limit:
                 break
-            if values != defaults and all(values != s for _, s in samples):
+            if values != initial and all(values != s for _, s in samples):
                 samples.append((label, values))
         return samples

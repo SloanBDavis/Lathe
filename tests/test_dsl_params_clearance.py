@@ -120,3 +120,46 @@ expect_min_clearance(RESULT, 0.1, name="fit")
     assert pair.min_distance == pytest.approx(0.05)
     assert report.assertions[0].name == "fit"
     assert len(report.model_dump()["clearances"]) == 1
+
+
+def test_sweep_checks_displaced_default_once(tmp_path):
+    path = tmp_path / "model.py"
+    path.write_text("""
+from cad.dsl import Param, Params, Part, expect_custom
+
+class PARAMS(Params):
+    pose = Param("bad", choices=["bad", "good"])
+
+def build(params):
+    expect_custom("pose", params.pose == "good")
+    return Part.box(1, 1, 1)
+""")
+    report = build_model(
+        path,
+        BuildOptions(
+            params_override={"pose": "good"}, run_sweep=True, render_views=False
+        ),
+    )
+    assert report.params_values == {"pose": "good"}
+    assert report.assertions[0].passed
+    assert not report.ok and not report.sweep.passed
+    (sample,) = report.sweep.samples
+    assert sample.params == {"pose": "bad"}
+    assert not sample.ok and sample.valid
+    assert report.errors[0].code == "SWEEP_FAILED"
+
+
+def test_sweep_numeric_override_is_build_local(ctx):
+    class Plate(Params):
+        width = Param(2, min=1, max=3)
+
+    with build_context(ctx.kernel):
+        Plate.from_overrides({"width": 1})
+        assert Plate.sweep_samples() == [
+            ("default", {"width": 2}),
+            ("all_max", {"width": 3}),
+        ]
+    assert Plate.sweep_samples() == [
+        ("all_min", {"width": 1}),
+        ("all_max", {"width": 3}),
+    ]

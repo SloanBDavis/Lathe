@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from math import hypot, inf, isfinite, radians, tan
+from math import inf, isclose, isfinite, radians, tan
 
 import numpy as np
 
@@ -52,12 +52,16 @@ def metric_spec(spec: str) -> MetricFastenerSpec:
         raise ValueError(f"Unknown metric fastener: {spec}") from None
 
 
-def _resolve_hole_depth(part: Part, depth: float | None) -> float:
+def _cutter_length(part: Part, depth: float | None, frame: Plane) -> float:
     if depth is None:
-        return hypot(*part.bbox().size) + 2.0
+        # Select the box corner farthest along the drilling axis.
+        box = part.bbox()
+        axis = np.asarray(frame.normal)
+        far = np.where(axis > 0, box.max_pt, box.min_pt)
+        return max(0.0, float((far - frame.origin) @ axis)) + 1.0
     if not isfinite(depth) or depth <= 0:
         raise ValueError("Hole depth must be positive and finite")
-    return depth
+    return depth + 1.0
 
 
 def _cutter_plane(
@@ -86,9 +90,7 @@ def make_hole_cutter(
 def _shank(part: Part, diameter: float, depth: float | None, frame: Plane) -> Part:
     if not isfinite(diameter) or diameter <= 0:
         raise ValueError("Hole diameter must be positive and finite")
-    length = _resolve_hole_depth(part, depth)
-    if depth is not None:
-        length += 1.0
+    length = _cutter_length(part, depth, frame)
     return Part.cylinder(diameter / 2, length, frame)
 
 
@@ -125,15 +127,20 @@ def make_countersink_cutter(
         raise ValueError("Countersink angle must be between 0 and 180 degrees")
     slope = 1.0 if csink_angle_deg == 90 else tan(radians(csink_angle_deg / 2))
     height = (csink_diameter - diameter) / (2 * slope)
-    if depth is not None and depth < height:
+    if (
+        depth is not None
+        and depth < height
+        and not isclose(depth, height, rel_tol=1e-14)
+    ):
         raise ValueError("Hole depth is too short for the countersink")
     frame = _cutter_plane(part, plane, center)
     shank = _shank(part, diameter, depth, frame)
-    # Extend the taper above the surface without changing its entry diameter.
-    bevel = Part.cone(
-        csink_diameter / 2 + slope,
-        diameter / 2,
-        height + 1,
-        frame,
+    # Only the cylindrical rim extends above the entry face.
+    rim = Part.cylinder(csink_diameter / 2, 1, frame)
+    entry = Plane(
+        tuple((np.asarray(frame.origin) + frame.normal).tolist()),
+        frame.normal,
+        frame.x_dir,
     )
-    return shank.union(bevel)
+    bevel = Part.cone(csink_diameter / 2, diameter / 2, height, entry)
+    return shank.union(rim).union(bevel)
