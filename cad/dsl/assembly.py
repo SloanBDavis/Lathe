@@ -2,12 +2,18 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import math
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, replace
+from itertools import combinations, product
+
+import numpy as np
 
 from cad.kernel.protocol import (
     BBox,
     DistanceResult,
     Interference,
+    KernelError,
     Mat4,
     Vec3,
     mat4_identity,
@@ -15,7 +21,14 @@ from cad.kernel.protocol import (
     mat4_translate,
 )
 
-from .context import current_context
+from .context import current_context, expect_custom
+from .kinematics import (
+    Joint,
+    JointValue,
+    PoseCheckResult,
+    PoseSweepReport,
+    solve_forward_kinematics,
+)
 from .part import Color, Part, mat4_rotate_axis_deg
 
 
@@ -26,12 +39,18 @@ class AssemblyNode:
     transform: Mat4
     color: Color | None
     placed: Part
+    parent: str | None = None
+    group: str | None = None
 
 
 class Assembly:
     def __init__(self, name: str = "assembly"):
         self.name = name
         self.nodes: dict[str, AssemblyNode] = {}
+        self.joints: dict[str, Joint] = {}
+        self.poses: dict[str, dict[str, JointValue]] = {}
+        self._world: dict[str, Mat4] = {}
+        self._values: dict[str, JointValue] = {}
 
     def add(
         self,
@@ -39,16 +58,26 @@ class Assembly:
         part: Part,
         transform: Mat4 | None = None,
         color: Color | None = None,
+        *,
+        parent: str | None = None,
+        group: str | None = None,
         allow_multi_solid: bool = False,
     ) -> Assembly:
         if name in self.nodes:
             raise ValueError(f"Duplicate assembly body {name!r}")
         matrix = transform if transform is not None else mat4_identity()
-        placed = part if matrix == mat4_identity() else part.transform(matrix)
-        if allow_multi_solid:
-            placed = placed.as_multi_solid(True)
-        placed = placed.named(name, color)
-        self.nodes[name] = AssemblyNode(name, part, matrix, placed.color, placed)
+        world = matrix
+        if parent is not None:
+            if parent not in self.nodes:
+                raise ValueError(f"Unknown parent {parent!r}")
+            if group is None:
+                group = self.nodes[parent].group
+            world = mat4_multiply(self._world[parent], matrix)
+        placed = _place(part, world, name, color, allow_multi_solid)
+        self.nodes[name] = AssemblyNode(
+            name, part, matrix, placed.color, placed, parent, group
+        )
+        self._world[name] = world
         return self
 
     def add_instance(
@@ -58,13 +87,188 @@ class Assembly:
         translate: Vec3 = (0, 0, 0),
         rotate: tuple[Vec3, float] | None = None,
         color: Color | None = None,
+        *,
+        parent: str | None = None,
+        group: str | None = None,
         allow_multi_solid: bool = False,
     ) -> Assembly:
         matrix = mat4_translate(*translate)
         if rotate is not None:
             axis, degrees = rotate
             matrix = mat4_multiply(matrix, mat4_rotate_axis_deg(axis, degrees))
-        return self.add(name, source_part, matrix, color, allow_multi_solid)
+        return self.add(
+            name,
+            source_part,
+            matrix,
+            color,
+            parent=parent,
+            group=group,
+            allow_multi_solid=allow_multi_solid,
+        )
+
+    def add_subassembly(
+        self,
+        name: str,
+        sub: Assembly,
+        transform: Mat4 | None = None,
+        *,
+        parent: str | None = None,
+    ) -> Assembly:
+        if parent is not None and parent not in self.nodes:
+            raise ValueError(f"Unknown parent {parent!r}")
+        prefix = f"{name}/"
+        for existing, incoming in (
+            (self.nodes, sub.nodes),
+            (self.joints, sub.joints),
+            (self.poses, sub.poses),
+        ):
+            for key in incoming:
+                if prefix + key in existing:
+                    raise ValueError(f"Duplicate subassembly entry {prefix + key!r}")
+
+        mount = transform if transform is not None else mat4_identity()
+        base = mount if parent is None else mat4_multiply(self._world[parent], mount)
+        driven = {j.child for j in sub.joints.values()}
+        for key, node in list(sub.nodes.items()):
+            full = prefix + key
+            world = mat4_multiply(base, sub._world[key])
+            if node.parent is not None:
+                local, owner = node.transform, prefix + node.parent
+            elif key in driven:
+                local, owner = world, None
+            else:
+                local, owner = mat4_multiply(mount, node.transform), parent
+            placed = _place(
+                node.part, world, full, node.color, node.placed.allow_multi_solid
+            )
+            self.nodes[full] = replace(
+                node,
+                name=full,
+                transform=local,
+                parent=owner,
+                group=node.group or name,
+                placed=placed,
+            )
+            self._world[full] = world
+        for key, joint in list(sub.joints.items()):
+            self.joints[prefix + key] = replace(
+                joint,
+                name=prefix + key,
+                parent=prefix + joint.parent,
+                child=prefix + joint.child,
+            )
+        self._values.update({prefix + k: v for k, v in sub._values.items()})
+        for key, pose in list(sub.poses.items()):
+            self.poses[prefix + key] = {prefix + k: v for k, v in pose.items()}
+        return self
+
+    def add_joint(self, joint: Joint) -> Assembly:
+        if joint.name in self.joints:
+            raise ValueError(f"Duplicate joint {joint.name!r}")
+        for key in (joint.parent, joint.child):
+            if key not in self.nodes:
+                raise ValueError(f"Unknown body {key!r} for joint {joint.name!r}")
+        if any(j.child == joint.child for j in self.joints.values()):
+            raise ValueError(f"Child {joint.child!r} already driven by a joint")
+        joints = {**self.joints, joint.name: joint}
+        world = self._solve(joints, self._values)
+        # A joint replaces any prior rigid attachment of its child.
+        self._apply(world, driven={j.child for j in joints.values()}, changed_only=True)
+        self.joints = joints
+        return self
+
+    def add_fixed_joint(self, name: str, parent: str, child: str, **kwargs) -> Assembly:
+        return self.add_joint(Joint(name, parent, child, "fixed", **kwargs))
+
+    def add_revolute_joint(
+        self, name: str, parent: str, child: str, **kwargs
+    ) -> Assembly:
+        return self.add_joint(Joint(name, parent, child, "revolute", **kwargs))
+
+    def add_prismatic_joint(
+        self, name: str, parent: str, child: str, **kwargs
+    ) -> Assembly:
+        return self.add_joint(Joint(name, parent, child, "prismatic", **kwargs))
+
+    def add_cylindrical_joint(
+        self, name: str, parent: str, child: str, **kwargs
+    ) -> Assembly:
+        kwargs.setdefault("default", (0.0, 0.0))
+        return self.add_joint(Joint(name, parent, child, "cylindrical", **kwargs))
+
+    def add_ball_joint(self, name: str, parent: str, child: str, **kwargs) -> Assembly:
+        kwargs.setdefault("default", (0.0, 0.0, 0.0))
+        return self.add_joint(Joint(name, parent, child, "ball", **kwargs))
+
+    def _solve(self, joints, values):
+        roots = {}
+        attachments = {}
+        driven = {j.child for j in joints.values()}
+        for key, node in self.nodes.items():
+            if key in driven:
+                continue
+            if node.parent is None:
+                roots[key] = node.transform
+            else:
+                attachments[key] = (node.parent, node.transform)
+        return solve_forward_kinematics(joints, roots, attachments, values)
+
+    def _apply(self, world, driven, *, changed_only=False):
+        nodes = self.nodes.copy()
+        for key, node in nodes.items():
+            if key in driven:
+                node = replace(node, transform=world[key], parent=None)
+            if not changed_only or world[key] != self._world[key]:
+                placed = _place(
+                    node.part,
+                    world[key],
+                    key,
+                    node.color,
+                    node.placed.allow_multi_solid,
+                )
+                node = replace(node, placed=placed)
+            nodes[key] = node
+        self.nodes = nodes
+        self._world = world
+
+    def define_pose(self, name: str, values: Mapping[str, JointValue]) -> Assembly:
+        self._solve(self.joints, values)
+        self.poses[name] = dict(values)
+        return self
+
+    def solve_pose(
+        self,
+        pose: str | Mapping[str, JointValue] | None = None,
+        *,
+        overrides: Mapping[str, JointValue] | None = None,
+    ) -> Assembly:
+        if isinstance(pose, str):
+            if pose not in self.poses:
+                raise ValueError(f"Unknown pose {pose!r}")
+            pose = self.poses[pose]
+        values = {**(pose or {}), **(overrides or {})}
+        world = self._solve(self.joints, values)
+        result = Assembly(self.name)
+        result.nodes = self.nodes
+        result.joints = self.joints.copy()
+        result.poses = {k: v.copy() for k, v in self.poses.items()}
+        result._values = values
+        result._apply(world, driven={j.child for j in self.joints.values()})
+        return result
+
+    def adjacent_pairs(
+        self, include_parent_siblings: bool = False
+    ) -> set[tuple[str, str]]:
+        pairs = [(j.parent, j.child) for j in self.joints.values()]
+        siblings = {}
+        for node in self.nodes.values():
+            if node.parent is not None:
+                pairs.append((node.parent, node.name))
+                siblings.setdefault(node.parent, []).append(node.name)
+        if include_parent_siblings:
+            for children in siblings.values():
+                pairs.extend(combinations(children, 2))
+        return {tuple(sorted(pair)) for pair in pairs}
 
     def bbox(self) -> BBox:
         if not self.nodes:
@@ -86,8 +290,127 @@ class Assembly:
         return self.nodes[name_a].placed.min_distance(self.nodes[name_b].placed)
 
     def export_step(self, path: str) -> None:
-        parts = {k: (n.part.shape_id, n.transform) for k, n in self.nodes.items()}
+        parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         current_context().kernel.export_step(parts, path)
+
+    def verify_poses(
+        self,
+        poses: Sequence[str] | Mapping[str, Mapping[str, JointValue]] | None = None,
+        *,
+        sweep: Mapping[str, tuple[float, float, int]] | None = None,
+        min_clearance: float = 0.0,
+        exclude_adjacent: bool = True,
+        exclude_pairs: Sequence[tuple[str, str]] = (),
+        overlap_tol: float = 1e-3,
+    ) -> PoseSweepReport:
+        """Check named samples and the Cartesian product of swept joint ranges."""
+        if not 0 <= min_clearance < math.inf or not 0 <= overlap_tol < math.inf:
+            raise ValueError(
+                "Clearance and overlap tolerances must be finite and nonnegative"
+            )
+        excluded = self.adjacent_pairs() if exclude_adjacent else set()
+        excluded.update(tuple(sorted(pair)) for pair in exclude_pairs)
+        if poses is None:
+            poses = (self.poses or {"default": {}}) if sweep is None else {}
+
+        def samples():
+            if isinstance(poses, Mapping):
+                yield from poses.items()
+            else:
+                for name in poses:
+                    yield name, name
+            if sweep:
+                ranges = []
+                for lo, hi, steps in sweep.values():
+                    if steps < 1:
+                        raise ValueError("Sweep requires at least one step")
+                    ranges.append(np.linspace(lo, hi, steps).tolist())
+                for i, point in enumerate(product(*ranges)):
+                    yield f"sweep[{i}]", dict(zip(sweep, point))
+
+        results = []
+        for name, pose in samples():
+            values = {key: j.default for key, j in self.joints.items()}
+            values.update(self.poses.get(pose, {}) if isinstance(pose, str) else pose)
+            # Temporary samples must not change subsequent name-based expectations.
+            ctx = current_context()
+            registered = ctx.named_parts
+            try:
+                ctx.named_parts = {}
+                solved = self.solve_pose(pose)
+                pairs = [
+                    p
+                    for p in solved.check_interferences(min_clearance)
+                    if tuple(sorted((p.part_a, p.part_b))) not in excluded
+                ]
+            except (ValueError, KernelError) as exc:
+                results.append(
+                    PoseCheckResult(name, values, False, (), (), error=str(exc))
+                )
+                continue
+            finally:
+                ctx.named_parts = registered
+            overlaps = tuple(p for p in pairs if p.overlap_volume > overlap_tol)
+            violations = tuple(p for p in pairs if p.min_distance < min_clearance)
+            results.append(
+                PoseCheckResult(
+                    name,
+                    values,
+                    not overlaps and not violations,
+                    overlaps,
+                    violations,
+                    min((p.min_distance for p in pairs), default=None),
+                )
+            )
+        return PoseSweepReport(all(r.passed for r in results), tuple(results))
+
+
+def _place(
+    part: Part, world: Mat4, name: str, color: Color | None, allow_multi_solid: bool
+) -> Part:
+    placed = part if world == mat4_identity() else part.transform(world)
+    if allow_multi_solid:
+        placed = placed.as_multi_solid()
+    return placed.named(name, color)
+
+
+def expect_poses_valid(
+    assembly: Assembly,
+    poses: Sequence[str] | Mapping[str, Mapping[str, JointValue]] | None = None,
+    *,
+    sweep: Mapping[str, tuple[float, float, int]] | None = None,
+    min_clearance: float = 0.0,
+    exclude_adjacent: bool = True,
+    exclude_pairs: Sequence[tuple[str, str]] = (),
+    overlap_tol: float = 1e-3,
+    name: str = "",
+) -> PoseSweepReport:
+    report = assembly.verify_poses(
+        poses,
+        sweep=sweep,
+        min_clearance=min_clearance,
+        exclude_adjacent=exclude_adjacent,
+        exclude_pairs=exclude_pairs,
+        overlap_tol=overlap_tol,
+    )
+    failures = []
+    for result in report.results:
+        if result.passed:
+            continue
+        detail = result.error or ", ".join(
+            f"{p.part_a}/{p.part_b} overlap={p.overlap_volume:g} mm³ gap={p.min_distance:g} mm"
+            for p in dict.fromkeys(result.interferences + result.clearance_violations)
+        )
+        failures.append(f"{result.pose_name} {result.joint_values}: {detail}")
+    expect_custom(
+        name or "poses_valid",
+        report.passed,
+        "; ".join(failures) or "All poses valid",
+        len(failures),
+        0,
+        clearances=[p for r in report.results for p in r.clearance_violations],
+    )
+    return report
 
 
 ModelOutput = Part | Assembly

@@ -27,7 +27,7 @@ from cad.kernel.protocol import (
     mat4_translate,
 )
 
-from .assembly import Assembly, AssemblyNode, ModelOutput
+from .assembly import Assembly, AssemblyNode, ModelOutput, expect_poses_valid
 from .context import (
     BuildContext,
     ExpectationRecord,
@@ -42,6 +42,7 @@ from .context import (
     expect_volume,
     feature,
 )
+from .kinematics import Joint, PoseCheckResult, PoseSweepReport
 from .params import Param, Params
 from .part import Part, mat4_rotate_axis_deg
 from .selectors import (
@@ -80,6 +81,7 @@ __all__ = [
     "FaceId",
     "FaceSelector",
     "Interference",
+    "Joint",
     "KernelError",
     "Line2D",
     "MassProperties",
@@ -89,6 +91,8 @@ __all__ = [
     "Params",
     "Part",
     "Plane",
+    "PoseCheckResult",
+    "PoseSweepReport",
     "ProvenanceTracker",
     "ShapeId",
     "Sketch",
@@ -107,6 +111,7 @@ __all__ = [
     "expect_custom",
     "expect_min_clearance",
     "expect_no_interference",
+    "expect_poses_valid",
     "expect_volume",
     "feature",
     "mat4_apply_point",

@@ -74,3 +74,46 @@ def test_custom(headless, tmp_path):
     edge = view("edge.png", ids=[50])
     assert ((edge[:, :, 0] > 200) & (edge[:, :, 2] < 60)).sum() > 100
     np.testing.assert_array_equal(normal, view("hidden.png", ids=[13]))
+
+
+def test_grouped_explosion(tmp_path, monkeypatch):
+    monkeypatch.setattr(renderer, "_vtk_available", lambda: False)
+    bodies = [("link", box(), None), ("pin", box(4), None), ("other", box(10), None)]
+    groups = {"link": "arm", "pin": "arm"}
+    center = np.array([6.5, 1, 0.5])
+
+    def centers(explode):
+        # The height limits projection scale, so horizontal motion stays measurable.
+        faces, _, edges, _ = renderer._geometry(
+            bodies,
+            np.eye(3),
+            center,
+            center,
+            None,
+            explode,
+            set(),
+            1200,
+            100,
+            1,
+            body_groups=groups,
+        )
+        for cells in (faces, edges):
+            yield cells.reshape(3, -1, 3).mean(axis=1)[:, 0]
+
+    for before, after in zip(centers(False), centers(True)):
+        assert after[1] - after[0] == pytest.approx(before[1] - before[0])
+        assert after[2] - after[1] > before[2] - before[1]
+        np.testing.assert_allclose(after - before, np.array([-3, -3, 5]) * 0.35 * 36)
+
+    def sheet(name, mapping):
+        return read_png(
+            renderer.render_contact_sheet(
+                bodies, tmp_path / name, width=900, height=600, body_groups=mapping
+            ),
+            (900, 600),
+        )
+
+    plain = sheet("plain.png", None)
+    grouped = sheet("grouped.png", groups)
+    assert np.array_equal(plain[:300], grouped[:300])
+    assert not np.array_equal(plain[300:, 600:], grouped[300:, 600:])

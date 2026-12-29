@@ -3,7 +3,7 @@
 import logging
 import subprocess
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -81,14 +81,34 @@ def _clip(cells, colors, plane):
 
 
 def _geometry(
-    bodies, basis, target, center, plane, explode, highlights, width, height, zoom
+    bodies,
+    basis,
+    target,
+    center,
+    plane,
+    explode,
+    highlights,
+    width,
+    height,
+    zoom,
+    body_groups: Mapping[str, str] | None = None,
 ):
     triangles, segments, face_colors, edge_colors = [], [], [], []
+    offsets = {}
+    if explode and body_groups is not None:
+        groups = {}
+        for name, mesh, _ in bodies:
+            groups.setdefault(body_groups.get(name, name), []).append(mesh.positions)
+        for group, positions in groups.items():
+            offsets[group] = (np.concatenate(positions).mean(axis=0) - center) * 0.35
     span = np.zeros(2)
     for i, (name, mesh, color) in enumerate(bodies):
-        offset = (
-            (mesh.positions.mean(axis=0) - center) * 0.35 if explode else np.zeros(3)
-        )
+        offset = np.zeros(3)
+        if explode:
+            if body_groups is None:
+                offset = (mesh.positions.mean(axis=0) - center) * 0.35
+            else:
+                offset = offsets[body_groups.get(name, name)]
         vertices = mesh.positions + offset
         span = np.maximum(span, np.abs((vertices - center) @ basis[:, :2]).max(axis=0))
         faces = vertices[mesh.indices]
@@ -294,6 +314,7 @@ def _view(
     plane=None,
     highlights=(),
     explode=False,
+    body_groups: Mapping[str, str] | None = None,
 ):
     positions = np.concatenate([mesh.positions for _, mesh, _ in bodies])
     low, high = positions.min(axis=0), positions.max(axis=0)
@@ -311,6 +332,7 @@ def _view(
         width,
         height,
         camera.zoom,
+        body_groups,
     )
     frame = None
     if plotter is not None:
@@ -357,6 +379,7 @@ def render_contact_sheet(
     title: str = "",
     width: int = 1800,
     height: int = 1200,
+    body_groups: Mapping[str, str] | None = None,
 ) -> Path:
     sheet = Image.new("RGB", (width, height), _BACKGROUND)
     draw = ImageDraw.Draw(sheet)
@@ -397,6 +420,7 @@ def render_contact_sheet(
                 label,
                 plane,
                 explode=i == 5 and assembly,
+                body_groups=body_groups,
             )
             sheet.paste(frame, (i % 3 * w, header + i // 3 * h))
     for x in (w, 2 * w):

@@ -45,7 +45,7 @@ def _limit_memory(mb):
     resource.setrlimit(resource.RLIMIT_DATA, (limit, hard))
 
 
-def _load(config, report):
+def _load(config, report, body_groups: dict[str, str] | None = None):
     path = Path(report.model_path)
     os.chdir(path.parent)
     sys.path.insert(0, str(path.parent))
@@ -70,6 +70,10 @@ def _load(config, report):
     if isinstance(result, Part):
         parts = {result.name or "part": result}
     elif isinstance(result, Assembly) and result.nodes:
+        if body_groups is not None:
+            body_groups.update(
+                {name: node.group for name, node in result.nodes.items() if node.group}
+            )
         parts = {name: node.placed for name, node in result.nodes.items()}
     else:
         raise TypeError("build() or RESULT must provide a Part or nonempty Assembly")
@@ -200,7 +204,9 @@ def _meshes(kernel, parts, config):
     ]
 
 
-def _artifacts(ctx, parts, config, report, *, render: bool | None = None):
+def _artifacts(
+    ctx, parts, config, report, *, body_groups=None, render: bool | None = None
+):
     directory = Path(config["args"]["directory"])
     meshes = _meshes(ctx.kernel, parts, config)
     write_glb(meshes, directory / "model.glb")
@@ -219,7 +225,10 @@ def _artifacts(ctx, parts, config, report, *, render: bool | None = None):
 
         sheet = "views/contact_sheet.png"
         render_contact_sheet(
-            meshes, directory / sheet, title=Path(report.model_path).name
+            meshes,
+            directory / sheet,
+            title=Path(report.model_path).name,
+            body_groups=body_groups or None,
         )
         report.artifacts["contact_sheet"] = sheet
 
@@ -267,7 +276,8 @@ def _export(kernel, parts, output, verify):
 
 
 def _execute(ctx, config, report):
-    parts, cls = _load(config, report)
+    body_groups = {}
+    parts, cls = _load(config, report, body_groups)
     action, args = config["action"], config["args"]
     kernel = ctx.kernel
     if action in ("build", "sample"):
@@ -276,7 +286,7 @@ def _execute(ctx, config, report):
             if config["sweep"]:
                 _artifacts(ctx, parts, config, report, render=False)
                 return [[label, params] for label, params in cls.sweep_samples()]
-            _artifacts(ctx, parts, config, report)
+            _artifacts(ctx, parts, config, report, body_groups=body_groups)
         return None
     if action == "contact_sheet":
         from .renderer import render_contact_sheet
@@ -286,7 +296,10 @@ def _execute(ctx, config, report):
         report.stage_reached = 3
         sheet = "views/contact_sheet.png"
         render_contact_sheet(
-            meshes, directory / sheet, title=Path(report.model_path).name
+            meshes,
+            directory / sheet,
+            title=Path(report.model_path).name,
+            body_groups=body_groups or None,
         )
         report.artifacts["contact_sheet"] = sheet
         return None
