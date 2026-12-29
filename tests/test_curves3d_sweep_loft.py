@@ -128,6 +128,23 @@ def test_wedge_primitive(occt_ctx):
 # ---------------------------------------------------------------------------
 
 
+def test_trimmed_ellipse_close(occt_ctx):
+    solid = Sketch().ellipse(10, 5, end_deg=180).close().extrude(1)
+    assert solid.mass_properties().volume == pytest.approx(25 * math.pi)
+    for plane in (Plane.xy(), Plane.yz(3)):
+        wire = Wire3D().ellipse(10, 5, plane, end_deg=180).close().to_wire()
+        assert occt_ctx.kernel._wires[wire].Closed()
+
+
+def test_legacy_sweep_and_loft_keywords(occt_ctx):
+    profile = Sketch().circle(2)
+    path = Sketch(Plane.xz()).move_to(0, 0).line_to(0, 10)
+    swept = Part.sweep(profile_sketch=profile, path_sketch=path)
+    lofted = Part.loft(sketches=[profile, Sketch(Plane.xy(10)).circle(2)])
+    for part in (swept, lofted):
+        assert part.mass_properties().volume == pytest.approx(40 * math.pi)
+
+
 def test_2d_ellipse_extrude(occt_ctx):
     solid = Sketch().ellipse(10.0, 5.0).extrude(4.0)
     rep = solid.validate()

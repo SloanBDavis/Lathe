@@ -57,6 +57,16 @@ def _face(profile: Sketch | FaceId) -> FaceId:
     return profile if isinstance(profile, int) else profile.to_face()
 
 
+def _required_arg[T](name: str, value: T | None, alias: str, legacy: T | None) -> T:
+    if value is not None:
+        if legacy is not None:
+            raise TypeError(f"Specify only one of {name} and {alias}")
+        return value
+    if legacy is None:
+        raise TypeError(f"Missing required argument: {name}")
+    return legacy
+
+
 def _wire(path: Sketch | Wire3D | WireId) -> WireId:
     return path if isinstance(path, int) else path.to_wire()
 
@@ -244,9 +254,11 @@ class Part:
         cls,
         profile_or_profiles: (
             Sketch | Wire3D | FaceId | WireId | Sequence[Sketch | Wire3D | FaceId | WireId]
-        ),
-        path: Sketch | Wire3D | WireId,
+        ) | None = None,
+        path: Sketch | Wire3D | WireId | None = None,
         *,
+        profile_sketch: Sketch | None = None,
+        path_sketch: Sketch | None = None,
         mode: Literal[
             "corrected_frenet", "frenet", "fixed", "fixed_binormal"
         ] = "corrected_frenet",
@@ -257,6 +269,11 @@ class Part:
         scale_law: Sequence[tuple[float, float]] | None = None,
         make_solid: bool = True,
     ) -> Part:
+        profile_or_profiles = _required_arg(
+            "profile_or_profiles", profile_or_profiles, "profile_sketch", profile_sketch
+        )
+        path = _required_arg("path", path, "path_sketch", path_sketch)
+
         def resolve_profile(item: Sketch | Wire3D | FaceId | WireId) -> FaceId | WireId:
             if isinstance(item, int):
                 return item
@@ -292,9 +309,10 @@ class Part:
     @classmethod
     def loft(
         cls,
-        profiles: Sequence[Sketch | Wire3D | WireId | FaceId],
+        profiles: Sequence[Sketch | Wire3D | WireId | FaceId] | None = None,
         ruled: bool = False,
         *,
+        sketches: Sequence[Sketch] | None = None,
         guides: Sequence[Sketch | Wire3D | WireId] = (),
         continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
         smoothing: bool = False,
@@ -303,6 +321,7 @@ class Part:
         end_vertex: Vec3 | None = None,
         solid: bool = True,
     ) -> Part:
+        profiles = _required_arg("profiles", profiles, "sketches", sketches)
         kernel = _kernel()
         guide_wires = tuple(_wire(g) for g in guides)
         loft_kwargs = {

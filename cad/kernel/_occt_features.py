@@ -503,6 +503,11 @@ def fillet_variable(
                 )
             prev_u = u_val
             validated.append((u_val, r_val))
+        # OCCT stretches the supplied station range over the entire edge.
+        if validated[0][0] > 0:
+            validated.insert(0, (0.0, validated[0][1]))
+        if validated[-1][0] < 1:
+            validated.append((1.0, validated[-1][1]))
         parsed.append((edge_id, edge, validated))
 
     builder = BRepFilletAPI_MakeFillet(base)
@@ -510,11 +515,7 @@ def fillet_variable(
     all_edge_ids = [eid for eid, _, _ in parsed]
 
     for _, edge, stations in parsed:
-        if (
-            len(stations) == 2
-            and stations[0][0] == 0.0
-            and stations[1][0] == 1.0
-        ):
+        if len(stations) == 2:
             builder.Add(stations[0][1], stations[1][1], edge)
         else:
             first_param, last_param = BRep_Tool.Range_s(edge)

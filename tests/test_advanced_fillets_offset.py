@@ -82,6 +82,28 @@ def test_variable_fillet_linear_and_analytical_volume(ctx):
     assert history and set(history.keys()) == set(var.faces().ids())
 
 
+def test_variable_fillet_preserves_interior_stations(ctx):
+    box = Part.box(20, 10, 10)
+    edge = _box_shared_edge(box, box.faces().top().single(), box.faces().front().single())
+
+    def measure(stations):
+        part = box.fillet_variable([edge], stations)
+        section = part.section(Plane.yz(10))
+        setback = min(
+            abs(y - edge.centroid[1])
+            for line in section.polylines
+            for _, y, z in line
+            if abs(z - 10) < 1e-6
+        )
+        return part.mass_properties().volume, setback
+
+    early = measure([(0, 1), (0.5, 4)])
+    linear = measure([(0, 1), (1, 4)])
+    late = measure([(0.5, 1), (1, 4)])
+    assert early[0] < linear[0] < late[0]
+    assert (early[1], linear[1], late[1]) == pytest.approx((4, 2.5, 1), abs=0.01)
+
+
 def test_variable_fillet_multi_station_and_parameter_domain(ctx):
     box = Part.box(20, 10, 10)
     top = box.faces().top().single()

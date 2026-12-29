@@ -100,8 +100,7 @@ class Params:
     @classmethod
     def from_overrides(cls, overrides: Mapping[str, Any] | None = None) -> Self:
         params = cls(**(overrides or {}))
-        # The worker loads parameters before build(), then asks the class
-        # for samples. Keep the initial values local to that build.
+        # Direct DSL callers can omit the initial values when sampling this build.
         cls._build_inputs().setdefault(cls, params.to_dict())
         return params
 
@@ -126,9 +125,12 @@ class Params:
         }
 
     @classmethod
-    def sweep_samples(cls, max_samples: int = 16) -> list[tuple[str, dict[str, Any]]]:
+    def sweep_samples(
+        cls, max_samples: int = 16, *, initial: Mapping[str, Any] | None = None
+    ) -> list[tuple[str, dict[str, Any]]]:
         defaults = cls().to_dict()
-        initial = cls._build_inputs().get(cls, defaults)
+        if initial is None:
+            initial = cls._build_inputs().get(cls, defaults)
         bounds = {"min": {}, "max": {}}
         samples = [("default", defaults)] if initial != defaults else []
         singles = []

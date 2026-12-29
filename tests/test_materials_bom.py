@@ -167,6 +167,16 @@ def test_bom_deduplication_and_serialization(kernel):
     assert float(row["unit_mass_g"]) == pytest.approx(0.32 * math.pi)
 
 
+def test_bom_distinguishes_same_name_different_densities(cube):
+    model = Assembly()
+    model.add("light", cube.with_material(Material("X", 1)))
+    model.add("heavy", cube.with_material(Material("X", 2)))
+    bom = model.bom()
+    assert len({item.part_key for item in bom.items}) == 2
+    assert bom.total_mass_g == pytest.approx(3.0)
+    assert bom.total_mass_g == pytest.approx(model.mass_properties().total_mass_g)
+
+
 def test_bom_keys_and_default_material(cube):
     model = Assembly().add("plain", cube).add("metal", cube.with_material(AL_6061))
     model.add("multi", cube, allow_multi_solid=True)

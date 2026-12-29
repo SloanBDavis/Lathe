@@ -591,7 +591,8 @@ class ServerState:
         self._last_source = self._read_source()
         raw = await asyncio.to_thread(
             self.toolset.build_and_verify,
-            params_override=params_override,
+            # None would retain the toolset's previous build overrides.
+            params_override=params_override or {},
         )
         report = BuildReport.model_validate(raw)
         self.report = report

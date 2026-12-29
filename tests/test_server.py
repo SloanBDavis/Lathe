@@ -206,6 +206,7 @@ def test_params_override_revert_and_commit(model_file: Path) -> None:
             assert revert_resp.status_code == 200
             revert_payload = revert_resp.json()
             assert revert_payload["ok"] is True
+            assert revert_payload["report"]["params_values"] == initial_report["params_values"]
             assert revert_payload["report"]["bodies"][0]["volume"] == pytest.approx(
                 initial_volume, rel=1e-4
             )

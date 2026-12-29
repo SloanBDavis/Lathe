@@ -313,22 +313,27 @@ class Assembly:
         )
 
     def bom(self, default_material: Material | None = None) -> BillOfMaterials:
-        """Group by prototype, material name and multi-solid flag in insertion order."""
-        groups: dict[tuple[int, str, bool], list[str]] = {}
+        """Group by prototype, material name, density and multi-solid flag in insertion order."""
+        groups: dict[tuple[int, str, float, bool], list[str]] = {}
         fallback = default_material or UNASSIGNED
         for name, node in self.nodes.items():
             material = node.part.material or fallback
-            key = (node.part.shape_id, material.name, node.placed.allow_multi_solid)
+            key = (
+                node.part.shape_id,
+                material.name,
+                float(material.density_g_cm3),
+                node.placed.allow_multi_solid,
+            )
             groups.setdefault(key, []).append(name)
 
         items = []
-        for (shape, material_name, multi), names in groups.items():
+        for (shape, material_name, density, multi), names in groups.items():
             part = self.nodes[names[0]].part
             volume = part.mass_properties().volume
             unit_mass = volume * (part.material or fallback).density_g_mm3
             items.append(
                 BomItem(
-                    part_key=f"{shape}:{material_name}:{int(multi)}",
+                    part_key=f"{shape}:{material_name}:{density}:{int(multi)}",
                     part_name=part.name or names[0],
                     quantity=len(names),
                     instance_names=tuple(names),

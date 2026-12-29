@@ -104,16 +104,26 @@ class Sketch:
         start_deg: float = 0.0,
         end_deg: float = 360.0,
     ) -> Self:
-        self._curves.append(
-            Ellipse2D(
-                center=center,
-                major_radius=major_radius,
-                minor_radius=minor_radius,
-                rotation_rad=math.radians(rotation_deg),
-                start_rad=math.radians(start_deg),
-                end_rad=math.radians(end_deg),
-            )
+        arc = Ellipse2D(
+            center=center,
+            major_radius=major_radius,
+            minor_radius=minor_radius,
+            rotation_rad=math.radians(rotation_deg),
+            start_rad=math.radians(start_deg),
+            end_rad=math.radians(end_deg),
         )
+        self._curves.append(arc)
+        if abs(arc.end_rad - arc.start_rad) < math.tau - 1e-9:
+            c, s = math.cos(arc.rotation_rad), math.sin(arc.rotation_rad)
+
+            def point(angle: float) -> Point:
+                x = major_radius * math.cos(angle)
+                y = minor_radius * math.sin(angle)
+                return center[0] + c * x - s * y, center[1] + s * x + c * y
+
+            if self._start is None:
+                self._start = point(arc.start_rad)
+            self._cursor = point(arc.end_rad)
         return self
 
     def bezier(

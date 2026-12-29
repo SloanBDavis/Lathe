@@ -124,15 +124,27 @@ class Wire3D:
         start_deg: float = 0.0,
         end_deg: float = 360.0,
     ) -> Self:
-        self._curves.append(
-            Ellipse3D(
-                plane,
-                float(major_radius),
-                float(minor_radius),
-                start_rad=math.radians(start_deg),
-                end_rad=math.radians(end_deg),
-            )
+        arc = Ellipse3D(
+            plane,
+            float(major_radius),
+            float(minor_radius),
+            start_rad=math.radians(start_deg),
+            end_rad=math.radians(end_deg),
         )
+        self._curves.append(arc)
+        if abs(arc.end_rad - arc.start_rad) < math.tau - 1e-9:
+            frame = Plane.from_normal(plane.origin, plane.normal, plane.x_dir)
+            x_axis = np.asarray(frame.x_dir) * major_radius
+            y_axis = np.cross(frame.normal, frame.x_dir) * minor_radius
+
+            def point(angle: float) -> Vec3:
+                offset = x_axis * math.cos(angle) + y_axis * math.sin(angle)
+                x, y, z = frame.origin + offset
+                return float(x), float(y), float(z)
+
+            if self._start is None:
+                self._start = point(arc.start_rad)
+            self._cursor = point(arc.end_rad)
         return self
 
     @classmethod

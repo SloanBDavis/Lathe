@@ -289,7 +289,8 @@ def _execute(ctx, config, report):
         if action == "build" and not report.errors:
             if config["sweep"]:
                 _artifacts(ctx, parts, config, report, render=False)
-                return [[label, params] for label, params in cls.sweep_samples()]
+                samples = cls.sweep_samples(initial=report.params_values)
+                return [[label, params] for label, params in samples]
             _artifacts(ctx, parts, config, report, body_groups=body_groups)
         return None
     if action == "contact_sheet":

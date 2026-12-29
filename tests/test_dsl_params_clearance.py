@@ -122,13 +122,16 @@ expect_min_clearance(RESULT, 0.1, name="fit")
     assert len(report.model_dump()["clearances"]) == 1
 
 
-def test_sweep_checks_displaced_default_once(tmp_path):
+@pytest.mark.parametrize("module_read", ["", "PARAMS.from_overrides({})"])
+def test_sweep_checks_displaced_default_once(tmp_path, module_read):
     path = tmp_path / "model.py"
-    path.write_text("""
+    path.write_text(f"""
 from cad.dsl import Param, Params, Part, expect_custom
 
 class PARAMS(Params):
     pose = Param("bad", choices=["bad", "good"])
+
+{module_read}
 
 def build(params):
     expect_custom("pose", params.pose == "good")
