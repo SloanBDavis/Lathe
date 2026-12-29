@@ -77,6 +77,29 @@ def _parse_tiers(raw: str | None) -> list[int] | None:
     return tiers
 
 
+def _check_output_path(source: Path, output: Path) -> None:
+    """Reject output paths that resolve to or alias an input source path."""
+    source_resolved = source.resolve()
+    output_resolved = output.resolve()
+    if output_resolved == source_resolved:
+        raise ValueError(
+            f"Output path {output} collides with source path {source}"
+        )
+    try:
+        is_same = output_resolved.samefile(source_resolved)
+    except FileNotFoundError:
+        is_same = False
+    except OSError as exc:
+        raise ValueError(
+            f"Cannot verify output path {output} against source path {source}: {exc}"
+        ) from exc
+    if is_same:
+        raise ValueError(
+            f"Output path {output} collides with source path {source} "
+            "(hard link or file alias)"
+        )
+
+
 def _format_build_summary(report: Any) -> str:
     status = "OK" if report.ok else "FAILED"
     lines = [
@@ -232,10 +255,14 @@ def _cmd_measure(args: argparse.Namespace) -> int:
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
+    model_raw = Path(args.model)
+    output_raw = Path(args.output)
+    _check_output_path(model_raw, output_raw)
+
     from cad.agent.tools import CadToolset
 
-    model_path = Path(args.model).resolve()
-    output_path = Path(args.output).resolve()
+    model_path = model_raw.resolve()
+    output_path = output_raw.resolve()
     toolset = CadToolset(
         workspace=model_path.parent,
         default_model=model_path.name,
@@ -260,10 +287,14 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_step(args: argparse.Namespace) -> int:
+    model_raw = Path(args.model)
+    output_raw = Path(args.output)
+    _check_output_path(model_raw, output_raw)
+
     from cad.agent.tools import CadToolset
 
-    model_path = Path(args.model).resolve()
-    output_path = Path(args.output).resolve()
+    model_path = model_raw.resolve()
+    output_path = output_raw.resolve()
     toolset = CadToolset(
         workspace=model_path.parent,
         default_model=model_path.name,
@@ -409,6 +440,13 @@ def _format_kernel_diff(baseline: Any, current: Any) -> str:
 
 
 def _cmd_eval(args: argparse.Namespace) -> int:
+    tiers = _parse_tiers(args.tier)
+    case_ids = _parse_csv(args.cases)
+    output_path = Path(args.output) if args.output else None
+    baseline_path = Path(args.baseline) if args.baseline else None
+    if baseline_path is not None and output_path is not None:
+        _check_output_path(baseline_path, output_path)
+
     from evals.runner import (
         diff_scorecards,
         discover_cases,
@@ -417,10 +455,6 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         run_kernel_eval,
     )
     from evals.schema import AgentScorecard, KernelComparisonScorecard
-
-    tiers = _parse_tiers(args.tier)
-    case_ids = _parse_csv(args.cases)
-    output_path = Path(args.output) if args.output else None
 
     matched = discover_cases(tiers=tiers, case_ids=case_ids)
     if not matched:
@@ -439,8 +473,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             output_json=output_path,
         )
         print(format_scorecard_markdown(scorecard))
-        if args.baseline:
-            baseline_path = Path(args.baseline)
+        if baseline_path is not None:
             baseline_card = KernelComparisonScorecard.model_validate_json(
                 baseline_path.read_text(encoding="utf-8")
             )
@@ -457,8 +490,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         output_json=output_path,
     )
     print(format_scorecard_markdown(scorecard))
-    if args.baseline:
-        baseline_path = Path(args.baseline)
+    if baseline_path is not None:
         baseline_card = AgentScorecard.model_validate_json(
             baseline_path.read_text(encoding="utf-8")
         )

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -21,7 +22,12 @@ from cad.agent.tools import CadToolset
 from cad.cli import main as cli_main
 from cad.runtime.models import BuildReport, PickMap, SelectionContext
 from cad.server.app import create_app
-from evals.schema import AgentScorecard, KernelComparisonScorecard
+from evals.schema import (
+    AgentScorecard,
+    CaseEvalResult,
+    KernelBackendSummary,
+    KernelComparisonScorecard,
+)
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 FLANGE_GOLDEN = REPO_ROOT / "evals" / "cases" / "t1_pipe_flange" / "golden_model.py"
@@ -519,3 +525,283 @@ def build(p: PARAMS) -> Part:
         1000.0, rel=1e-4
     )
     assert model_path.is_file()
+
+
+def _make_zero_agent_baseline() -> AgentScorecard:
+    return AgentScorecard(
+        mode="agent",
+        kernel="occt",
+        model_name="baseline_zero",
+        timestamp="2026-12-29T00:00:00+00:00",
+        total_cases=1,
+        passed_cases=0,
+        pass_rate=0.0,
+        pass_at_1=0.0,
+        sweep_pass_rate=0.0,
+        mean_visual_score=0.0,
+        median_iterations=1.0,
+        total_tokens=0,
+        p50_ms=0.0,
+        p95_ms=0.0,
+        results=[
+            CaseEvalResult(
+                case_id="t1_l_bracket",
+                tier=1,
+                kernel="occt",
+                passed=False,
+                build_ok=False,
+                gates_passed=0,
+                gates_total=1,
+                error="baseline failure",
+            )
+        ],
+    )
+
+
+def _make_zero_kernel_baseline() -> KernelComparisonScorecard:
+    return KernelComparisonScorecard(
+        mode="kernel",
+        timestamp="2026-12-29T00:00:00+00:00",
+        kernels=["occt"],
+        summaries=[
+            KernelBackendSummary(
+                kernel="occt",
+                version="baseline",
+                available=True,
+                total_cases=1,
+                build_pass_count=0,
+                checks_pass_count=0,
+                valid_manifold_rate=0.0,
+                step_roundtrip_pass_rate=0.0,
+                mean_volume_drift_pct=None,
+                p50_ms=0.0,
+                p95_ms=0.0,
+            )
+        ],
+        per_case={
+            "t1_l_bracket": {
+                "occt": CaseEvalResult(
+                    case_id="t1_l_bracket",
+                    tier=1,
+                    kernel="occt",
+                    passed=False,
+                    build_ok=False,
+                    gates_passed=0,
+                    gates_total=1,
+                    error="baseline failure",
+                )
+            }
+        },
+    )
+
+
+def _make_collision_target(
+    source: Path, target_dir: Path, name: str, collision_kind: str
+) -> Path:
+    if collision_kind == "direct":
+        return source
+    dest = target_dir / name
+    if collision_kind == "symlink":
+        dest.symlink_to(source)
+        return dest
+    if collision_kind == "hardlink":
+        os.link(source, dest)
+        return dest
+    raise AssertionError(f"Unknown collision kind: {collision_kind}")
+
+
+@pytest.mark.parametrize("subcommand", ["render", "export-step"])
+@pytest.mark.parametrize("collision_kind", ["direct", "symlink", "hardlink"])
+def test_cli_render_and_export_step_reject_source_collisions(
+    tmp_path: Path, subcommand: str, collision_kind: str
+) -> None:
+    model_path = tmp_path / "model.py"
+    shutil.copyfile(FLANGE_GOLDEN, model_path)
+    original_bytes = model_path.read_bytes()
+
+    ext = ".png" if subcommand == "render" else ".step"
+    output_path = _make_collision_target(
+        model_path, tmp_path, f"out_{collision_kind}{ext}", collision_kind
+    )
+
+    proc = _run_cad(
+        subcommand,
+        str(model_path),
+        "--output",
+        str(output_path),
+        "--kernel",
+        "occt",
+    )
+    assert proc.returncode == 1
+    assert "collides" in proc.stderr.lower()
+    assert str(output_path) in proc.stderr
+    assert str(model_path) in proc.stderr
+    assert model_path.read_bytes() == original_bytes
+
+
+def test_cli_render_and_export_step_allow_distinct_outside_and_existing_outputs(
+    tmp_path: Path,
+) -> None:
+    model_dir = tmp_path / "models"
+    model_dir.mkdir()
+    model_path = model_dir / "model.py"
+    shutil.copyfile(FLANGE_GOLDEN, model_path)
+    original_bytes = model_path.read_bytes()
+
+    outside_dir = tmp_path / "outside_outputs"
+    outside_dir.mkdir()
+
+    # Existing unrelated regular file outside model directory for render
+    render_out = outside_dir / "existing_view.png"
+    render_out.write_bytes(b"placeholder")
+    render_proc = _run_cad(
+        "render",
+        str(model_path),
+        "--output",
+        str(render_out),
+        "--kernel",
+        "occt",
+    )
+    assert render_proc.returncode == 0, render_proc.stderr
+    assert Path(render_proc.stdout.strip()) == render_out.resolve()
+    with Image.open(render_out) as img:
+        assert img.format == "PNG"
+        assert img.width > 0 and img.height > 0
+        img.verify()
+
+    # New absolute file outside model directory for export-step
+    step_out = outside_dir / "nested" / "flange.step"
+    step_proc = _run_cad(
+        "export-step",
+        str(model_path),
+        "--output",
+        str(step_out),
+        "--kernel",
+        "occt",
+    )
+    assert step_proc.returncode == 0, step_proc.stderr
+    export_data = json.loads(step_proc.stdout)
+    assert export_data["ok"] is True
+    assert Path(export_data["output_path"]) == step_out.resolve()
+    assert step_out.read_bytes().startswith(b"ISO-10303-21")
+    assert model_path.read_bytes() == original_bytes
+
+
+@pytest.mark.parametrize("mode", ["agent", "kernel"])
+@pytest.mark.parametrize("collision_kind", ["direct", "symlink", "hardlink"])
+def test_cli_eval_rejects_baseline_output_collisions(
+    tmp_path: Path, mode: str, collision_kind: str
+) -> None:
+    baseline_path = tmp_path / f"{mode}_baseline.json"
+    baseline_card = (
+        _make_zero_agent_baseline()
+        if mode == "agent"
+        else _make_zero_kernel_baseline()
+    )
+    baseline_path.write_text(
+        baseline_card.model_dump_json(indent=2), encoding="utf-8"
+    )
+    original_bytes = baseline_path.read_bytes()
+
+    output_path = _make_collision_target(
+        baseline_path, tmp_path, f"{mode}_{collision_kind}.json", collision_kind
+    )
+
+    if mode == "agent":
+        proc = _run_cad(
+            "eval",
+            "--mode",
+            "agent",
+            "--oracle",
+            "--cases",
+            "t1_l_bracket",
+            "--baseline",
+            str(baseline_path),
+            "--output",
+            str(output_path),
+        )
+    else:
+        proc = _run_cad(
+            "eval",
+            "--mode",
+            "kernel",
+            "--kernels",
+            "occt",
+            "--cases",
+            "t1_l_bracket",
+            "--baseline",
+            str(baseline_path),
+            "--output",
+            str(output_path),
+        )
+
+    assert proc.returncode == 1
+    assert "collides" in proc.stderr.lower()
+    assert str(output_path) in proc.stderr
+    assert str(baseline_path) in proc.stderr
+    assert baseline_path.read_bytes() == original_bytes
+
+
+def test_cli_eval_baseline_diff_with_separate_output(tmp_path: Path) -> None:
+    # 1. Agent mode: 0% baseline vs 100% current written to a separate output file
+    agent_baseline = tmp_path / "agent_baseline.json"
+    agent_baseline.write_text(
+        _make_zero_agent_baseline().model_dump_json(indent=2), encoding="utf-8"
+    )
+    agent_baseline_bytes = agent_baseline.read_bytes()
+    agent_output = tmp_path / "agent_current.json"
+
+    agent_proc = _run_cad(
+        "eval",
+        "--mode",
+        "agent",
+        "--oracle",
+        "--cases",
+        "t1_l_bracket",
+        "--baseline",
+        str(agent_baseline),
+        "--output",
+        str(agent_output),
+    )
+    assert agent_proc.returncode == 0, agent_proc.stderr
+    assert agent_baseline.read_bytes() == agent_baseline_bytes
+    assert agent_output.is_file()
+    agent_card = AgentScorecard.model_validate_json(
+        agent_output.read_text(encoding="utf-8")
+    )
+    assert agent_card.pass_rate == pytest.approx(1.0)
+    assert "## Regression Diff vs Baseline" in agent_proc.stdout
+    assert "Baseline Pass Rate:** 0.0%" in agent_proc.stdout
+    assert "Current Pass Rate:** 100.0%" in agent_proc.stdout
+    assert "Delta:** +100.0%" in agent_proc.stdout
+
+    # 2. Kernel mode: 0/1 baseline vs 1/1 current written to an existing unrelated file
+    kernel_baseline = tmp_path / "kernel_baseline.json"
+    kernel_baseline.write_text(
+        _make_zero_kernel_baseline().model_dump_json(indent=2), encoding="utf-8"
+    )
+    kernel_baseline_bytes = kernel_baseline.read_bytes()
+    kernel_output = tmp_path / "kernel_current.json"
+    kernel_output.write_text("{}", encoding="utf-8")
+
+    kernel_proc = _run_cad(
+        "eval",
+        "--mode",
+        "kernel",
+        "--kernels",
+        "occt",
+        "--cases",
+        "t1_l_bracket",
+        "--baseline",
+        str(kernel_baseline),
+        "--output",
+        str(kernel_output),
+    )
+    assert kernel_proc.returncode == 0, kernel_proc.stderr
+    assert kernel_baseline.read_bytes() == kernel_baseline_bytes
+    kernel_card = KernelComparisonScorecard.model_validate_json(
+        kernel_output.read_text(encoding="utf-8")
+    )
+    assert kernel_card.summaries[0].checks_pass_count == 1
+    assert "## Kernel Regression Diff vs Baseline" in kernel_proc.stdout
+    assert "| `occt` | 0/1 | 1/1 | +1 |" in kernel_proc.stdout
