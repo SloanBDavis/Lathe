@@ -164,13 +164,71 @@ def _stmt_expr_nodes(stmt: ast.stmt) -> list[ast.AST]:
     return []
 
 
+def _iter_same_scope_child_blocks(stmt: ast.stmt) -> list[list[ast.stmt]]:
+    """Return nested statement blocks that share the enclosing lexical scope."""
+    if isinstance(stmt, (ast.If, ast.While, ast.For, ast.AsyncFor)):
+        return [stmt.body, stmt.orelse]
+    if isinstance(stmt, (ast.With, ast.AsyncWith)):
+        return [stmt.body]
+    if isinstance(stmt, (ast.Try, ast.TryStar)):
+        return [
+            stmt.body,
+            *(handler.body for handler in stmt.handlers),
+            stmt.orelse,
+            stmt.finalbody,
+        ]
+    if isinstance(stmt, ast.Match):
+        return [case.body for case in stmt.cases]
+    return []
+
+
+def _scope_declares_global(stmts: list[ast.stmt], target_name: str) -> bool:
+    """Return True if target_name is explicitly declared global in this lexical scope."""
+    for stmt in stmts:
+        if isinstance(stmt, ast.Global) and target_name in stmt.names:
+            return True
+        for block in _iter_same_scope_child_blocks(stmt):
+            if _scope_declares_global(block, target_name):
+                return True
+    return False
+
+
+def _collect_nested_global_bindings(
+    stmts: list[ast.stmt],
+    target_name: str,
+) -> list[tuple[ast.stmt, bool]]:
+    """Collect bindings to target_name in nested scopes that declare it global."""
+    found: list[tuple[ast.stmt, bool]] = []
+    for stmt in stmts:
+        if isinstance(stmt, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+            if _scope_declares_global(stmt.body, target_name):
+                found.extend(
+                    _collect_scope_bindings(
+                        stmt.body,
+                        target_name,
+                        is_direct=False,
+                    )
+                )
+            found.extend(_collect_nested_global_bindings(stmt.body, target_name))
+        else:
+            for block in _iter_same_scope_child_blocks(stmt):
+                found.extend(_collect_nested_global_bindings(block, target_name))
+    return found
+
+
 def _collect_scope_bindings(
     stmts: list[ast.stmt],
     target_name: str,
     *,
     is_direct: bool = True,
+    include_nested_globals: bool = False,
 ) -> list[tuple[ast.stmt, bool]]:
-    """Collect statements binding or deleting target_name in one lexical scope."""
+    """Collect statements binding or deleting target_name in one lexical scope.
+
+    When ``include_nested_globals`` is True, also collect bindings to
+    ``target_name`` inside nested function, async function, or class bodies
+    where ``target_name`` is explicitly declared ``global`` in that same scope.
+    """
     found: list[tuple[ast.stmt, bool]] = []
     for stmt in stmts:
         if any(
@@ -258,6 +316,8 @@ def _collect_scope_bindings(
                 found.extend(
                     _collect_scope_bindings(case.body, target_name, is_direct=False)
                 )
+    if include_nested_globals:
+        found.extend(_collect_nested_global_bindings(stmts, target_name))
     return found
 
 
@@ -292,7 +352,9 @@ def _resolve_params_class(tree: ast.Module) -> tuple[ast.ClassDef, set[str]]:
         if name in seen:
             raise ValueError(f"Cyclic PARAMS alias involving {name!r}")
         seen.add(name)
-        bindings = _collect_scope_bindings(tree.body, name)
+        bindings = _collect_scope_bindings(
+            tree.body, name, include_nested_globals=True
+        )
         if not bindings:
             raise ValueError(
                 f"Could not resolve active PARAMS declaration: {name!r} not found"

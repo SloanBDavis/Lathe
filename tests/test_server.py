@@ -914,3 +914,135 @@ def module_helper():
     assert "    width = Param(15.0)\n" in updated
     assert "helper_lambda = lambda: (width := 999.0)" in updated
     assert "(PARAMS := object)" in updated
+
+
+def test_commit_params_rejects_nested_global_rebinding_and_preserves_locals(
+    tmp_path: Path,
+) -> None:
+    repro_block = """\
+class Other(Params):
+    width = Param(12.0)
+    depth = Param(20.0)
+    height = Param(5)
+
+def activate():
+    global PARAMS
+    (PARAMS := Other)
+
+activate()
+
+"""
+    assert "def build(p):" in BOX_MODEL
+    rebound_source = BOX_MODEL.replace("def build(p):", f"{repro_block}def build(p):", 1)
+    model_path = tmp_path / "model.py"
+    model_path.write_text(rebound_source, encoding="utf-8")
+    original_bytes = model_path.read_bytes()
+
+    app = create_app(model_path, kernel="occt", enable_watcher=False)
+    with TestClient(app) as client:
+        initial_state = client.get("/api/state").json()
+        assert initial_state["report"]["ok"] is True
+        assert initial_state["report"]["bodies"][0]["volume"] == pytest.approx(
+            1200.0, rel=1e-4
+        )
+
+        preview_resp = client.post("/api/params", json={"params": {"width": 15.0}})
+        assert preview_resp.status_code == 200
+        preview_report = preview_resp.json()
+        assert preview_report["ok"] is True
+        assert preview_report["bodies"][0]["volume"] == pytest.approx(
+            1500.0, rel=1e-4
+        )
+        assert client.get("/api/state").json()["dirty_params"] is True
+
+        commit_resp = client.post("/api/params/commit", json={})
+        assert commit_resp.status_code == 400
+        assert model_path.read_bytes() == original_bytes
+        assert app.state.server.params_override == {"width": 15.0}
+        state_after = client.get("/api/state").json()
+        assert state_after["dirty_params"] is True
+        assert state_after["report"]["bodies"][0]["volume"] == pytest.approx(
+            1500.0, rel=1e-4
+        )
+
+    # Explicitly global alias rebound in a nested class body must be rejected
+    class_global_alias_source = """\
+from cad.dsl import Param, Params
+
+
+class Active(Params):
+    width = Param(10.0)
+
+
+class Other(Params):
+    width = Param(12.0)
+
+
+PARAMS = Active
+
+
+class RebindInClass:
+    global Active
+    (Active := Other)
+"""
+    with pytest.raises(ValueError, match="Ambiguous PARAMS"):
+        commit_params_to_source(class_global_alias_source, {"width": 15.0})
+
+    # Explicitly global PARAMS rebound in an async function body must be rejected
+    async_global_params_source = """\
+from cad.dsl import Param, Params
+
+
+class PARAMS(Params):
+    width = Param(10.0)
+
+
+class Other(Params):
+    width = Param(12.0)
+
+
+async def activate():
+    if True:
+        global PARAMS
+    (PARAMS := Other)
+"""
+    with pytest.raises(ValueError, match="Ambiguous PARAMS"):
+        commit_params_to_source(async_global_params_source, {"width": 15.0})
+
+    # Global declaration in outer scope must not flag local-only bindings in nested scopes
+    local_only_source = """\
+from cad.dsl import Param, Params
+
+
+class Other(Params):
+    width = Param(12.0)
+
+
+class PARAMS(Params):
+    width = Param(10.0)
+    helper_lambda = lambda: (PARAMS := Other)
+
+
+def outer():
+    global PARAMS
+    fn = lambda: (PARAMS := Other)
+
+    def inner():
+        (PARAMS := Other)
+        return PARAMS
+
+    async def async_inner():
+        (PARAMS := Other)
+        return PARAMS
+
+    class InnerClass:
+        (PARAMS := Other)
+
+    return fn, inner, async_inner, InnerClass
+"""
+    updated = commit_params_to_source(local_only_source, {"width": 15.0})
+    assert "class PARAMS(Params):\n    width = Param(15.0)\n" in updated
+    assert "class Other(Params):\n    width = Param(12.0)\n" in updated
+    assert "fn = lambda: (PARAMS := Other)" in updated
+    assert "    def inner():\n        (PARAMS := Other)" in updated
+    assert "    class InnerClass:\n        (PARAMS := Other)" in updated
