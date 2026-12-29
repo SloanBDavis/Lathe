@@ -94,6 +94,16 @@ def _world(points, plane):
     return points @ _frame(plane)[:, :2].T + plane.origin
 
 
+def _ccw(points):
+    x, y = points.T
+    return points[::-1] if x @ np.roll(y, -1) < y @ np.roll(x, -1) else points
+
+
+def _loop_normal(points):
+    centered = points - points.mean(axis=0)
+    return np.cross(centered, np.roll(centered, -1, axis=0)).sum(axis=0)
+
+
 def _sample(curve):
     if isinstance(curve, Line2D):
         return np.array([curve.start, curve.end], float)
@@ -257,9 +267,7 @@ class ManifoldKernel:
         if closed:
             if len(p) < 3:
                 raise ValueError("Degenerate loop")
-            x, y = p.T
-            if x @ np.roll(y, -1) < y @ np.roll(x, -1):
-                p = p[::-1]
+            p = _ccw(p)
         key = WireId(next(self._ids))
         self._wires[key] = p, plane, closed
         return key
@@ -279,7 +287,7 @@ class ManifoldKernel:
             local = (_world(loop, base) - plane.origin) @ _frame(plane)[:, :3]
             if np.abs(local[:, 2]).max() > 1e-7:
                 raise ValueError("Noncoplanar hole")
-            section -= CrossSection(local[:, :2])
+            section -= CrossSection([_ccw(local[:, :2])])
         if section.is_empty():
             raise ValueError("Empty profile")
         key = FaceId(next(self._ids))
@@ -339,8 +347,12 @@ class ManifoldKernel:
             x = -x
         basis = np.column_stack((x, z))
         reverse = np.linalg.det(_frame(plane)[:, :2].T @ basis) < 0
-        radial = CrossSection([(p[::-1] if reverse else p) @ basis for p in loops])
-        body = Manifold.revolve(radial, 64, math.degrees(angle_rad))
+        radial = [(p[::-1] if reverse else p) @ basis for p in loops]
+        for contour in radial:
+            if contour[:, 0].min() < -1e-7:
+                raise ValueError("Profile must not cross the revolve axis")
+            contour[:, 0] = np.maximum(contour[:, 0], 0)
+        body = Manifold.revolve(CrossSection(radial), 64, math.degrees(angle_rad))
         return self._store(
             body.transform(np.column_stack((x, np.cross(z, x), z, axis_origin)))
         )
@@ -363,19 +375,24 @@ class ManifoldKernel:
         previous = []
         for loops, plane in sections:
             sampled = [_resample(p, n) for p, n in zip(loops, sizes)]
-            # Align contour seams to avoid twisting between different profile types.
+            world = [_world(p, plane) for p in sampled]
             if layers:
-                for i, p in enumerate(sampled):
-                    q = previous[i]
-                    delta = p - p.mean(axis=0)
-                    start = np.argmin(
-                        np.linalg.norm(delta - (q[0] - q.mean(axis=0)), axis=1)
-                    )
-                    sampled[i] = np.roll(p, -start, axis=0)
+                for i, (cur, prev) in enumerate(zip(world, previous)):
+                    if _loop_normal(cur) @ _loop_normal(prev) < 0:
+                        cur = cur[::-1]
+                        # Reflect the cap frame to preserve its local winding.
+                        sampled[i] = sampled[i][::-1] * (1, -1)
+                    costs = [
+                        ((np.roll(cur, -s, axis=0) - prev) ** 2).sum()
+                        for s in range(len(cur))
+                    ]
+                    start = np.argmin(costs)
+                    world[i] = np.roll(cur, -start, axis=0)
+                    sampled[i] = np.roll(sampled[i], -start, axis=0)
             else:
                 bottom = sampled
-            layers.append(_world(np.vstack(sampled), plane))
-            previous = sampled
+            layers.append(np.vstack(world))
+            previous = world
         return self._store(_stitch(layers, bottom, sampled))
 
     @_operation
@@ -728,13 +745,20 @@ class ManifoldKernel:
         if not faces or abs(pull @ neutral) < 1e-9 or abs(angle_rad) >= math.pi / 2:
             raise ValueError("Invalid draft faces, angle or pull direction")
         heights = (mesh.vertices - neutral_plane.origin) @ neutral / (pull @ neutral)
+        incident = defaultdict(list)
         for key in set(faces):
             indices, _, face = self._region(shape, key)
             if face.geom_type != "plane":
                 raise ValueError("Draft requires planar side faces")
             n = np.array(face.normal_or_axis)
             outward = _unit(n - pull * (n @ pull))
-            points[indices] += heights[indices, None] * math.tan(angle_rad) * outward
+            for index in indices:
+                incident[index].append(outward)
+        offsets = heights * math.tan(angle_rad)
+        for index, normals in incident.items():
+            # Intersect the offset planes while keeping the pull coordinate fixed.
+            rhs = [offsets[index]] * len(normals) + [0.0]
+            points[index] += np.linalg.lstsq([*normals, pull], rhs, rcond=None)[0]
         return self._store(_body(points, mesh.faces))
 
     @_operation
@@ -802,13 +826,13 @@ def _canonical(axis):
     return axis if axis[np.argmax(abs(axis))] >= 0 else -axis
 
 
-def _radius(points):
+def _radius(points, rel_tol=1e-5):
     """Least-squares circumradius, rejecting noncircular / nonspherical samples."""
     delta = points - points.mean(axis=0)
     squared = (delta * delta).sum(axis=1)
     center = np.linalg.lstsq(2 * delta, squared - squared.mean(), rcond=None)[0]
     radii = np.linalg.norm(delta - center, axis=1)
-    if np.ptp(radii) < max(1e-7, radii.mean() * 1e-5):
+    if np.ptp(radii) < max(1e-7, radii.mean() * rel_tol):
         return float(radii.mean())
 
 
@@ -820,7 +844,9 @@ def _surface(p, normals):
         axis = _canonical(axes[-1])
         if abs(axis @ normals[0]) > 1e-6:
             return "cone", axis, None
-        radius = _radius(p @ axes[:2].T)
+        # Boolean cuts add vertices along chords. Allow twice the 64-gon
+        # sagitta to account for drift in the fitted center on partial arcs.
+        radius = _radius(p @ axes[:2].T, rel_tol=2 * (1 - math.cos(math.pi / 64)))
         if radius:
             return "cylinder", axis, radius
     if len(p) > 4 and (radius := _radius(p)):

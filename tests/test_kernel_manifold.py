@@ -54,6 +54,53 @@ assert "OCP" not in sys.modules
     )
 
 
+def _polygon(k, points, plane):
+    edges = [Line2D(a, b) for a, b in zip(points, points[1:] + points[:1])]
+    return k.make_wire(edges, plane)
+
+
+def test_opposite_normal_hole(k):
+    outer = _polygon(k, [(0, 0), (10, 0), (10, 10), (0, 10)], Plane.xy())
+    flipped = Plane((0, 0, 0), (0, 0, -1), (1, 0, 0))
+    hole = k.make_wire([Circle2D((5, -5), 2)], flipped)
+    plate = k.extrude(k.make_face(outer, [hole]), 5)
+    assert k.validate(plate).valid
+    assert k.mass_properties(plate).volume == pytest.approx(
+        5 * (100 - 4 * math.pi), abs=0.2
+    )
+
+
+@pytest.mark.parametrize("left", [0, -5e-8])
+def test_revolve_touching_axis(k, left):
+    wire = _polygon(k, [(left, 0), (5, 0), (5, 6), (left, 6)], Plane.xz())
+    shape = k.revolve(k.make_face(wire), (0, 0, 0), (0, 0, 1), math.tau)
+    assert k.validate(shape).valid
+    assert k.mass_properties(shape).volume == pytest.approx(150 * math.pi, rel=0.002)
+
+
+def test_revolve_crossing_axis(k):
+    wire = _polygon(k, [(-2, 0), (5, 0), (5, 6), (-2, 6)], Plane.xz())
+    with pytest.raises(
+        KernelError, match="Profile must not cross the revolve axis"
+    ) as exc:
+        k.revolve(k.make_face(wire), (0, 0, 0), (0, 0, 1), math.tau)
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "revolve")
+
+
+@pytest.mark.parametrize(
+    "top",
+    [
+        Plane((0, 0, 10), (0, 0, 1), (0, 1, 0)),
+        Plane((0, 0, 10), (0, 0, -1), (1, 0, 0)),
+    ],
+)
+def test_loft_world_alignment(k, top):
+    square = [(-2, -2), (2, -2), (2, 2), (-2, 2)]
+    shape = k.loft([_polygon(k, square, Plane.xy()), _polygon(k, square, top)])
+    assert k.validate(shape).valid
+    assert k.mass_properties(shape).volume == pytest.approx(160)
+
+
 def test_loft(k):
     base = k.make_wire([Circle2D((0, 0), 4)], Plane.xy())
     top = k.make_face(k.make_wire([Circle2D((0, 0), 2)], Plane.xy(6)))
@@ -106,6 +153,56 @@ def test_modifiers(k):
     with pytest.raises(KernelError, match="FILLET_FAILED"):
         k.chamfer(shape, [edge.id], -1)
     assert k.mass_properties(shape).volume == pytest.approx(480)
+
+
+@pytest.mark.parametrize("n", [6, 3])
+def test_draft_regular_prism(k, n):
+    angles = [i * math.tau / n for i in range(n)]
+    points = [(10 * math.cos(t), 10 * math.sin(t)) for t in angles]
+    prism = k.extrude(k.make_face(_polygon(k, points, Plane.xy())), 10)
+    sides = [f.id for f in k.entities(prism, "face") if abs(f.normal_or_axis[2]) < 0.5]
+    angle = math.atan(0.1)
+    shape = k.draft(prism, sides, (0, 0, 1), angle, Plane.xy())
+    assert k.validate(shape).valid
+    faces = k.entities(shape, "face")
+    assert len(faces) == n + 2
+    assert all(f.geom_type == "plane" for f in faces)
+    slopes = [f.normal_or_axis[2] for f in faces if abs(f.normal_or_axis[2]) < 0.5]
+    assert slopes == pytest.approx([-math.sin(angle)] * n)
+    apothem = 10 * math.cos(math.pi / n)
+    base, top = [n * a**2 * math.tan(math.pi / n) for a in (apothem, apothem + 1)]
+    expected = 10 / 3 * (base + top + math.sqrt(base * top))
+    assert k.mass_properties(shape).volume == pytest.approx(expected)
+
+
+def test_boolean_cylinder_radii(k):
+    def radii(shape):
+        return sorted(
+            f.radius for f in k.entities(shape, "face") if f.geom_type == "cylinder"
+        )
+
+    shaft = k.make_cylinder(5, 20, Plane.xy())
+    slot = k.make_box(10, 2, 20, Plane((2, -1, 0), (0, 0, 1), (1, 0, 0)))
+    assert radii(k.boolean("cut", shaft, [slot])) == pytest.approx([5], abs=0.02)
+
+    boss = k.make_cylinder(5, 20, Plane((6, 0, 0), (0, 0, 1), (1, 0, 0)))
+    assert radii(k.boolean("union", shaft, [boss])) == pytest.approx([5, 5], abs=0.02)
+
+    bore = k.make_cylinder(2, 20, Plane((-10, 0, 10), (1, 0, 0), (0, 1, 0)))
+    assert radii(k.boolean("cut", shaft, [bore])) == pytest.approx([2, 5], abs=0.02)
+
+
+def test_extruded_ellipse_is_not_cylindrical(k):
+    angles = [i * math.tau / 32 for i in range(32)]
+    ellipse = Spline2D(
+        [(5 * math.cos(t), 4 * math.sin(t)) for t in angles], closed=True
+    )
+    shape = k.extrude(k.make_face(k.make_wire([ellipse], Plane.xy())), 10)
+    assert sorted(f.geom_type for f in k.entities(shape, "face")) == [
+        "nurbs",
+        "plane",
+        "plane",
+    ]
 
 
 def test_pick_ranges(k):
