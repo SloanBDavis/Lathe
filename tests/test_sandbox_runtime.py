@@ -325,6 +325,96 @@ def test_run_sweep_preserves_cached_contact_sheet(tmp_path):
     assert len((tmp_path / "runs.log").read_text().splitlines()) == runs_after_sweep
 
 
+def test_sweep_preserves_complete_rendered_entry(tmp_path):
+    height_file = tmp_path / "height.txt"
+    height_file.write_text("3", encoding="utf-8")
+    path = model(
+        tmp_path,
+        """
+        from pathlib import Path
+        from cad.dsl import Param, Params, Part
+        with Path("runs.log").open("a", encoding="utf-8") as f:
+            f.write("run\\n")
+        class PARAMS(Params):
+            width = Param(10, min=5, max=15)
+        def build(p):
+            height = float(Path("height.txt").read_text(encoding="utf-8"))
+            return Part.box(p.width, 4, height).named("plate")
+        """,
+    )
+    r1 = build_model(path, BuildOptions(render_views=True))
+    assert r1.ok and r1.stage_reached == 3, r1.errors
+    assert r1.bodies[0].volume == pytest.approx(120)
+
+    entry = tmp_path / ".cad-cache" / r1.content_hash
+    cached_files = {
+        "glb": entry / "model.glb",
+        "pick_map": entry / "pick_map.json",
+        "build_report": entry / "build_report.json",
+        "contact_sheet": entry / "views/contact_sheet.png",
+    }
+    snapshot = {
+        name: file_path.read_bytes() for name, file_path in cached_files.items()
+    }
+
+    height_file.write_text("6", encoding="utf-8")
+
+    sweep = run_sweep(path)
+    assert sweep.ran and sweep.passed
+    assert [s.total_volume for s in sweep.samples] == [
+        pytest.approx(120),
+        pytest.approx(360),
+    ]
+    assert {
+        name: file_path.read_bytes() for name, file_path in cached_files.items()
+    } == snapshot
+
+    direct = build_model(path, BuildOptions(run_sweep=True, render_views=False))
+    assert direct.ok and direct.bodies[0].volume == pytest.approx(240)
+    assert direct.sweep is not None and direct.sweep.ran and direct.sweep.passed
+    assert [s.total_volume for s in direct.sweep.samples] == [
+        pytest.approx(120),
+        pytest.approx(360),
+    ]
+    assert direct.artifacts == {}
+    assert {
+        name: file_path.read_bytes() for name, file_path in cached_files.items()
+    } == snapshot
+
+    runs_before_hit = len(
+        (tmp_path / "runs.log").read_text(encoding="utf-8").splitlines()
+    )
+    r2 = build_model(path, BuildOptions(render_views=True))
+    assert r2 == r1
+    assert r2.bodies[0].volume == pytest.approx(120)
+    assert (
+        len((tmp_path / "runs.log").read_text(encoding="utf-8").splitlines())
+        == runs_before_hit
+    )
+    assert {
+        name: file_path.read_bytes() for name, file_path in cached_files.items()
+    } == snapshot
+
+    empty_cache = tmp_path / "empty-cache"
+    published = build_model(
+        path,
+        BuildOptions(run_sweep=True, render_views=False, cache_root=empty_cache),
+    )
+    assert published.ok and published.bodies[0].volume == pytest.approx(240)
+    assert (
+        published.sweep is not None and published.sweep.ran and published.sweep.passed
+    )
+    assert [s.total_volume for s in published.sweep.samples] == [
+        pytest.approx(120),
+        pytest.approx(360),
+    ]
+    assert set(published.artifacts) == {"glb", "pick_map", "build_report"}
+    assert all(Path(artifact).is_file() for artifact in published.artifacts.values())
+    assert BuildReport.model_validate_json(
+        Path(published.artifacts["build_report"]).read_bytes()
+    ).bodies[0].volume == pytest.approx(240)
+
+
 def test_stage1_empty_void_body_clean_error(tmp_path):
     path = model(
         tmp_path,

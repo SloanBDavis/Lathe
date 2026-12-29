@@ -164,6 +164,27 @@ def _run_sweep_samples(
     )
 
 
+def _valid_cached_report(
+    cache: CacheManager,
+    key: str,
+    model_path: Path,
+    required_artifacts: Sequence[str],
+) -> BuildReport | None:
+    cached = cache.load_report(key)
+    if (
+        cached is not None
+        and cached.ok
+        and cached.content_hash == key
+        and cached.model_path == str(model_path)
+        and all(
+            k in cached.artifacts and Path(cached.artifacts[k]).is_file()
+            for k in required_artifacts
+        )
+    ):
+        return cached
+    return None
+
+
 def build_model(
     model_path: str | Path, options: BuildOptions | None = None
 ) -> BuildReport:
@@ -189,20 +210,13 @@ def build_model(
     cache = CacheManager((opts.cache_root or path.parent / ".cad-cache").resolve())
     entry = cache.entry_dir(key)
     if opts.use_cache and not opts.run_sweep and cache.has_valid_build(key):
-        cached = cache.load_report(key)
-        required = {"glb", "pick_map"} | (
-            {"contact_sheet"} if opts.render_views else set()
+        required = (
+            ("glb", "pick_map", "contact_sheet")
+            if opts.render_views
+            else ("glb", "pick_map")
         )
-        if (
-            cached
-            and cached.ok
-            and cached.content_hash == key
-            and cached.model_path == str(path)
-            and all(
-                k in cached.artifacts and Path(cached.artifacts[k]).is_file()
-                for k in required
-            )
-        ):
+        cached = _valid_cached_report(cache, key, path, required)
+        if cached is not None:
             return cached
 
     with TemporaryDirectory(dir=entry) as tmp:
@@ -237,25 +251,24 @@ def build_model(
                             "contact_sheet"
                         ]
                     report.stage_reached = 3
-        # Publish only complete files, with the report last.
-        for name, relative in report.artifacts.items():
-            dest = entry / relative
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            (Path(tmp) / relative).replace(dest)
-            report.artifacts[name] = str(dest)
         report.build_time_ms = (time.monotonic() - start) * 1000
-        existing = cache.load_report(key) if not opts.render_views else None
         preserve_rendered = (
-            existing is not None
-            and existing.ok
-            and existing.content_hash == key
-            and existing.model_path == str(path)
-            and all(
-                k in existing.artifacts and Path(existing.artifacts[k]).is_file()
-                for k in ("glb", "pick_map", "contact_sheet")
+            not opts.render_views
+            and _valid_cached_report(
+                cache, key, path, ("glb", "pick_map", "contact_sheet")
             )
+            is not None
         )
-        if not preserve_rendered:
+        if preserve_rendered:
+            # Leave all four cached files untouched so the rendered entry stays consistent.
+            report.artifacts.clear()
+        else:
+            # Publish only complete files, with the report last.
+            for name, relative in report.artifacts.items():
+                dest = entry / relative
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                (Path(tmp) / relative).replace(dest)
+                report.artifacts[name] = str(dest)
             report.artifacts["build_report"] = str(entry / "build_report.json")
             pending = Path(tmp) / "build_report.json"
             pending.write_text(report.model_dump_json(), encoding="utf-8")

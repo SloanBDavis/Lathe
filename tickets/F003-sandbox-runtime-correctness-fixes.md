@@ -138,7 +138,7 @@ def build(p):
 
     # 3. run_sweep() does not clobber cached contact_sheet build_report.json
     cached = td / 'cached.py'
-    cached.write_text('''
+    cached.write_text(r'''
 from pathlib import Path
 from cad.dsl import Param, Params, Part
 with Path('runs.log').open('a') as f: f.write('run\\n')
