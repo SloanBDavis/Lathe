@@ -384,6 +384,33 @@ def _cmd_export_step(args: argparse.Namespace) -> int:
     return 0 if result.get("ok") else 1
 
 
+def _cmd_export(args: argparse.Namespace) -> int:
+    model_raw = Path(args.model)
+    output_raw = Path(args.output)
+    _check_output_path(model_raw, output_raw)
+
+    from cad.runtime.sandbox import BuildOptions, export_model
+
+    options = BuildOptions(
+        kernel=args.kernel,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout if args.timeout is not None else BuildOptions.timeout_s,
+    )
+    result = export_model(
+        model_raw.resolve(),
+        output_raw.resolve(),
+        fmt=args.format,
+        schema=args.schema,
+        ascii_mode=args.ascii,
+        linear_deflection=args.linear_deflection,
+        angular_deflection=args.angular_deflection,
+        relative=args.relative,
+        options=options,
+    )
+    print(json.dumps(result, indent=2))
+    return 0 if result.get("ok") else 1
+
+
 def _cmd_export_drawing(args: argparse.Namespace) -> int:
     model_raw = Path(args.model)
     output_raw = Path(args.output)
@@ -802,6 +829,56 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_export.set_defaults(func=_cmd_export_step)
 
+    # 5a. cad export (unified multi-format)
+    p_export_multi = subparsers.add_parser(
+        "export",
+        help="Export model to STEP, IGES, BREP, STL, OBJ, GLB, or glTF.",
+    )
+    p_export_multi.add_argument("model", help="Path to model.py script.")
+    p_export_multi.add_argument(
+        "--output", required=True, help="Output CAD or mesh file path."
+    )
+    p_export_multi.add_argument(
+        "--format",
+        choices=("auto", "step", "iges", "brep", "stl", "obj", "glb", "gltf"),
+        default="auto",
+        help="Output format (auto infers from extension). Default: auto.",
+    )
+    p_export_multi.add_argument(
+        "--schema",
+        choices=("AP242DIS", "AP214CD", "AP203"),
+        default="AP242DIS",
+        help="STEP application protocol schema. Default: AP242DIS.",
+    )
+    p_export_multi.add_argument(
+        "--ascii",
+        action="store_true",
+        help="Write ASCII STL instead of binary STL.",
+    )
+    p_export_multi.add_argument(
+        "--linear-deflection",
+        type=float,
+        default=None,
+        help="Linear tessellation deflection in mm (or relative factor with --relative).",
+    )
+    p_export_multi.add_argument(
+        "--angular-deflection",
+        type=float,
+        default=None,
+        help="Angular tessellation deflection in radians.",
+    )
+    p_export_multi.add_argument(
+        "--relative",
+        action="store_true",
+        help="Interpret linear deflection relative to edge size.",
+    )
+    p_export_multi.add_argument(
+        "--kernel",
+        default="occt",
+        help="Kernel backend name. Default: occt.",
+    )
+    p_export_multi.set_defaults(func=_cmd_export)
+
     # 5b. cad export-drawing
     p_export_drawing = subparsers.add_parser(
         "export-drawing",
@@ -859,6 +936,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_measure,
         p_render,
         p_export,
+        p_export_multi,
         p_export_drawing,
         p_bom,
     ):

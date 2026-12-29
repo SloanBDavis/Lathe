@@ -24,16 +24,19 @@ from cad.kernel.protocol import (
     Kernel,
     MassProperties,
     Mat4,
+    MeshOptions,
     OffsetJoin,
     Plane,
     PointClassification,
     PrincipalInertia,
     SectionResult,
     ShapeId,
+    StepSchema,
     SurfaceEval,
     ValidationResult,
     Vec3,
     WireId,
+    mat4_identity,
     mat4_rotate_axis,
     mat4_translate,
 )
@@ -112,6 +115,7 @@ class Part:
     color: Color | None = None
     allow_multi_solid: bool = False
     material: Material | None = None
+    mesh_options: MeshOptions | None = None
 
     @classmethod
     def _new(cls, op: str, shape: ShapeId) -> Part:
@@ -393,6 +397,21 @@ class Part:
             name: cls._new("import_step", shape).named(name)
             for name, shape in _kernel().import_step(path).items()
         }
+
+    @classmethod
+    def import_iges(cls, path: str | Path) -> dict[str, Part]:
+        return {
+            name: cls._new("import_iges", shape).named(name)
+            for name, shape in _kernel().import_iges(str(path)).items()
+        }
+
+    @classmethod
+    def import_brep(cls, path: str | Path) -> Part:
+        return cls._new("import_brep", _kernel().import_brep(str(path)))
+
+    @classmethod
+    def import_stl(cls, path: str | Path) -> Part:
+        return cls._new("import_stl", _kernel().import_stl(str(path)))
 
     def _boolean(
         self,
@@ -897,6 +916,93 @@ class Part:
         """Return a copy with the material applied, preserving any existing color."""
         color = material.color if self.color is None else self.color
         return replace(self, material=material, color=color)
+
+    def with_mesh_quality(
+        self,
+        *,
+        linear_deflection: float = 0.05,
+        angular_deflection: float = 0.25,
+        relative: bool = False,
+        in_parallel: bool = True,
+        min_size: float | None = None,
+        interior_deflection: float | None = None,
+        control_surface_deflection: bool = True,
+        force_face_deflection: bool = False,
+        options: MeshOptions | None = None,
+    ) -> Part:
+        """Attach per-part adaptive tessellation options."""
+        opts = (
+            options
+            if options is not None
+            else MeshOptions(
+                linear_deflection=linear_deflection,
+                angular_deflection=angular_deflection,
+                relative=relative,
+                in_parallel=in_parallel,
+                min_size=min_size,
+                interior_deflection=interior_deflection,
+                control_surface_deflection=control_surface_deflection,
+                force_face_deflection=force_face_deflection,
+            )
+        )
+        for field_name, value in (
+            ("linear_deflection", opts.linear_deflection),
+            ("angular_deflection", opts.angular_deflection),
+            ("min_size", opts.min_size),
+            ("interior_deflection", opts.interior_deflection),
+        ):
+            if value is None:
+                continue
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not isfinite(value)
+                or value <= 0.0
+            ):
+                raise ValueError(f"Expected finite positive float for {field_name}")
+        return replace(self, mesh_options=opts)
+
+    def export_step(
+        self, path: str | Path, *, schema: StepSchema = "AP242DIS"
+    ) -> None:
+        part_name = self.name or "part"
+        colors = {part_name: self.color} if self.color is not None else None
+        materials = (
+            {part_name: (self.material.name, float(self.material.density_g_cm3))}
+            if self.material is not None
+            else None
+        )
+        _kernel().export_step(
+            {part_name: (self.shape_id, mat4_identity())},
+            str(path),
+            colors=colors,
+            materials=materials,
+            schema=schema,
+        )
+
+    def export_iges(self, path: str | Path) -> None:
+        part_name = self.name or "part"
+        _kernel().export_iges(
+            {part_name: (self.shape_id, mat4_identity())}, str(path)
+        )
+
+    def export_brep(self, path: str | Path) -> None:
+        _kernel().export_brep(self.shape_id, str(path))
+
+    def export_stl(
+        self,
+        path: str | Path,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        part_name = self.name or "part"
+        _kernel().export_stl(
+            {part_name: (self.shape_id, mat4_identity())},
+            str(path),
+            ascii_mode=ascii_mode,
+            mesh_options=self.mesh_options if mesh_options is None else mesh_options,
+        )
 
     def mass_g(self, default_density_g_cm3: float = 1.0) -> float:
         """Mass in grams, using the fallback density only for unassigned parts."""

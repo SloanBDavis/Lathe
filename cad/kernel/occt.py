@@ -7,7 +7,6 @@ from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from functools import wraps
 from itertools import combinations
-from pathlib import Path
 from typing import Literal
 
 import numpy as np
@@ -26,8 +25,6 @@ from OCP.BRepBuilderAPI import (
 from OCP.BRepCheck import BRepCheck_Analyzer
 from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
-from OCP.BRepLib import BRepLib_ToolTriangulatedShape
-from OCP.BRepMesh import BRepMesh_IncrementalMesh
 from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeBox,
     BRepPrimAPI_MakeCone,
@@ -40,18 +37,9 @@ from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
-from OCP.collections import List_TopoDS_Shape, Sequence_TDF_Label
-from OCP.GCPnts import GCPnts_TangentialDeflection
+from OCP.collections import List_TopoDS_Shape
 from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
 from OCP.GProp import GProp_GProps
-from OCP.IFSelect import IFSelect_RetDone
-from OCP.Quantity import Quantity_Color, Quantity_TOC_sRGB
-from OCP.STEPCAFControl import STEPCAFControl_Reader, STEPCAFControl_Writer
-from OCP.STEPControl import STEPControl_Reader
-from OCP.TCollection import TCollection_ExtendedString
-from OCP.TDataStd import TDataStd_Name
-from OCP.TDF import TDF_Label
-from OCP.TDocStd import TDocStd_Document
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
@@ -62,15 +50,14 @@ from OCP.TopAbs import (
     TopAbs_WIRE,
 )
 from OCP.TopExp import TopExp, TopExp_Explorer
-from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
-from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
 from . import (
     _occt_bop,
     _occt_curves,
     _occt_features,
     _occt_hlr,
+    _occt_interop,
     _occt_queries,
     _occt_surfaces,
 )
@@ -88,18 +75,21 @@ from .protocol import (
     FillingContinuity,
     GlueMode,
     HlrProjection,
+    ImportedPartInfo,
     Interference,
     KernelCapabilities,
     KernelError,
     KernelErrorCode,
     MassProperties,
     Mat4,
+    MeshOptions,
     OffsetJoin,
     Plane,
     PointClassification,
     PrincipalInertia,
     SectionResult,
     ShapeId,
+    StepSchema,
     SurfaceEval,
     Tessellation,
     ValidationResult,
@@ -173,41 +163,6 @@ def _transform(matrix):
     tr = gp_Trsf()
     tr.SetValues(*matrix[:12])
     return tr
-
-
-def _parse_rgb(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
-    _require(
-        isinstance(rgb, (tuple, list)) and len(rgb) == 3,
-        "Expected RGB color as 3 finite floats in [0.0, 1.0]",
-    )
-    channels = []
-    for channel in rgb:
-        _require(
-            not isinstance(channel, bool)
-            and isinstance(channel, (int, float))
-            and math.isfinite(channel)
-            and 0.0 <= float(channel) <= 1.0,
-            "Color channels must be finite floats in [0.0, 1.0]",
-        )
-        channels.append(float(channel))
-    return channels[0], channels[1], channels[2]
-
-
-def _normalize_group_path(raw: str | None) -> str:
-    if raw is None or raw == "":
-        return ""
-    _require(isinstance(raw, str), "Group path must be a string")
-    return "/".join(seg.strip() for seg in raw.split("/") if seg.strip())
-
-
-def _prototype_shape(shape):
-    if shape.Location().IsIdentity():
-        return shape
-    return BRepBuilderAPI_Transform(
-        shape.Located(TopLoc_Location()),
-        shape.Location().Transformation(),
-        True,
-    ).Shape()
 
 
 def _subshapes(shape, kind):
@@ -359,6 +314,8 @@ class OcctKernel:
             fuzzy_booleans=True,
             defeaturing=True,
             hlr_projection=True,
+            iges_io=True,
+            brep_io=True,
         )
 
     def _register(self, arena, shape):
@@ -1267,59 +1224,15 @@ class OcctKernel:
         shape: ShapeId,
         linear_deflection: float = 0.05,
         angular_deflection: float = 0.25,
+        *,
+        options: MeshOptions | None = None,
     ) -> Tessellation:
-        _positive(linear_deflection, angular_deflection)
-        mesher = BRepMesh_IncrementalMesh(
-            self._shapes[shape], linear_deflection, False, angular_deflection
-        )
-        _require(mesher.IsDone(), "Meshing failed")
-        positions, normals, indices, lines = [], [], [], []
-        face_ranges, edge_ranges = [], []
-        faces, edges = [], []
-        for face in self._items(shape, "face"):
-            faces.append(self._descriptor(face, "face"))
-            loc = TopLoc_Location()
-            mesh = BRep_Tool.Triangulation_s(face, loc)
-            _require(
-                mesh is not None and mesh.NbTriangles(), "Missing face triangulation"
-            )
-            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, mesh)
-            tr = loc.Transformation()
-            reverse = face.Orientation() == TopAbs_REVERSED
-            offset = len(positions) - 1
-            for i in range(1, mesh.NbNodes() + 1):
-                positions.append(mesh.Node(i).Transformed(tr).Coord())
-                normal = mesh.Normal(i).Transformed(tr)
-                if reverse:
-                    normal.Reverse()
-                normals.append(normal.Coord())
-            face_ranges.append((len(indices), mesh.NbTriangles()))
-            for i in range(1, mesh.NbTriangles() + 1):
-                a, b, c = mesh.Triangle(i).Get()
-                if reverse:
-                    b, c = c, b
-                indices.append((a + offset, b + offset, c + offset))
-        for edge in self._items(shape, "edge"):
-            edges.append(self._descriptor(edge, "edge"))
-            poly = GCPnts_TangentialDeflection(
-                BRepAdaptor_Curve(edge), angular_deflection, linear_deflection
-            )
-            _require(poly.NbPoints() >= 2, "Missing edge polyline")
-            edge_ranges.append((len(lines) // 2, poly.NbPoints() - 1))
-            previous = poly.Value(1).Coord()
-            for i in range(2, poly.NbPoints() + 1):
-                current = poly.Value(i).Coord()
-                lines.extend((previous, current))
-                previous = current
-        return Tessellation(
-            np.asarray(positions, np.float32).reshape(-1, 3),
-            np.asarray(normals, np.float32).reshape(-1, 3),
-            np.asarray(indices, np.uint32).reshape(-1, 3),
-            np.asarray(lines, np.float32).reshape(-1, 3),
-            np.asarray(face_ranges, np.uint32).reshape(-1, 2),
-            np.asarray(edge_ranges, np.uint32).reshape(-1, 2),
-            tuple(faces),
-            tuple(edges),
+        return _occt_interop.tessellate(
+            self,
+            shape,
+            linear_deflection,
+            angular_deflection,
+            options=options,
         )
 
     @_operation("IO_ERROR")
@@ -1330,186 +1243,89 @@ class OcctKernel:
         *,
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
+        materials: Mapping[str, tuple[str, float]] | None = None,
+        schema: StepSchema = "AP242DIS",
     ) -> None:
-        _require(parts, "No STEP parts")
-        dest = Path(path)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        parsed_colors: dict[str, tuple[float, float, float]] = {}
-        if colors:
-            for name in parts:
-                if name in colors:
-                    parsed_colors[name] = _parse_rgb(colors[name])
-        group_paths = {
-            name: _normalize_group_path(groups.get(name) if groups else "")
-            for name in parts
-        }
-        has_groups = any(group_paths.values())
-
-        doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
-        shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-        color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
-
-        if len(parts) == 1 and not has_groups:
-            ((name, (handle, matrix)),) = parts.items()
-            placed = BRepBuilderAPI_Transform(
-                self._shapes[handle], _transform(matrix), True
-            ).Shape()
-            label = shape_tool.AddShape(placed, False)
-            TDataStd_Name.Set_s(label, TCollection_ExtendedString(name, True))
-            if name in parsed_colors:
-                r, g, b = parsed_colors[name]
-                color_tool.SetColor(
-                    label,
-                    Quantity_Color(r, g, b, Quantity_TOC_sRGB),
-                    XCAFDoc_ColorGen,
-                )
-        else:
-            root_asm = shape_tool.NewShape()
-            TDataStd_Name.Set_s(root_asm, TCollection_ExtendedString("assembly", True))
-            asm_labels: dict[str, TDF_Label] = {"": root_asm}
-
-            def ensure_group(group_path: str) -> TDF_Label:
-                if group_path in asm_labels:
-                    return asm_labels[group_path]
-                parent_path, _, leaf = group_path.rpartition("/")
-                parent_asm = ensure_group(parent_path)
-                child_asm = shape_tool.NewShape()
-                TDataStd_Name.Set_s(child_asm, TCollection_ExtendedString(leaf, True))
-                child_comp = shape_tool.AddComponent(
-                    parent_asm, child_asm, TopLoc_Location()
-                )
-                TDataStd_Name.Set_s(child_comp, TCollection_ExtendedString(leaf, True))
-                asm_labels[group_path] = child_asm
-                return child_asm
-
-            handle_counts: dict[ShapeId, int] = defaultdict(int)
-            handle_colors: dict[
-                ShapeId, list[tuple[float, float, float] | None]
-            ] = defaultdict(list)
-            for name, (handle, _) in parts.items():
-                handle_counts[handle] += 1
-                handle_colors[handle].append(parsed_colors.get(name))
-
-            proto_labels: dict[ShapeId, TDF_Label] = {}
-            for name, (handle, matrix) in parts.items():
-                if handle not in proto_labels:
-                    proto_label = shape_tool.AddShape(
-                        _prototype_shape(self._shapes[handle]), False
-                    )
-                    proto_name = (
-                        f"proto_{handle}" if handle_counts[handle] > 1 else name
-                    )
-                    TDataStd_Name.Set_s(
-                        proto_label, TCollection_ExtendedString(proto_name, True)
-                    )
-                    proto_labels[handle] = proto_label
-                    inst_colors = handle_colors[handle]
-                    if (
-                        inst_colors
-                        and inst_colors[0] is not None
-                        and all(c == inst_colors[0] for c in inst_colors)
-                    ):
-                        r, g, b = inst_colors[0]
-                        color_tool.SetColor(
-                            proto_label,
-                            Quantity_Color(r, g, b, Quantity_TOC_sRGB),
-                            XCAFDoc_ColorGen,
-                        )
-
-                parent_asm = ensure_group(group_paths[name])
-                loc = TopLoc_Location(_transform(matrix))
-                comp = shape_tool.AddComponent(parent_asm, proto_labels[handle], loc)
-                TDataStd_Name.Set_s(comp, TCollection_ExtendedString(name, True))
-                if name in parsed_colors:
-                    r, g, b = parsed_colors[name]
-                    color_tool.SetColor(
-                        comp,
-                        Quantity_Color(r, g, b, Quantity_TOC_sRGB),
-                        XCAFDoc_ColorGen,
-                    )
-
-            shape_tool.UpdateAssemblies()
-
-        writer = STEPCAFControl_Writer()
-        writer.SetNameMode(True)
-        writer.SetColorMode(True)
-        _require(writer.Transfer(doc), "STEP transfer failed")
-        _require(writer.Write(str(dest)) == IFSelect_RetDone, "STEP write failed")
-
-    @staticmethod
-    def _read_xcaf(path):
-        reader = STEPCAFControl_Reader()
-        reader.SetNameMode(True)
-        doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
-        _require(
-            reader.ReadFile(path) == IFSelect_RetDone and reader.Transfer(doc),
-            "STEP transfer failed",
+        _occt_interop.export_step(
+            self,
+            parts,
+            path,
+            colors=colors,
+            groups=groups,
+            materials=materials,
+            schema=schema,
         )
-        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-        roots = Sequence_TDF_Label()
-        tool.GetFreeShapes(roots)
 
-        def label_name(label):
-            attr = TDataStd_Name()
-            if label.FindAttribute(TDataStd_Name.GetID_s(), attr):
-                return attr.Get().ToExtString()
-            return ""
-
-        def visit(label, location):
-            instance_name = ""
-            while XCAFDoc_ShapeTool.IsReference_s(label):
-                if not instance_name:
-                    instance_name = label_name(label)
-                target = TDF_Label()
-                _require(
-                    XCAFDoc_ShapeTool.GetReferredShape_s(label, target),
-                    "Invalid STEP reference",
-                )
-                location = location.Multiplied(XCAFDoc_ShapeTool.GetLocation_s(label))
-                label = target
-            if XCAFDoc_ShapeTool.IsAssembly_s(label):
-                children = Sequence_TDF_Label()
-                XCAFDoc_ShapeTool.GetComponents_s(label, children)
-                for i in range(1, children.Length() + 1):
-                    yield from visit(children.Value(i), location)
-            else:
-                shape = XCAFDoc_ShapeTool.GetShape_s(label)
-                if not shape.IsNull():
-                    yield instance_name or label_name(label), shape.Moved(location)
-
-        return [
-            part
-            for i in range(1, roots.Length() + 1)
-            for part in visit(roots.Value(i), TopLoc_Location())
-        ]
+    @_operation("IO_ERROR")
+    def import_step_metadata(self, path: str) -> list[ImportedPartInfo]:
+        return _occt_interop.import_step_metadata(self, path)
 
     @_operation("IO_ERROR")
     def import_step(self, path: str) -> dict[str, ShapeId]:
-        _require(Path(path).is_file(), f"Missing STEP file {path}")
-        try:
-            parts = self._read_xcaf(str(path))
-        except (ValueError, RuntimeError, OCP.Standard.Standard_Failure):
-            # Geometry-only STEP files may fail the XCAF document transfer.
-            parts = []
-        if not parts:
-            reader = STEPControl_Reader()
-            _require(
-                reader.ReadFile(str(path)) == IFSelect_RetDone
-                and reader.TransferRoots(),
-                "Cannot read STEP file",
-            )
-            parts = [("", s) for s in _subshapes(reader.OneShape(), "solid")]
-        _require(parts, "No shapes in STEP file")
-        result = {}
-        for i, (name, shape) in enumerate(parts, 1):
-            base = name or f"part_{i}"
-            key = base
-            suffix = 2
-            while key in result:
-                key = f"{base}_{suffix}"
-                suffix += 1
-            result[key] = self._store(shape)
-        return result
+        return {
+            info.name: info.shape_id
+            for info in _occt_interop.import_step_metadata(self, path)
+        }
+
+    @_operation("IO_ERROR")
+    def export_iges(
+        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+    ) -> None:
+        _occt_interop.export_iges(self, parts, path)
+
+    @_operation("IO_ERROR")
+    def import_iges(self, path: str) -> dict[str, ShapeId]:
+        return _occt_interop.import_iges(self, path)
+
+    @_operation("IO_ERROR")
+    def export_brep(self, shape: ShapeId, path: str) -> None:
+        _occt_interop.export_brep(self, shape, path)
+
+    @_operation("IO_ERROR")
+    def import_brep(self, path: str) -> ShapeId:
+        return _occt_interop.import_brep(self, path)
+
+    @_operation("IO_ERROR")
+    def export_stl(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        _occt_interop.export_stl(
+            self,
+            parts,
+            path,
+            ascii_mode=ascii_mode,
+            mesh_options=mesh_options,
+        )
+
+    @_operation("IO_ERROR")
+    def import_stl(self, path: str) -> ShapeId:
+        return _occt_interop.import_stl(self, path)
+
+    @_operation("IO_ERROR")
+    def export_gltf(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+        binary: bool = True,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        _occt_interop.export_gltf(
+            self,
+            parts,
+            path,
+            colors=colors,
+            groups=groups,
+            binary=binary,
+            mesh_options=mesh_options,
+        )
 
     @_operation()
     def project_hlr(

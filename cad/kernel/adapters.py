@@ -41,17 +41,20 @@ from .protocol import (
     FillingContinuity,
     GlueMode,
     HlrProjection,
+    ImportedPartInfo,
     Interference,
     KernelCapabilities,
     KernelError,
     MassProperties,
     Mat4,
+    MeshOptions,
     OffsetJoin,
     Plane,
     PointClassification,
     PrincipalInertia,
     SectionResult,
     ShapeId,
+    StepSchema,
     SurfaceEval,
     Tessellation,
     ValidationResult,
@@ -625,11 +628,24 @@ class _NativeAdapter:
         shape: ShapeId,
         linear_deflection: float = 0.05,
         angular_deflection: float = 0.25,
+        *,
+        options: MeshOptions | None = None,
     ) -> Tessellation:
+        if options is not None:
+            return self._call(
+                "tessellate",
+                shape,
+                linear_deflection,
+                angular_deflection,
+                options=options,
+            )
         return self._call("tessellate", shape, linear_deflection, angular_deflection)
 
     def import_step(self, path: str) -> dict[str, ShapeId]:
         return self._call("import_step", path)
+
+    def import_step_metadata(self, path: str) -> list[ImportedPartInfo]:
+        return self._call("import_step_metadata", path)
 
     def export_step(
         self,
@@ -638,13 +654,72 @@ class _NativeAdapter:
         *,
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
+        materials: Mapping[str, tuple[str, float]] | None = None,
+        schema: StepSchema = "AP242DIS",
     ) -> None:
         kwargs: dict[str, object] = {}
         if colors is not None:
             kwargs["colors"] = colors
         if groups is not None:
             kwargs["groups"] = groups
+        if materials is not None:
+            kwargs["materials"] = materials
+        if schema != "AP242DIS":
+            kwargs["schema"] = schema
         return self._call("export_step", parts, path, **kwargs)
+
+    def export_iges(
+        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+    ) -> None:
+        return self._call("export_iges", parts, path)
+
+    def import_iges(self, path: str) -> dict[str, ShapeId]:
+        return self._call("import_iges", path)
+
+    def export_brep(self, shape: ShapeId, path: str) -> None:
+        return self._call("export_brep", shape, path)
+
+    def import_brep(self, path: str) -> ShapeId:
+        return self._call("import_brep", path)
+
+    def export_stl(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        return self._call(
+            "export_stl",
+            parts,
+            path,
+            ascii_mode=ascii_mode,
+            mesh_options=mesh_options,
+        )
+
+    def import_stl(self, path: str) -> ShapeId:
+        return self._call("import_stl", path)
+
+    def export_gltf(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+        binary: bool = True,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        return self._call(
+            "export_gltf",
+            parts,
+            path,
+            colors=colors,
+            groups=groups,
+            binary=binary,
+            mesh_options=mesh_options,
+        )
 
     def project_hlr(
         self,

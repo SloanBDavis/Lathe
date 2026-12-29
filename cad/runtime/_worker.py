@@ -20,7 +20,7 @@ from cad.dsl import (
 )
 from cad.dsl.part import _validate_shape
 from cad.kernel import get_kernel
-from cad.kernel.protocol import Plane, ValidationResult
+from cad.kernel.protocol import MeshOptions, Plane, ValidationResult
 
 from .artifacts import write_glb, write_pick_map
 from .models import (
@@ -188,14 +188,75 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
 
 
 def _meshes(kernel, parts, config):
-    return [
-        (
-            name,
-            kernel.tessellate(part.shape_id, config["linear"], config["angular"]),
-            part.color,
+    result = []
+    default_linear = config["linear"]
+    default_angular = config["angular"]
+    default_relative = bool(config.get("relative", False))
+    override_mesh = bool(config.get("override_mesh", False))
+    for name, part in parts.items():
+        if part.mesh_options is not None and not override_mesh:
+            mesh = kernel.tessellate(part.shape_id, options=part.mesh_options)
+        elif default_relative:
+            mesh = kernel.tessellate(
+                part.shape_id,
+                options=MeshOptions(
+                    linear_deflection=default_linear,
+                    angular_deflection=default_angular,
+                    relative=True,
+                ),
+            )
+        else:
+            mesh = kernel.tessellate(part.shape_id, default_linear, default_angular)
+        result.append((name, mesh, part.color))
+    return result
+
+
+_EXPORT_EXTENSIONS: dict[str, str] = {
+    ".step": "step",
+    ".stp": "step",
+    ".iges": "iges",
+    ".igs": "iges",
+    ".brep": "brep",
+    ".brp": "brep",
+    ".stl": "stl",
+    ".obj": "obj",
+    ".glb": "glb",
+    ".gltf": "gltf",
+}
+_VALID_EXPORT_FORMATS = frozenset(_EXPORT_EXTENSIONS.values())
+
+
+def _resolve_export_format(fmt: str, output_path: Path) -> str:
+    normalized = str(fmt or "auto").strip().lower()
+    if normalized == "auto":
+        suffix = output_path.suffix.lower()
+        resolved = _EXPORT_EXTENSIONS.get(suffix)
+        if resolved is None:
+            raise ValueError(
+                f"Cannot infer export format from extension {suffix!r}; pass --format explicitly"
+            )
+        return resolved
+    if normalized not in _VALID_EXPORT_FORMATS:
+        raise ValueError(
+            f"Unsupported export format {fmt!r}; expected one of {sorted(_VALID_EXPORT_FORMATS)}"
         )
-        for name, part in parts.items()
-    ]
+    return normalized
+
+
+def _export_obj(meshes, output_path: Path) -> None:
+    import trimesh
+
+    scene = trimesh.Scene()
+    for name, mesh, _color in meshes:
+        geom = trimesh.Trimesh(
+            vertices=mesh.positions,
+            faces=mesh.indices,
+            vertex_normals=mesh.normals,
+            process=False,
+        )
+        scene.add_geometry(geom, node_name=name, geom_name=name)
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    scene.export(str(output_path), file_type="obj")
 
 
 def _artifacts(
@@ -308,7 +369,7 @@ def _execute(ctx, config, report):
         )
         report.artifacts["contact_sheet"] = sheet
         return None
-    if action in ("export", "bom"):
+    if action in ("export", "export_format", "bom"):
         if isinstance(model, Assembly):
             assembly = model
         else:
@@ -316,6 +377,66 @@ def _execute(ctx, config, report):
             assembly = Assembly(name).add(name, part)
         if action == "export":
             return _export(kernel, parts, assembly=assembly, **args)
+        if action == "export_format":
+            out_path = Path(args["output"])
+            fmt = _resolve_export_format(args.get("fmt", "auto"), out_path)
+            schema = args.get("schema", "AP242DIS")
+            ascii_mode = bool(args.get("ascii_mode", False))
+            lin = args.get("linear_deflection")
+            ang = args.get("angular_deflection")
+            rel = bool(args.get("relative", False))
+            explicit_mesh = (lin is not None) or (ang is not None) or rel
+            if explicit_mesh:
+                mesh_opts: MeshOptions | None = MeshOptions(
+                    linear_deflection=float(lin)
+                    if lin is not None
+                    else float(config["linear"]),
+                    angular_deflection=float(ang)
+                    if ang is not None
+                    else float(config["angular"]),
+                    relative=rel,
+                )
+            elif len(parts) == 1:
+                mesh_opts = next(iter(parts.values())).mesh_options
+            else:
+                mesh_opts = None
+
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            if fmt == "step":
+                assembly.export_step(out_path, schema=schema)
+            elif fmt == "iges":
+                assembly.export_iges(out_path)
+            elif fmt == "brep":
+                if len(parts) == 1:
+                    kernel.export_brep(
+                        next(iter(parts.values())).shape_id, str(out_path)
+                    )
+                else:
+                    shape_ids = [p.shape_id for p in parts.values()]
+                    combined = kernel.boolean("union", shape_ids[0], shape_ids[1:])
+                    kernel.export_brep(combined, str(out_path))
+            elif fmt == "stl":
+                assembly.export_stl(
+                    out_path, ascii_mode=ascii_mode, mesh_options=mesh_opts
+                )
+            elif fmt in ("glb", "gltf"):
+                assembly.export_gltf(
+                    out_path, binary=(fmt == "glb"), mesh_options=mesh_opts
+                )
+            elif fmt == "obj":
+                mesh_cfg = dict(config)
+                if explicit_mesh and mesh_opts is not None:
+                    mesh_cfg["linear"] = mesh_opts.linear_deflection
+                    mesh_cfg["angular"] = mesh_opts.angular_deflection
+                    mesh_cfg["relative"] = mesh_opts.relative
+                    mesh_cfg["override_mesh"] = True
+                _export_obj(_meshes(kernel, parts, mesh_cfg), out_path)
+            return {
+                "ok": True,
+                "output_path": str(out_path),
+                "format": fmt,
+                "body_count": len(parts),
+            }
         bom = assembly.bom()
         result = {
             "bom": bom.to_dict(),

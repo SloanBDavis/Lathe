@@ -23,6 +23,7 @@ FillingContinuity = Literal["g0", "g1", "g2"]
 CoonsStyle = Literal["stretch", "coons", "curved"]
 GlueMode = Literal["off", "shift", "full"]
 PointClassification = Literal["in", "out", "on"]
+StepSchema = Literal["AP242DIS", "AP214CD", "AP203"]
 HlrLayer = Literal[
     "visible",
     "hidden",
@@ -281,6 +282,28 @@ class Interference:
 
 
 @dataclass(frozen=True)
+class MeshOptions:
+    linear_deflection: float = 0.05
+    angular_deflection: float = 0.25
+    relative: bool = False
+    in_parallel: bool = True
+    min_size: float | None = None
+    interior_deflection: float | None = None
+    control_surface_deflection: bool = True
+    force_face_deflection: bool = False
+
+
+@dataclass(frozen=True)
+class ImportedPartInfo:
+    name: str
+    shape_id: ShapeId
+    color: tuple[float, float, float] | None = None
+    material_name: str | None = None
+    density_g_cm3: float | None = None
+    group: str | None = None
+
+
+@dataclass(frozen=True)
 class Tessellation:
     positions: np.ndarray  # float32 (N, 3)
     normals: np.ndarray  # float32 (N, 3)
@@ -333,6 +356,8 @@ class KernelCapabilities:
     fuzzy_booleans: bool = False
     defeaturing: bool = False
     hlr_projection: bool = False
+    iges_io: bool = False
+    brep_io: bool = False
 
 
 InterferenceResult = Interference
@@ -697,8 +722,11 @@ class Kernel(Protocol):
         shape: ShapeId,
         linear_deflection: float = 0.05,
         angular_deflection: float = 0.25,
+        *,
+        options: MeshOptions | None = None,
     ) -> Tessellation: ...
     def import_step(self, path: str) -> dict[str, ShapeId]: ...
+    def import_step_metadata(self, path: str) -> list[ImportedPartInfo]: ...
     def export_step(
         self,
         parts: Mapping[str, tuple[ShapeId, Mat4]],
@@ -706,6 +734,33 @@ class Kernel(Protocol):
         *,
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
+        materials: Mapping[str, tuple[str, float]] | None = None,
+        schema: StepSchema = "AP242DIS",
+    ) -> None: ...
+    def export_iges(
+        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+    ) -> None: ...
+    def import_iges(self, path: str) -> dict[str, ShapeId]: ...
+    def export_brep(self, shape: ShapeId, path: str) -> None: ...
+    def import_brep(self, path: str) -> ShapeId: ...
+    def export_stl(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None: ...
+    def import_stl(self, path: str) -> ShapeId: ...
+    def export_gltf(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+        binary: bool = True,
+        mesh_options: MeshOptions | None = None,
     ) -> None: ...
     def project_hlr(
         self,

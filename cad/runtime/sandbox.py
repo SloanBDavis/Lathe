@@ -317,6 +317,32 @@ def export_model_step(
     )
 
 
+def export_model(
+    model_path: str | Path,
+    output_path: str | Path,
+    *,
+    fmt: str = "auto",
+    schema: str = "AP242DIS",
+    ascii_mode: bool = False,
+    linear_deflection: float | None = None,
+    angular_deflection: float | None = None,
+    relative: bool = False,
+    options: BuildOptions | None = None,
+) -> dict[str, Any]:
+    return _query(
+        model_path,
+        options,
+        "export_format",
+        output=str(Path(output_path).resolve()),
+        fmt=fmt,
+        schema=schema,
+        ascii_mode=ascii_mode,
+        linear_deflection=linear_deflection,
+        angular_deflection=angular_deflection,
+        relative=relative,
+    )
+
+
 def export_model_drawing(
     model_path: str | Path,
     output_path: str | Path,

@@ -35,18 +35,21 @@ from .protocol import (
     FillingContinuity,
     GlueMode,
     HlrProjection,
+    ImportedPartInfo,
     Interference,
     KernelCapabilities,
     KernelError,
     Line2D,
     MassProperties,
     Mat4,
+    MeshOptions,
     OffsetJoin,
     Plane,
     PointClassification,
     PrincipalInertia,
     SectionResult,
     ShapeId,
+    StepSchema,
     SurfaceEval,
     Tessellation,
     ValidationResult,
@@ -80,6 +83,8 @@ def _operation(fn):
                 "fillet": "FILLET_FAILED",
                 "export_step": "IO_ERROR",
                 "import_step": "IO_ERROR",
+                "export_stl": "IO_ERROR",
+                "import_stl": "IO_ERROR",
             }.get(op, "INVALID_INPUT")
             message = (
                 f"Unknown handle or key {exc}"
@@ -1288,7 +1293,32 @@ class ManifoldKernel:
         shape: ShapeId,
         linear_deflection: float = 0.05,
         angular_deflection: float = 0.25,
+        *,
+        options: MeshOptions | None = None,
     ) -> Tessellation:
+        opts = (
+            options
+            if options is not None
+            else MeshOptions(
+                linear_deflection=linear_deflection,
+                angular_deflection=angular_deflection,
+            )
+        )
+        for val_name, val in (
+            ("linear_deflection", opts.linear_deflection),
+            ("angular_deflection", opts.angular_deflection),
+            ("min_size", opts.min_size),
+            ("interior_deflection", opts.interior_deflection),
+        ):
+            if val is None:
+                continue
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or val <= 0.0
+            ):
+                raise ValueError(f"Expected finite positive float for {val_name}")
         mesh, entities, groups, lines = self._clusters(shape)
         # Duplicate across creases but smooth within a logical face.
         positions, normals, indices = [], [], []
@@ -1775,19 +1805,111 @@ class ManifoldKernel:
         *,
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
+        materials: Mapping[str, tuple[str, float]] | None = None,
+        schema: StepSchema = "AP242DIS",
     ) -> None:
-        del colors, groups
+        del colors, groups, materials
+        if schema not in ("AP242DIS", "AP214CD", "AP203"):
+            raise ValueError(f"Unsupported STEP schema {schema!r}")
+        if not parts:
+            raise ValueError("No STEP parts")
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
         writer = _StepWriter()
         for name, (key, matrix) in parts.items():
             writer.add(
                 name, _mesh(self._shapes[key].transform(np.reshape(matrix, (4, 4))[:3]))
             )
-        Path(path).write_text(writer.render(), encoding="utf8")
+        dest.write_text(writer.render(), encoding="utf8")
 
     @_operation
     def import_step(self, path: str) -> dict[str, ShapeId]:
         bodies = _read_step(Path(path).read_text(encoding="utf8"))
         return {name: self._store(body) for name, body in bodies.items()}
+
+    def import_step_metadata(self, path: str) -> list[ImportedPartInfo]:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "import_step_metadata",
+            "XCAF STEP metadata import is not supported by ManifoldKernel",
+        )
+
+    def export_iges(
+        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+    ) -> None:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "export_iges",
+            "IGES export is not supported by ManifoldKernel",
+        )
+
+    def import_iges(self, path: str) -> dict[str, ShapeId]:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "import_iges",
+            "IGES import is not supported by ManifoldKernel",
+        )
+
+    def export_brep(self, shape: ShapeId, path: str) -> None:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "export_brep",
+            "Native OCCT BREP export is not supported by ManifoldKernel",
+        )
+
+    def import_brep(self, path: str) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "import_brep",
+            "Native OCCT BREP import is not supported by ManifoldKernel",
+        )
+
+    @_operation
+    def export_stl(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        del mesh_options
+        if not parts:
+            raise ValueError("No STL parts")
+        meshes = [
+            _mesh(self._shapes[key].transform(np.reshape(matrix, (4, 4))[:3]))
+            for key, matrix in parts.values()
+        ]
+        combined = meshes[0] if len(meshes) == 1 else trimesh.util.concatenate(meshes)
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        combined.export(str(dest), file_type="stl_ascii" if ascii_mode else "stl")
+
+    @_operation
+    def import_stl(self, path: str) -> ShapeId:
+        src = Path(path)
+        if not src.is_file():
+            raise ValueError(f"Missing STL file {path}")
+        loaded = trimesh.load(str(src), force="mesh")
+        if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
+            raise ValueError("STL file contains no triangles")
+        return self._store(_body(loaded.vertices, loaded.faces))
+
+    def export_gltf(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+        binary: bool = True,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "export_gltf",
+            "XCAF glTF export is not supported by ManifoldKernel",
+        )
 
 
 def _parse_point(point: Vec3) -> Vec3:

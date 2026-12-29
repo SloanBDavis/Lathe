@@ -17,7 +17,9 @@ from cad.kernel.protocol import (
     Interference,
     KernelError,
     Mat4,
+    MeshOptions,
     Plane,
+    StepSchema,
     Vec3,
     mat4_identity,
     mat4_multiply,
@@ -374,12 +376,62 @@ class Assembly:
     def check_clearance(self, name_a: str, name_b: str) -> DistanceResult:
         return self.nodes[name_a].placed.min_distance(self.nodes[name_b].placed)
 
-    def export_step(self, path: str) -> None:
+    def export_step(
+        self, path: str | Path, *, schema: StepSchema = "AP242DIS"
+    ) -> None:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         colors = {k: n.color for k, n in self.nodes.items() if n.color is not None}
         groups = {k: n.group for k, n in self.nodes.items() if n.group is not None}
+        materials = {
+            k: (n.part.material.name, float(n.part.material.density_g_cm3))
+            for k, n in self.nodes.items()
+            if n.part.material is not None
+        }
         current_context().kernel.export_step(
-            parts, path, colors=colors or None, groups=groups or None
+            parts,
+            str(path),
+            colors=colors or None,
+            groups=groups or None,
+            materials=materials or None,
+            schema=schema,
+        )
+
+    def export_iges(self, path: str | Path) -> None:
+        parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
+        current_context().kernel.export_iges(parts, str(path))
+
+    def export_stl(
+        self,
+        path: str | Path,
+        *,
+        ascii_mode: bool = False,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
+        current_context().kernel.export_stl(
+            parts,
+            str(path),
+            ascii_mode=ascii_mode,
+            mesh_options=mesh_options,
+        )
+
+    def export_gltf(
+        self,
+        path: str | Path,
+        *,
+        binary: bool = True,
+        mesh_options: MeshOptions | None = None,
+    ) -> None:
+        parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
+        colors = {k: n.color for k, n in self.nodes.items() if n.color is not None}
+        groups = {k: n.group for k, n in self.nodes.items() if n.group is not None}
+        current_context().kernel.export_gltf(
+            parts,
+            str(path),
+            colors=colors or None,
+            groups=groups or None,
+            binary=binary,
+            mesh_options=mesh_options,
         )
 
     def project_hlr(
