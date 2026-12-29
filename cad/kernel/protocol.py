@@ -312,7 +312,12 @@ class Kernel(Protocol):
     ) -> Tessellation: ...
     def import_step(self, path: str) -> dict[str, ShapeId]: ...
     def export_step(
-        self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
     ) -> None: ...
 
     # 6. Optional provenance hook (returns {new_face_id: source_face_ids} if op_history=True)

@@ -57,6 +57,7 @@ from OCP.GeomAPI import GeomAPI_PointsToBSpline
 from OCP.gp import gp_Ax1, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
+from OCP.Quantity import Quantity_Color, Quantity_TOC_sRGB
 from OCP.STEPCAFControl import STEPCAFControl_Reader, STEPCAFControl_Writer
 from OCP.STEPControl import STEPControl_Reader
 from OCP.TCollection import TCollection_ExtendedString
@@ -75,7 +76,7 @@ from OCP.TopAbs import (
 from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
-from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
 from .protocol import (
     Arc2D,
@@ -168,6 +169,41 @@ def _transform(matrix):
     tr = gp_Trsf()
     tr.SetValues(*matrix[:12])
     return tr
+
+
+def _parse_rgb(rgb: tuple[float, float, float]) -> tuple[float, float, float]:
+    _require(
+        isinstance(rgb, (tuple, list)) and len(rgb) == 3,
+        "Expected RGB color as 3 finite floats in [0.0, 1.0]",
+    )
+    channels = []
+    for channel in rgb:
+        _require(
+            not isinstance(channel, bool)
+            and isinstance(channel, (int, float))
+            and math.isfinite(channel)
+            and 0.0 <= float(channel) <= 1.0,
+            "Color channels must be finite floats in [0.0, 1.0]",
+        )
+        channels.append(float(channel))
+    return channels[0], channels[1], channels[2]
+
+
+def _normalize_group_path(raw: str | None) -> str:
+    if raw is None or raw == "":
+        return ""
+    _require(isinstance(raw, str), "Group path must be a string")
+    return "/".join(seg.strip() for seg in raw.split("/") if seg.strip())
+
+
+def _prototype_shape(shape):
+    if shape.Location().IsIdentity():
+        return shape
+    return BRepBuilderAPI_Transform(
+        shape.Located(TopLoc_Location()),
+        shape.Location().Transformation(),
+        True,
+    ).Shape()
 
 
 def _subshapes(shape, kind):
@@ -975,20 +1011,116 @@ class OcctKernel:
         )
 
     @_operation("IO_ERROR")
-    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
+    def export_step(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+    ) -> None:
         _require(parts, "No STEP parts")
         dest = Path(path)
         dest.parent.mkdir(parents=True, exist_ok=True)
+        parsed_colors: dict[str, tuple[float, float, float]] = {}
+        if colors:
+            for name in parts:
+                if name in colors:
+                    parsed_colors[name] = _parse_rgb(colors[name])
+        group_paths = {
+            name: _normalize_group_path(groups.get(name) if groups else "")
+            for name in parts
+        }
+        has_groups = any(group_paths.values())
+
         doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
-        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
-        for name, (handle, matrix) in parts.items():
+        shape_tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+        color_tool = XCAFDoc_DocumentTool.ColorTool_s(doc.Main())
+
+        if len(parts) == 1 and not has_groups:
+            ((name, (handle, matrix)),) = parts.items()
             placed = BRepBuilderAPI_Transform(
                 self._shapes[handle], _transform(matrix), True
             ).Shape()
-            label = tool.AddShape(placed, False)
+            label = shape_tool.AddShape(placed, False)
             TDataStd_Name.Set_s(label, TCollection_ExtendedString(name, True))
+            if name in parsed_colors:
+                r, g, b = parsed_colors[name]
+                color_tool.SetColor(
+                    label,
+                    Quantity_Color(r, g, b, Quantity_TOC_sRGB),
+                    XCAFDoc_ColorGen,
+                )
+        else:
+            root_asm = shape_tool.NewShape()
+            TDataStd_Name.Set_s(root_asm, TCollection_ExtendedString("assembly", True))
+            asm_labels: dict[str, TDF_Label] = {"": root_asm}
+
+            def ensure_group(group_path: str) -> TDF_Label:
+                if group_path in asm_labels:
+                    return asm_labels[group_path]
+                parent_path, _, leaf = group_path.rpartition("/")
+                parent_asm = ensure_group(parent_path)
+                child_asm = shape_tool.NewShape()
+                TDataStd_Name.Set_s(child_asm, TCollection_ExtendedString(leaf, True))
+                child_comp = shape_tool.AddComponent(
+                    parent_asm, child_asm, TopLoc_Location()
+                )
+                TDataStd_Name.Set_s(child_comp, TCollection_ExtendedString(leaf, True))
+                asm_labels[group_path] = child_asm
+                return child_asm
+
+            handle_counts: dict[ShapeId, int] = defaultdict(int)
+            handle_colors: dict[
+                ShapeId, list[tuple[float, float, float] | None]
+            ] = defaultdict(list)
+            for name, (handle, _) in parts.items():
+                handle_counts[handle] += 1
+                handle_colors[handle].append(parsed_colors.get(name))
+
+            proto_labels: dict[ShapeId, TDF_Label] = {}
+            for name, (handle, matrix) in parts.items():
+                if handle not in proto_labels:
+                    proto_label = shape_tool.AddShape(
+                        _prototype_shape(self._shapes[handle]), False
+                    )
+                    proto_name = (
+                        f"proto_{handle}" if handle_counts[handle] > 1 else name
+                    )
+                    TDataStd_Name.Set_s(
+                        proto_label, TCollection_ExtendedString(proto_name, True)
+                    )
+                    proto_labels[handle] = proto_label
+                    inst_colors = handle_colors[handle]
+                    if (
+                        inst_colors
+                        and inst_colors[0] is not None
+                        and all(c == inst_colors[0] for c in inst_colors)
+                    ):
+                        r, g, b = inst_colors[0]
+                        color_tool.SetColor(
+                            proto_label,
+                            Quantity_Color(r, g, b, Quantity_TOC_sRGB),
+                            XCAFDoc_ColorGen,
+                        )
+
+                parent_asm = ensure_group(group_paths[name])
+                loc = TopLoc_Location(_transform(matrix))
+                comp = shape_tool.AddComponent(parent_asm, proto_labels[handle], loc)
+                TDataStd_Name.Set_s(comp, TCollection_ExtendedString(name, True))
+                if name in parsed_colors:
+                    r, g, b = parsed_colors[name]
+                    color_tool.SetColor(
+                        comp,
+                        Quantity_Color(r, g, b, Quantity_TOC_sRGB),
+                        XCAFDoc_ColorGen,
+                    )
+
+            shape_tool.UpdateAssemblies()
+
         writer = STEPCAFControl_Writer()
         writer.SetNameMode(True)
+        writer.SetColorMode(True)
         _require(writer.Transfer(doc), "STEP transfer failed")
         _require(writer.Write(str(dest)) == IFSelect_RetDone, "STEP write failed")
 
@@ -1013,8 +1145,9 @@ class OcctKernel:
 
         def visit(label, location):
             instance_name = ""
-            if XCAFDoc_ShapeTool.IsReference_s(label):
-                instance_name = label_name(label)
+            while XCAFDoc_ShapeTool.IsReference_s(label):
+                if not instance_name:
+                    instance_name = label_name(label)
                 target = TDF_Label()
                 _require(
                     XCAFDoc_ShapeTool.GetReferredShape_s(label, target),

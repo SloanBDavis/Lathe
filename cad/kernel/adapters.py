@@ -80,7 +80,7 @@ class _NativeAdapter:
             self.name, self._version, False, False, False, False, False, self.usd
         )
 
-    def _call(self, op, *args):
+    def _call(self, op, *args, **kwargs):
         method = getattr(self._native, op, None)
         if not callable(method):
             msg = (
@@ -89,7 +89,7 @@ class _NativeAdapter:
                 else f"Installed {self.name} bridge lacks {op}"
             )
             raise KernelError("UNSUPPORTED_OP", op, msg)
-        return method(*args)
+        return method(*args, **kwargs)
 
     def close(self) -> None:
         if hasattr(self._native, "close"):
@@ -210,8 +210,20 @@ class _NativeAdapter:
     def import_step(self, path: str) -> dict[str, ShapeId]:
         return self._call("import_step", path)
 
-    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
-        return self._call("export_step", parts, path)
+    def export_step(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+    ) -> None:
+        kwargs: dict[str, object] = {}
+        if colors is not None:
+            kwargs["colors"] = colors
+        if groups is not None:
+            kwargs["groups"] = groups
+        return self._call("export_step", parts, path, **kwargs)
 
 
 class SmlibKernel(_NativeAdapter):

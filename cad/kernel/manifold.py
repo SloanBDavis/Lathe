@@ -1159,7 +1159,15 @@ class ManifoldKernel:
         return results
 
     @_operation
-    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
+    def export_step(
+        self,
+        parts: Mapping[str, tuple[ShapeId, Mat4]],
+        path: str,
+        *,
+        colors: Mapping[str, tuple[float, float, float]] | None = None,
+        groups: Mapping[str, str] | None = None,
+    ) -> None:
+        del colors, groups
         writer = _StepWriter()
         for name, (key, matrix) in parts.items():
             writer.add(
