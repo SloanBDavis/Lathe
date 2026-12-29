@@ -1,0 +1,10 @@
+checks:
+- id: hub
+  question: Is there one raised concentric register on a circular disc?
+  required: true
+- id: passage
+  question: Is the center open through the flange?
+  required: true
+- id: pattern
+  question: Are six bolt holes evenly spaced outside the register?
+  required: true

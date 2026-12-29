@@ -1,0 +1,7 @@
+id: t1_motor_mount
+tier: 1
+title: NEMA-Style Motor Plate
+tags: [fillet, pattern, holes]
+held_out_sweeps:
+  - label: large_frame
+    params: {pilot_diameter: 26.0, pitch: 36.0}

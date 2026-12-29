@@ -1,0 +1,10 @@
+checks:
+- id: fork
+  question: Are two identical upright ears separated by an open gap?
+  required: true
+- id: pin
+  question: Do the pin holes line up across the fork?
+  required: true
+- id: rounds
+  question: Are both top corners of each ear rounded?
+  required: true

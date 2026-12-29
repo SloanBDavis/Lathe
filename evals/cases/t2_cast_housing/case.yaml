@@ -1,0 +1,7 @@
+id: t2_cast_housing
+tier: 2
+title: Drafted Cast Housing
+tags: [draft, pocket, ears]
+held_out_sweeps:
+  - label: steeper_pull
+    params: {draft: 4.5, height: 38.0}

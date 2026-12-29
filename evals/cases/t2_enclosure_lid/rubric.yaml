@@ -1,0 +1,13 @@
+checks:
+- id: shell
+  question: Is the underside open with a continuous rectangular rim?
+  required: true
+- id: bosses
+  question: Are four hollow posts tucked inside the corners?
+  required: true
+- id: ribs
+  question: Do two parallel ribs bridge opposite walls below the roof?
+  required: true
+- id: roof
+  question: Is the outer roof free of screw perforations?
+  required: true

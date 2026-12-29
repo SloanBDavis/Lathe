@@ -1,0 +1,7 @@
+id: t2_tube_manifold
+tier: 2
+title: Flanged Tube Elbow
+tags: [sweep, bend, flange]
+held_out_sweeps:
+  - label: large_bend
+    params: {bend_radius: 50.0, bore_diameter: 18.0}

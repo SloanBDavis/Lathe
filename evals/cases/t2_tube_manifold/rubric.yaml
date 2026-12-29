@@ -1,0 +1,10 @@
+checks:
+- id: bend
+  question: Is there a smooth quarter bend between perpendicular straight runs?
+  required: true
+- id: open
+  question: Are both tube ends hollow?
+  required: true
+- id: flange
+  question: Does the inlet flange have two opposed mounting holes?
+  required: true

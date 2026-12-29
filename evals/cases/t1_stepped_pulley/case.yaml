@@ -1,0 +1,7 @@
+id: t1_stepped_pulley
+tier: 1
+title: Keyed Stepped Pulley
+tags: [revolve, groove, keyway]
+held_out_sweeps:
+  - label: extended_hub
+    params: {bore_diameter: 14.0, hub_height: 11.0}

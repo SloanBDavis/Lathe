@@ -1,0 +1,7 @@
+id: t1_clevis
+tier: 1
+title: Cross-Pin Clevis
+tags: [fillet, holes, yoke]
+held_out_sweeps:
+  - label: wide_pin
+    params: {gap: 18.0, pin_diameter: 9.0}

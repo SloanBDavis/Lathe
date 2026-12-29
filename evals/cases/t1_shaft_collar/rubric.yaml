@@ -1,0 +1,10 @@
+checks:
+- id: ring
+  question: Is there one thick ring with a central bore?
+  required: true
+- id: split
+  question: Does a single narrow slit connect the bore to the outside?
+  required: true
+- id: bolt
+  question: Does a transverse hole cross the slit through both jaws?
+  required: true

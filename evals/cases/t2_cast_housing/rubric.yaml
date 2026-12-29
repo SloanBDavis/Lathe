@@ -1,0 +1,10 @@
+checks:
+- id: draft
+  question: Does the body narrow toward the top on all four sides?
+  required: true
+- id: pocket
+  question: Is the rectangular top pocket open with an intact floor?
+  required: true
+- id: ears
+  question: Are two drilled round ears integrated at opposite ends of the base?
+  required: true

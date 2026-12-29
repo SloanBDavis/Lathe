@@ -1,0 +1,7 @@
+id: t2_duct_transition
+tier: 2
+title: Square-to-Round Duct
+tags: [loft, flanges, passage]
+held_out_sweeps:
+  - label: long_transition
+    params: {length: 110.0, outlet_diameter: 66.0}

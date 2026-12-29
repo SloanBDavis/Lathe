@@ -1,0 +1,10 @@
+checks:
+- id: angle
+  question: Do the upright and flat foot form a right angle?
+  required: true
+- id: web
+  question: Does a single triangular center web brace both legs?
+  required: true
+- id: seats
+  question: Are two recessed screw seats visible clear of the web?
+  required: true

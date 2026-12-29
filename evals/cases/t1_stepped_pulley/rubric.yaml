@@ -1,0 +1,10 @@
+checks:
+- id: groove
+  question: Do two sloping groove walls meet a narrow flat bottom between the rim lands?
+  required: true
+- id: step
+  question: Does a smaller hub project from one end?
+  required: true
+- id: key
+  question: Does the bore have a single rectangular key seat?
+  required: true

@@ -1,0 +1,7 @@
+id: t1_shaft_collar
+tier: 1
+title: Single-Split Shaft Collar
+tags: [slot, bore, cross_drill]
+held_out_sweeps:
+  - label: wide_split
+    params: {bore_diameter: 18.0, slot_width: 3.5}

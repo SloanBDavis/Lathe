@@ -1,0 +1,7 @@
+id: t2_enclosure_lid
+tier: 2
+title: Ribbed Enclosure Lid
+tags: [shell, bosses, ribs]
+held_out_sweeps:
+  - label: deep_shell
+    params: {depth: 22.0, wall: 3.0}

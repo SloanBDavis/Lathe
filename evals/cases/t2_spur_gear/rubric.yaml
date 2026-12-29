@@ -1,0 +1,13 @@
+checks:
+- id: teeth
+  question: Are twenty distinct teeth evenly distributed around the rim?
+  required: true
+- id: flanks
+  question: Do the teeth narrow toward short curved tip lands?
+  required: true
+- id: bore
+  question: Is there a centered circular shaft opening?
+  required: true
+- id: straight
+  question: Do the tooth edges run straight across the face width without twist?
+  required: true

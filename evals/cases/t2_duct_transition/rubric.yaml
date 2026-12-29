@@ -1,0 +1,10 @@
+checks:
+- id: transition
+  question: Do the square corners blend smoothly into a round neck?
+  required: true
+- id: flanges
+  question: Do distinct square and circular flanges project at opposite ends?
+  required: true
+- id: flow
+  question: Is there a clear passage between the two openings?
+  required: true

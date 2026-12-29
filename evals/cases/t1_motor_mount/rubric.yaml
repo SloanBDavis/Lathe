@@ -1,0 +1,10 @@
+checks:
+- id: plate
+  question: Does the square plate have four rounded corners?
+  required: true
+- id: pilot
+  question: Is the large pilot centered and open?
+  required: true
+- id: pattern
+  question: Do four small holes form a square around the pilot?
+  required: true

@@ -1,0 +1,7 @@
+id: t1_l_bracket
+tier: 1
+title: Gusseted L-Bracket
+tags: [extrude, gusset, counterbore]
+held_out_sweeps:
+  - label: tall_heavy_fixing
+    params: {height: 72.0, hole_diameter: 8.0}

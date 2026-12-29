@@ -1,0 +1,7 @@
+id: t1_pipe_flange
+tier: 1
+title: Bolted Pipe Flange
+tags: [pattern, holes, hub]
+held_out_sweeps:
+  - label: larger_connection
+    params: {bolt_count: 8, bore_diameter: 24.0}
