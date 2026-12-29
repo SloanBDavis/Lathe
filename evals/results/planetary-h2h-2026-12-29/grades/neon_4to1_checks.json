@@ -1,0 +1,341 @@
+{
+ "passed": false,
+ "gates": [
+  {
+   "name": "valid_solids",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "ok": true,
+    "bodies": 27,
+    "invalid": [],
+    "errors": []
+   },
+   "expected": "build ok and every body a valid closed single solid"
+  },
+  {
+   "name": "gear_train_present",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "ring": "ring_gear",
+    "sun": "sun_gear",
+    "planets": [
+     "planet_1",
+     "planet_2",
+     "planet_3"
+    ]
+   },
+   "expected": "one sun, three planets and one internal ring gear"
+  },
+  {
+   "name": "tooth_counts_and_ratio",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "sun": 18,
+    "planets": [
+     18,
+     18,
+     18
+    ],
+    "ring": 54,
+    "ratio": 4.0
+   },
+   "expected": {
+    "sun": 18,
+    "planet": 18,
+    "ring": 54,
+    "ratio": 4
+   }
+  },
+  {
+   "name": "assembly_condition",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "sun": 18,
+    "planets": [
+     18,
+     18,
+     18
+    ],
+    "ring": 54
+   },
+   "expected": "sun + 2*planet = ring and (sun + ring) divisible by 3"
+  },
+  {
+   "name": "module",
+   "passed": true,
+   "detail": "",
+   "actual": 1.4993412068355993,
+   "expected": "1.5 mm (from sun tip radius)"
+  },
+  {
+   "name": "center_distances",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "center_distances": [
+     27.0,
+     27.0,
+     27.0
+    ],
+    "expected": 27.0,
+    "angles": [
+     0.0,
+     120.0,
+     240.0
+    ]
+   },
+   "expected": "planets at 27.0 mm from the sun axis, 120 degrees apart"
+  },
+  {
+   "name": "shafts",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "input": [
+     "input_shaft"
+    ],
+    "output": [
+     "output_shaft"
+    ]
+   },
+   "expected": "input shaft dia 10 below the gears and output shaft dia 12 above, both on axis"
+  },
+  {
+   "name": "carrier",
+   "passed": false,
+   "detail": "Expected a carrier spanning the three planet centers, got []",
+   "actual": [],
+   "expected": "a carrier spanning the three planet centers"
+  },
+  {
+   "name": "bearings_or_seats",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "input": [
+     "input_bearing"
+    ],
+    "output": [
+     "carrier",
+     "output_bearing"
+    ]
+   },
+   "expected": "bearing or bearing seat around the input shaft (OD 26) and output shaft (OD 28)"
+  },
+  {
+   "name": "two_piece_housing",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "housing_base": 101853,
+    "housing_cover": 83325
+   },
+   "expected": "two housing pieces"
+  },
+  {
+   "name": "housing_encloses_gear_train",
+   "passed": true,
+   "detail": "",
+   "actual": [
+    -63.38,
+    -63.38,
+    -22.5,
+    63.38,
+    63.38,
+    22.5
+   ],
+   "expected": "housing bounds contain sun, planets and ring"
+  },
+  {
+   "name": "bolt_pattern",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "count": 6,
+    "radii": [
+     57.37,
+     57.37,
+     57.37,
+     57.37,
+     57.38,
+     57.38
+    ],
+    "angles": [
+     0.0,
+     60.0,
+     120.0,
+     180.0,
+     240.0,
+     300.0
+    ]
+   },
+   "expected": "6 bolt holes dia 4.5 on a 114.75 mm bolt circle, 60 degrees apart"
+  },
+  {
+   "name": "housing_size",
+   "passed": true,
+   "detail": "",
+   "actual": 126.75,
+   "expected": "flange outer diameter 126.75 +/- 3 mm"
+  },
+  {
+   "name": "no_interference",
+   "passed": true,
+   "detail": "",
+   "actual": [],
+   "expected": "no pair overlapping by more than 1.0 mm^3"
+  },
+  {
+   "name": "meshing_contact",
+   "passed": true,
+   "detail": "",
+   "actual": {
+    "sun_planet": {
+     "planet_1": 0.416,
+     "planet_2": 0.416,
+     "planet_3": 0.416
+    },
+    "planet_ring": {
+     "planet_1": 0.054,
+     "planet_2": 0.054,
+     "planet_3": 0.054
+    }
+   },
+   "expected": "each planet within 0.6 mm of the sun and the ring"
+  },
+  {
+   "name": "running_clearance",
+   "passed": true,
+   "detail": "",
+   "actual": 1.1011675070690026,
+   "expected": "moving parts at least 0.3 mm from ring and housing"
+  },
+  {
+   "name": "reasonable_mass",
+   "passed": true,
+   "detail": "",
+   "actual": 2.256,
+   "expected": "(0.5, 8.0) kg at steel density"
+  }
+ ],
+ "metrics": {
+  "expected_ratio": 4,
+  "identified": {
+   "ring": "ring_gear",
+   "sun": "sun_gear",
+   "planets": [
+    "planet_1",
+    "planet_2",
+    "planet_3"
+   ]
+  },
+  "tooth_counts": {
+   "sun": 18,
+   "planets": [
+    18,
+    18,
+    18
+   ],
+   "ring": 54
+  },
+  "ratio": 4.0,
+  "module_estimate": 1.4993412068355993,
+  "center_distances": [
+   27.0,
+   27.0,
+   27.0
+  ],
+  "planet_angles": [
+   0.0,
+   120.0,
+   240.0
+  ],
+  "input_shaft_candidates": [
+   "input_shaft"
+  ],
+  "output_shaft_candidates": [
+   "output_shaft"
+  ],
+  "housing_candidates": [
+   "housing_base",
+   "housing_cover"
+  ],
+  "carrier_candidates": [],
+  "bearing_candidates": {
+   "input": [
+    "input_bearing"
+   ],
+   "output": [
+    "carrier",
+    "output_bearing"
+   ]
+  },
+  "housing_bbox": [
+   -63.38,
+   -63.38,
+   -22.5,
+   63.38,
+   63.38,
+   22.5
+  ],
+  "bolt_holes": {
+   "count": 6,
+   "radii": [
+    57.37,
+    57.37,
+    57.37,
+    57.37,
+    57.38,
+    57.38
+   ],
+   "angles": [
+    0.0,
+    60.0,
+    120.0,
+    180.0,
+    240.0,
+    300.0
+   ]
+  },
+  "flange_diameter": 126.75,
+  "interference_pairs": [],
+  "interference_volume_mm3": 0,
+  "mesh_gaps": {
+   "sun_planet": {
+    "planet_1": 0.416,
+    "planet_2": 0.416,
+    "planet_3": 0.416
+   },
+   "planet_ring": {
+    "planet_1": 0.054,
+    "planet_2": 0.054,
+    "planet_3": 0.054
+   }
+  },
+  "running_clearances": {
+   "input_shaft|housing_base": 2.0,
+   "input_shaft|housing_cover": 7.159,
+   "input_shaft|ring_gear": 33.995,
+   "output_shaft|housing_base": 19.026,
+   "output_shaft|housing_cover": 2.0,
+   "output_shaft|ring_gear": 32.999,
+   "planet_1|housing_base": 1.101,
+   "planet_1|housing_cover": 1.101,
+   "planet_2|housing_base": 1.101,
+   "planet_2|housing_cover": 1.101,
+   "planet_3|housing_base": 1.101,
+   "planet_3|housing_cover": 1.101,
+   "sun_gear|housing_base": 6.5,
+   "sun_gear|housing_cover": 6.5,
+   "sun_gear|ring_gear": 24.001
+  },
+  "min_running_clearance": 1.1011675070690026,
+  "total_volume_mm3": 287368.7,
+  "mass_kg_steel": 2.256
+ },
+ "build_ok": true
+}

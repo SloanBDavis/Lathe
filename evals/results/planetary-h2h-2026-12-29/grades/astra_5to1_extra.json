@@ -1,0 +1,218 @@
+{
+ "bodies": [
+  "base",
+  "bolt_1",
+  "bolt_2",
+  "bolt_3",
+  "bolt_4",
+  "bolt_5",
+  "bolt_6",
+  "carrier",
+  "cover",
+  "input_bearing",
+  "input_shaft",
+  "nut_1",
+  "nut_2",
+  "nut_3",
+  "nut_4",
+  "nut_5",
+  "nut_6",
+  "output_bearing",
+  "output_shaft",
+  "pin_1",
+  "pin_2",
+  "pin_3",
+  "planet_1",
+  "planet_2",
+  "planet_3",
+  "ring",
+  "ring_spacer",
+  "sun"
+ ],
+ "touching_pairs": [
+  [
+   "sun",
+   "input_shaft",
+   0.0
+  ],
+  [
+   "ring",
+   "ring_spacer",
+   0.0
+  ],
+  [
+   "ring",
+   "base",
+   0.0
+  ],
+  [
+   "ring_spacer",
+   "base",
+   0.0
+  ],
+  [
+   "ring_spacer",
+   "cover",
+   0.0
+  ],
+  [
+   "pin_1",
+   "carrier",
+   0.0
+  ],
+  [
+   "pin_2",
+   "carrier",
+   0.0
+  ],
+  [
+   "pin_3",
+   "carrier",
+   0.0
+  ],
+  [
+   "carrier",
+   "output_shaft",
+   0.0
+  ],
+  [
+   "base",
+   "input_bearing",
+   0.0
+  ],
+  [
+   "base",
+   "cover",
+   0.0
+  ],
+  [
+   "base",
+   "nut_1",
+   0.0
+  ],
+  [
+   "base",
+   "nut_2",
+   0.0
+  ],
+  [
+   "base",
+   "nut_3",
+   0.0
+  ],
+  [
+   "base",
+   "nut_4",
+   0.0
+  ],
+  [
+   "base",
+   "nut_5",
+   0.0
+  ],
+  [
+   "base",
+   "nut_6",
+   0.0
+  ],
+  [
+   "input_bearing",
+   "input_shaft",
+   0.0
+  ],
+  [
+   "cover",
+   "output_bearing",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_1",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_2",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_3",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_4",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_5",
+   0.0
+  ],
+  [
+   "cover",
+   "bolt_6",
+   0.0
+  ],
+  [
+   "output_bearing",
+   "output_shaft",
+   0.0
+  ],
+  [
+   "bolt_1",
+   "nut_1",
+   0.0
+  ],
+  [
+   "bolt_2",
+   "nut_2",
+   0.0
+  ],
+  [
+   "bolt_3",
+   "nut_3",
+   0.0
+  ],
+  [
+   "bolt_4",
+   "nut_4",
+   0.0
+  ],
+  [
+   "bolt_5",
+   "nut_5",
+   0.0
+  ],
+  [
+   "bolt_6",
+   "nut_6",
+   0.0
+  ]
+ ],
+ "carrier_like": [
+  "carrier"
+ ],
+ "carrier_distances": {
+  "sun": 0.8,
+  "ring": 11.275,
+  "ring_spacer": 16.126,
+  "planet_1": 0.8,
+  "pin_1": 0.0,
+  "planet_2": 0.8,
+  "pin_2": 0.0,
+  "planet_3": 0.8,
+  "pin_3": 0.0,
+  "base": 13.6,
+  "input_bearing": 15.6,
+  "input_shaft": 1.626,
+  "cover": 0.8,
+  "output_bearing": 2.8,
+  "output_shaft": 0.0
+ },
+ "carrier_z": [
+  12.8,
+  18.8
+ ]
+}

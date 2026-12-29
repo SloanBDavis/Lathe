@@ -1,0 +1,7 @@
+You are modeling a CAD assembly with Lathe, an agent-native CAD system in ./lathe (read ./lathe/ARCHITECTURE.md for the Python DSL and CLI). The design spec is in ./SPEC.md; read it carefully.
+
+Task: model this gearbox in Lathe as model.py in this workspace root (not inside ./lathe), with all key dimensions as PARAMS. Use cad build, the renders, and the verification output to iterate until it builds cleanly with no interference; then save.
+
+How to run the tools: from ./lathe, run "uv run --frozen cad build <path-to-model.py>" (also "cad build --sweep", "cad measure", "cad inspect", "cad render"; see "uv run --frozen cad --help"). The model imports the DSL with "from cad.dsl import ...". Build artifacts, including the 6-view contact sheet PNG, are written under .cad-cache next to the model.
+
+When you are done, make sure model.py is saved in this workspace root, and finish with a short summary of what you built and the final build status.
