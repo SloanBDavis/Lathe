@@ -139,7 +139,8 @@ class GitGuard:
 
         if not path.is_file():
             return None
-        return path.read_text(encoding="utf-8")
+        with path.open("r", encoding="utf-8", newline="") as handle:
+            return handle.read()
 
     def rollback(self, file_path: Path, original_content: str | None) -> None:
         """Restore *file_path* to its snapshotted state (or delete if newly created)."""
@@ -148,7 +149,8 @@ class GitGuard:
             path.unlink(missing_ok=True)
             return
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(original_content, encoding="utf-8")
+        with path.open("w", encoding="utf-8", newline="") as handle:
+            handle.write(original_content)
 
     @staticmethod
     def diff_stats(original: str, updated: str) -> dict[str, int]:
@@ -354,6 +356,91 @@ def _summarize_report_for_critic(report: BuildReport) -> dict[str, Any]:
     }
 
 
+def _validate_custom_view_output_path(
+    workspace: Path,
+    tool_path: str,
+    output_path: Any,
+    iteration: int,
+) -> str:
+    """Restrict suggested custom view destinations to safe PNGs inside .cad-cache/."""
+    if output_path is None:
+        candidate_str = f".cad-cache/custom_view_iter_{iteration}.png"
+    elif isinstance(output_path, str):
+        candidate_str = output_path
+    else:
+        raise ValueError(
+            "Unsafe custom view output_path: expected string, "
+            f"got {type(output_path).__name__}"
+        )
+
+    if (
+        not candidate_str
+        or candidate_str != candidate_str.strip()
+        or "\x00" in candidate_str
+        or candidate_str.startswith(("/", "\\"))
+        or candidate_str.endswith(("/", "\\"))
+        or "\\" in candidate_str
+    ):
+        raise ValueError(f"Unsafe custom view output_path: {candidate_str!r}")
+
+    raw_path = Path(candidate_str)
+    if raw_path.is_absolute() or raw_path.anchor:
+        raise ValueError(
+            f"Absolute custom view output_path is not allowed: {candidate_str!r}"
+        )
+    if ".." in raw_path.parts:
+        raise ValueError(
+            f"Path traversal in custom view output_path is not allowed: {candidate_str!r}"
+        )
+    if len(raw_path.parts) < 2 or raw_path.parts[0] != ".cad-cache":
+        raise ValueError(
+            f"Custom view output_path must be inside '.cad-cache/': {candidate_str!r}"
+        )
+    if raw_path.suffix.lower() != ".png":
+        raise ValueError(
+            f"Custom view output_path must be a .png file: {candidate_str!r}"
+        )
+
+    ws_root = Path(workspace).resolve()
+    cache_dir = ws_root / ".cad-cache"
+    if cache_dir.is_symlink():
+        raise ValueError(
+            "Refusing custom view output_path: '.cad-cache' is a symlink"
+        )
+
+    candidate_abs = ws_root / raw_path
+    try:
+        resolved_dest = candidate_abs.resolve()
+    except RuntimeError as exc:
+        raise ValueError(
+            f"Cannot resolve custom view output_path {candidate_str!r}: {exc}"
+        ) from exc
+
+    if not resolved_dest.is_relative_to(cache_dir) or resolved_dest == cache_dir:
+        raise ValueError(
+            f"Custom view output_path resolves outside '.cad-cache/': {candidate_str!r}"
+        )
+    if resolved_dest.suffix.lower() != ".png":
+        raise ValueError(
+            f"Resolved custom view output_path must be a .png file: {candidate_str!r}"
+        )
+    if resolved_dest.is_dir():
+        raise ValueError(
+            f"Custom view output_path points to a directory: {candidate_str!r}"
+        )
+
+    if tool_path:
+        model_raw = Path(tool_path)
+        model_abs = model_raw if model_raw.is_absolute() else (ws_root / model_raw)
+        model_resolved = model_abs.resolve()
+        if resolved_dest == model_resolved or candidate_abs == model_abs:
+            raise ValueError(
+                f"Custom view output_path collides with model path: {candidate_str!r}"
+            )
+
+    return resolved_dest.relative_to(ws_root).as_posix()
+
+
 def _invoke_suggested_custom_view(
     toolset: CadToolset,
     tool_path: str,
@@ -361,6 +448,12 @@ def _invoke_suggested_custom_view(
     iteration: int,
 ) -> dict[str, Any] | None:
     """Call toolset.render_custom_view using either flat camera or structured payload."""
+    safe_output_path = _validate_custom_view_output_path(
+        toolset.workspace,
+        tool_path,
+        suggestion.get("output_path"),
+        iteration,
+    )
     if "camera" in suggestion and isinstance(suggestion["camera"], dict):
         camera = suggestion["camera"]
     else:
@@ -375,8 +468,7 @@ def _invoke_suggested_custom_view(
         highlight_entities=suggestion.get("highlight_entities"),
         bodies=suggestion.get("bodies"),
         path=tool_path,
-        output_path=suggestion.get("output_path")
-        or f".cad-cache/custom_view_iter_{iteration}.png",
+        output_path=safe_output_path,
     )
 
 
@@ -448,53 +540,29 @@ class AgentLoop:
         final_report: BuildReport | None = None
         total_tokens = 0
         max_iters = max(1, self.config.max_iterations)
+        wrote_model = False
+        succeeded = False
+        rolled_back = False
 
-        for iteration in range(1, max_iters + 1):
-            iter_start = time.monotonic()
-            response = self.llm.generate_model_edit(
-                system_prompt=_SYSTEM_PROMPT,
-                messages=list(messages),
-            )
-            prompt_tokens = response.prompt_tokens
-            completion_tokens = response.completion_tokens
-            total_tokens += prompt_tokens + completion_tokens
-            messages.append({"role": "assistant", "content": response.content})
-
-            candidate = (
-                response.code_update
-                if response.code_update is not None
-                else extract_code_update(response.content)
-            )
-            if candidate is None:
-                err_msg = "LLM response did not contain a Python code block or diff patch."
-                iterations.append(
-                    IterationRecord(
-                        iteration=iteration,
-                        stage_reached=0,
-                        ok=False,
-                        errors=[err_msg],
-                        visual_critique=None,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
-                    )
+        try:
+            for iteration in range(1, max_iters + 1):
+                iter_start = time.monotonic()
+                response = self.llm.generate_model_edit(
+                    system_prompt=_SYSTEM_PROMPT,
+                    messages=list(messages),
                 )
-                messages.append(
-                    {
-                        "role": "user",
-                        "content": (
-                            f"{err_msg} Provide the full `model.py` inside a "
-                            "```python ... ``` fenced code block."
-                        ),
-                    }
-                )
-                continue
+                prompt_tokens = response.prompt_tokens
+                completion_tokens = response.completion_tokens
+                total_tokens += prompt_tokens + completion_tokens
+                messages.append({"role": "assistant", "content": response.content})
 
-            if is_unified_diff(candidate):
-                try:
-                    new_source = apply_unified_diff(current_source or "", candidate)
-                except ValueError as exc:
-                    err_msg = f"Failed to apply unified diff patch: {exc}"
+                candidate = (
+                    response.code_update
+                    if response.code_update is not None
+                    else extract_code_update(response.content)
+                )
+                if candidate is None:
+                    err_msg = "LLM response did not contain a Python code block or diff patch."
                     iterations.append(
                         IterationRecord(
                             iteration=iteration,
@@ -511,153 +579,192 @@ class AgentLoop:
                         {
                             "role": "user",
                             "content": (
-                                f"{err_msg}\nReturn the full updated `model.py` "
-                                "inside a ```python ... ``` block."
+                                f"{err_msg} Provide the full `model.py` inside a "
+                                "```python ... ``` fenced code block."
                             ),
                         }
                     )
                     continue
-            else:
-                new_source = candidate
 
-            target_path.parent.mkdir(parents=True, exist_ok=True)
-            target_path.write_text(new_source, encoding="utf-8")
-            current_source = new_source
-
-            raw_report = self.toolset.build_and_verify(
-                path=tool_path,
-                run_sweep=self.config.run_sweep,
-                kernel=active_kernel,
-            )
-            report = BuildReport.model_validate(raw_report)
-            final_report = report
-
-            # Short-circuit: never run visual critic when Stage 0, 1, or 2 fails.
-            if not report.ok:
-                diagnostic_text, iter_errors = _format_build_diagnostics(report)
-                iterations.append(
-                    IterationRecord(
-                        iteration=iteration,
-                        stage_reached=report.stage_reached,
-                        ok=False,
-                        errors=iter_errors,
-                        visual_critique=None,
-                        prompt_tokens=prompt_tokens,
-                        completion_tokens=completion_tokens,
-                        elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
-                    )
-                )
-                messages.append({"role": "user", "content": diagnostic_text})
-                continue
-
-            # Stages 0-2 passed; run Stage 3 visual critic if enabled.
-            critique: VisualCritique | None = None
-            if self.config.enable_visual_critic:
-                sheet_str = report.artifacts.get("contact_sheet", "")
-                critique = self.llm.critique_contact_sheet(
-                    brief=brief,
-                    image_path=Path(sheet_str),
-                    report_summary=_summarize_report_for_critic(report),
-                    rubric=self.config.rubric,
-                )
-                custom_view_info: dict[str, Any] | None = None
-                if critique.suggested_custom_view:
+                if is_unified_diff(candidate):
                     try:
-                        custom_view_info = _invoke_suggested_custom_view(
-                            self.toolset,
-                            tool_path,
-                            critique.suggested_custom_view,
-                            iteration,
+                        new_source = apply_unified_diff(current_source or "", candidate)
+                    except ValueError as exc:
+                        err_msg = f"Failed to apply unified diff patch: {exc}"
+                        iterations.append(
+                            IterationRecord(
+                                iteration=iteration,
+                                stage_reached=0,
+                                ok=False,
+                                errors=[err_msg],
+                                visual_critique=None,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens,
+                                elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
+                            )
                         )
-                    except (ValueError, RuntimeError, OSError) as exc:
-                        custom_view_info = {"ok": False, "error": str(exc)}
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    f"{err_msg}\nReturn the full updated `model.py` "
+                                    "inside a ```python ... ``` block."
+                                ),
+                            }
+                        )
+                        continue
+                else:
+                    new_source = candidate
 
-                if not critique.passed:
-                    iter_errors = list(critique.defects) or [
-                        critique.summary or "Visual critique rejected the render."
-                    ]
+                target_path.parent.mkdir(parents=True, exist_ok=True)
+                wrote_model = True
+                with target_path.open("w", encoding="utf-8", newline="") as handle:
+                    handle.write(new_source)
+                current_source = new_source
+
+                raw_report = self.toolset.build_and_verify(
+                    path=tool_path,
+                    run_sweep=self.config.run_sweep,
+                    kernel=active_kernel,
+                )
+                report = BuildReport.model_validate(raw_report)
+                final_report = report
+
+                # Short-circuit: never run visual critic when Stage 0, 1, or 2 fails.
+                if not report.ok:
+                    diagnostic_text, iter_errors = _format_build_diagnostics(report)
                     iterations.append(
                         IterationRecord(
                             iteration=iteration,
-                            stage_reached=3,
+                            stage_reached=report.stage_reached,
                             ok=False,
                             errors=iter_errors,
-                            visual_critique=critique,
+                            visual_critique=None,
                             prompt_tokens=prompt_tokens,
                             completion_tokens=completion_tokens,
                             elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
                         )
                     )
-                    defect_lines = "\n".join(f"- {d}" for d in iter_errors)
-                    extra_view = ""
-                    if custom_view_info and custom_view_info.get("ok"):
-                        extra_view = (
-                            f"\nRendered requested custom view at: "
-                            f"{custom_view_info['image_path']}"
-                        )
-                    messages.append(
-                        {
-                            "role": "user",
-                            "content": (
-                                "## Stage 3 Visual Critique Failed\n"
-                                f"Summary: {critique.summary}\n"
-                                f"Defects:\n{defect_lines}{extra_view}\n\n"
-                                "Fix these visual defects and return the updated `model.py` "
-                                "in a ```python ... ``` block."
-                            ),
-                        }
-                    )
+                    messages.append({"role": "user", "content": diagnostic_text})
                     continue
 
-            iterations.append(
-                IterationRecord(
-                    iteration=iteration,
-                    stage_reached=3 if critique is not None else report.stage_reached,
-                    ok=True,
-                    errors=[],
-                    visual_critique=critique,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=completion_tokens,
-                    elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
+                # Stages 0-2 passed; run Stage 3 visual critic if enabled.
+                critique: VisualCritique | None = None
+                if self.config.enable_visual_critic:
+                    sheet_str = report.artifacts.get("contact_sheet", "")
+                    critique = self.llm.critique_contact_sheet(
+                        brief=brief,
+                        image_path=Path(sheet_str),
+                        report_summary=_summarize_report_for_critic(report),
+                        rubric=self.config.rubric,
+                    )
+                    custom_view_info: dict[str, Any] | None = None
+                    if critique.suggested_custom_view:
+                        try:
+                            custom_view_info = _invoke_suggested_custom_view(
+                                self.toolset,
+                                tool_path,
+                                critique.suggested_custom_view,
+                                iteration,
+                            )
+                        except (ValueError, RuntimeError, OSError) as exc:
+                            custom_view_info = {"ok": False, "error": str(exc)}
+
+                    if not critique.passed:
+                        iter_errors = list(critique.defects) or [
+                            critique.summary or "Visual critique rejected the render."
+                        ]
+                        iterations.append(
+                            IterationRecord(
+                                iteration=iteration,
+                                stage_reached=3,
+                                ok=False,
+                                errors=iter_errors,
+                                visual_critique=critique,
+                                prompt_tokens=prompt_tokens,
+                                completion_tokens=completion_tokens,
+                                elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
+                            )
+                        )
+                        defect_lines = "\n".join(f"- {d}" for d in iter_errors)
+                        extra_view = ""
+                        if custom_view_info and custom_view_info.get("ok"):
+                            extra_view = (
+                                f"\nRendered requested custom view at: "
+                                f"{custom_view_info['image_path']}"
+                            )
+                        messages.append(
+                            {
+                                "role": "user",
+                                "content": (
+                                    "## Stage 3 Visual Critique Failed\n"
+                                    f"Summary: {critique.summary}\n"
+                                    f"Defects:\n{defect_lines}{extra_view}\n\n"
+                                    "Fix these visual defects and return the updated `model.py` "
+                                    "in a ```python ... ``` block."
+                                ),
+                            }
+                        )
+                        continue
+
+                iterations.append(
+                    IterationRecord(
+                        iteration=iteration,
+                        stage_reached=3 if critique is not None else report.stage_reached,
+                        ok=True,
+                        errors=[],
+                        visual_critique=critique,
+                        prompt_tokens=prompt_tokens,
+                        completion_tokens=completion_tokens,
+                        elapsed_ms=(time.monotonic() - iter_start) * 1000.0,
+                    )
                 )
-            )
-            diff_note = ""
-            if original_content is not None:
-                stats = self.git_guard.diff_stats(original_content, current_source)
-                diff_note = f" (+{stats['added']}/-{stats['removed']} lines)"
+                diff_note = ""
+                if original_content is not None:
+                    stats = self.git_guard.diff_stats(original_content, current_source)
+                    diff_note = f" (+{stats['added']}/-{stats['removed']} lines)"
+                result = AgentRunResult(
+                    ok=True,
+                    iterations=iterations,
+                    final_report=report,
+                    rolled_back=False,
+                    total_tokens=total_tokens,
+                    elapsed_ms=(time.monotonic() - run_start) * 1000.0,
+                    summary=(
+                        f"Converged in {iteration} iteration(s) on {active_kernel}"
+                        f"{diff_note}."
+                    ),
+                )
+                succeeded = True
+                return result
+
+            if self.config.git_guard and wrote_model:
+                self.git_guard.rollback(target_path, original_content)
+                rolled_back = True
+
+            last_stage = iterations[-1].stage_reached if iterations else 0
+            last_errors = "; ".join(iterations[-1].errors) if iterations else "no iterations"
             return AgentRunResult(
-                ok=True,
+                ok=False,
                 iterations=iterations,
-                final_report=report,
-                rolled_back=False,
+                final_report=final_report,
+                rolled_back=rolled_back,
                 total_tokens=total_tokens,
                 elapsed_ms=(time.monotonic() - run_start) * 1000.0,
                 summary=(
-                    f"Converged in {iteration} iteration(s) on {active_kernel}"
-                    f"{diff_note}."
+                    f"Failed to converge within {max_iters} iteration(s) "
+                    f"(last stage {last_stage}: {last_errors})."
+                    + (" Rolled back model.py." if rolled_back else "")
                 ),
             )
-
-        rolled_back = False
-        if self.config.git_guard:
-            self.git_guard.rollback(target_path, original_content)
-            rolled_back = True
-
-        last_stage = iterations[-1].stage_reached if iterations else 0
-        last_errors = "; ".join(iterations[-1].errors) if iterations else "no iterations"
-        return AgentRunResult(
-            ok=False,
-            iterations=iterations,
-            final_report=final_report,
-            rolled_back=rolled_back,
-            total_tokens=total_tokens,
-            elapsed_ms=(time.monotonic() - run_start) * 1000.0,
-            summary=(
-                f"Failed to converge within {max_iters} iteration(s) "
-                f"(last stage {last_stage}: {last_errors})."
-                + (" Rolled back model.py." if rolled_back else "")
-            ),
-        )
+        finally:
+            if (
+                self.config.git_guard
+                and wrote_model
+                and not succeeded
+                and not rolled_back
+            ):
+                self.git_guard.rollback(target_path, original_content)
 
     def run_edit(
         self,

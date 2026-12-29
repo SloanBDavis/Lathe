@@ -7,12 +7,14 @@ import subprocess
 from pathlib import Path
 
 import httpx
+import pytest
 from PIL import Image
 
 from cad.agent.llm import (
     HeuristicVisualCritic,
     LLMClient,
     LLMMessage,
+    LLMResponse,
     OpenAICompatibleClient,
     ScriptedLLMClient,
     VisualCritic,
@@ -24,9 +26,10 @@ from cad.agent.loop import (
     AgentLoop,
     AgentLoopConfig,
     GitGuard,
+    _invoke_suggested_custom_view,
 )
 from cad.agent.tools import CadToolset, SelectionStore
-from cad.runtime.models import SelectionContext
+from cad.runtime.models import BuildReport, BuildStageError, SelectionContext
 
 # --- Model fixtures used across tests ---
 
@@ -491,3 +494,468 @@ def test_openai_compatible_client_and_heuristic_critic(tmp_path: Path):
         report_summary={"ok": True, "bodies": [{"name": "box", "volume": 100.0}]},
     )
     assert offline_critique.passed is False
+
+
+def _stub_report(*, ok: bool, stage_reached: int = 2, sheet: Path | None = None) -> dict:
+    report = BuildReport(
+        ok=ok,
+        stage_reached=stage_reached,
+        kernel="occt",
+        model_path="model.py",
+        content_hash="stubhash",
+        build_time_ms=1.0,
+        params_values={},
+        params_schema={},
+        bodies=[],
+        interferences=[],
+        assertions=[],
+        artifacts={"contact_sheet": str(sheet)} if sheet is not None else {},
+        errors=[]
+        if ok
+        else [
+            BuildStageError(
+                stage=stage_reached, code="BUILD_FAILED", message="broken"
+            )
+        ],
+    )
+    return report.model_dump()
+
+
+def test_git_guard_preserves_crlf_and_removes_absent_model(tmp_path: Path):
+    """GitGuard preserves CRLF line endings on snapshot/rollback and removes new files."""
+    guard = GitGuard(tmp_path)
+
+    crlf_model = tmp_path / "crlf_model.py"
+    original_bytes = b"from cad.dsl import Part\r\n\r\ndef build(p):\r\n    return Part.box(10, 10, 10)\r\n"
+    crlf_model.write_bytes(original_bytes)
+
+    snap = guard.snapshot(crlf_model)
+    assert snap == original_bytes.decode("utf-8")
+    assert "\r\n" in snap
+
+    crlf_model.write_text("def broken(\n", encoding="utf-8")
+    guard.rollback(crlf_model, snap)
+    assert crlf_model.read_bytes() == original_bytes
+
+    absent_model = tmp_path / "absent_model.py"
+    assert guard.snapshot(absent_model) is None
+    absent_model.write_text("def broken(\n", encoding="utf-8")
+    assert absent_model.is_file()
+    guard.rollback(absent_model, None)
+    assert not absent_model.exists()
+
+
+def test_agent_loop_rolls_back_on_exceptions_and_respects_guard_opt_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """AgentLoop rolls back on any unsuccessful exit after a write and respects git_guard=False."""
+    original_crlf = b"x = 1\r\ny = 2\r\n"
+    broken_edit = "def broken(\n"
+
+    # 1. Verification raises RuntimeError on existing CRLF model -> restores exact CRLF bytes
+    ws_verify = tmp_path / "verify_err"
+    ws_verify.mkdir()
+    model_verify = ws_verify / "model.py"
+    model_verify.write_bytes(original_crlf)
+    toolset_verify = CadToolset(ws_verify)
+
+    def _boom_verify(**kwargs):
+        raise RuntimeError("verification crashed")
+
+    monkeypatch.setattr(toolset_verify, "build_and_verify", _boom_verify)
+    loop_verify = AgentLoop(
+        toolset=toolset_verify,
+        llm=ScriptedLLMClient(revisions=[broken_edit]),
+        config=AgentLoopConfig(max_iterations=2, git_guard=True, enable_visual_critic=False),
+    )
+    with pytest.raises(RuntimeError, match="verification crashed"):
+        loop_verify.run(model_path=model_verify, brief="Edit model")
+    assert model_verify.read_bytes() == original_crlf
+
+    # 2. Verification raises RuntimeError on absent model -> removes newly created file
+    ws_absent = tmp_path / "absent_err"
+    ws_absent.mkdir()
+    model_absent = ws_absent / "new_model.py"
+    toolset_absent = CadToolset(ws_absent)
+    monkeypatch.setattr(toolset_absent, "build_and_verify", _boom_verify)
+    loop_absent = AgentLoop(
+        toolset=toolset_absent,
+        llm=ScriptedLLMClient(revisions=[broken_edit]),
+        config=AgentLoopConfig(max_iterations=2, git_guard=True, enable_visual_critic=False),
+    )
+    with pytest.raises(RuntimeError, match="verification crashed"):
+        loop_absent.run(model_path=model_absent, brief="Create model")
+    assert not model_absent.exists()
+
+    # 3. Visual critique raises RuntimeError -> rolls back existing CRLF model
+    ws_critique = tmp_path / "critique_err"
+    ws_critique.mkdir()
+    model_critique = ws_critique / "model.py"
+    model_critique.write_bytes(original_crlf)
+    sheet_path = ws_critique / "sheet.png"
+    sheet_path.write_bytes(b"fake")
+    toolset_critique = CadToolset(ws_critique)
+    monkeypatch.setattr(
+        toolset_critique,
+        "build_and_verify",
+        lambda **kwargs: _stub_report(ok=True, stage_reached=2, sheet=sheet_path),
+    )
+
+    class _FailingCriticLLM(ScriptedLLMClient):
+        def critique_contact_sheet(self, **kwargs):
+            raise RuntimeError("critic failed")
+
+    loop_critique = AgentLoop(
+        toolset=toolset_critique,
+        llm=_FailingCriticLLM(revisions=[broken_edit]),
+        config=AgentLoopConfig(max_iterations=2, git_guard=True, enable_visual_critic=True),
+    )
+    with pytest.raises(RuntimeError, match="critic failed"):
+        loop_critique.run(model_path=model_critique, brief="Edit model")
+    assert model_critique.read_bytes() == original_crlf
+
+    # 4. Later edit request raises RuntimeError after iteration 1 wrote -> rolls back
+    ws_later = tmp_path / "later_edit_err"
+    ws_later.mkdir()
+    model_later = ws_later / "model.py"
+    model_later.write_bytes(original_crlf)
+    toolset_later = CadToolset(ws_later)
+    monkeypatch.setattr(
+        toolset_later,
+        "build_and_verify",
+        lambda **kwargs: _stub_report(ok=False, stage_reached=0),
+    )
+
+    class _FailSecondEditLLM(ScriptedLLMClient):
+        def generate_model_edit(self, *, system_prompt, messages):
+            if len(self.edit_calls) >= 1:
+                raise RuntimeError("second edit request failed")
+            return super().generate_model_edit(
+                system_prompt=system_prompt, messages=messages
+            )
+
+    loop_later = AgentLoop(
+        toolset=toolset_later,
+        llm=_FailSecondEditLLM(revisions=[broken_edit]),
+        config=AgentLoopConfig(max_iterations=3, git_guard=True, enable_visual_critic=False),
+    )
+    with pytest.raises(RuntimeError, match="second edit request failed"):
+        loop_later.run(model_path=model_later, brief="Edit model")
+    assert model_later.read_bytes() == original_crlf
+
+    # 5. Guard opt-out (git_guard=False) keeps writes on exception and on budget exhaustion
+    ws_optout = tmp_path / "optout"
+    ws_optout.mkdir()
+    model_optout = ws_optout / "model.py"
+    model_optout.write_bytes(original_crlf)
+    toolset_optout = CadToolset(ws_optout)
+    monkeypatch.setattr(toolset_optout, "build_and_verify", _boom_verify)
+    loop_optout = AgentLoop(
+        toolset=toolset_optout,
+        llm=ScriptedLLMClient(revisions=[broken_edit]),
+        config=AgentLoopConfig(max_iterations=2, git_guard=False, enable_visual_critic=False),
+    )
+    with pytest.raises(RuntimeError, match="verification crashed"):
+        loop_optout.run(model_path=model_optout, brief="Edit model")
+    assert model_optout.read_text(encoding="utf-8") == broken_edit
+
+    model_optout.write_bytes(original_crlf)
+    monkeypatch.setattr(
+        toolset_optout,
+        "build_and_verify",
+        lambda **kwargs: _stub_report(ok=False, stage_reached=0),
+    )
+    res_optout = loop_optout.run(model_path=model_optout, brief="Edit model")
+    assert res_optout.ok is False
+    assert res_optout.rolled_back is False
+    assert model_optout.read_text(encoding="utf-8") == broken_edit
+
+    # 6. Successful edit is kept when git_guard=True
+    ws_ok = tmp_path / "success_keep"
+    ws_ok.mkdir()
+    model_ok = ws_ok / "model.py"
+    model_ok.write_bytes(original_crlf)
+    toolset_ok = CadToolset(ws_ok)
+    monkeypatch.setattr(
+        toolset_ok,
+        "build_and_verify",
+        lambda **kwargs: _stub_report(ok=True, stage_reached=2),
+    )
+    good_edit = "x = 42\n"
+    loop_ok = AgentLoop(
+        toolset=toolset_ok,
+        llm=ScriptedLLMClient(
+            revisions=[LLMResponse(content=good_edit, code_update=good_edit)]
+        ),
+        config=AgentLoopConfig(max_iterations=2, git_guard=True, enable_visual_critic=False),
+    )
+    res_ok = loop_ok.run(model_path=model_ok, brief="Set x to 42")
+    assert res_ok.ok is True
+    assert res_ok.rolled_back is False
+    assert model_ok.read_text(encoding="utf-8") == good_edit
+
+
+def test_suggested_custom_view_path_validation_with_render_spy(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """_invoke_suggested_custom_view restricts outputs to safe PNGs inside .cad-cache/."""
+    ws = tmp_path / "workspace"
+    outside = tmp_path / "outside"
+    ws.mkdir()
+    outside.mkdir()
+    cache_dir = ws / ".cad-cache"
+    cache_dir.mkdir()
+    model_file = ws / "model.py"
+    model_file.write_text("x = 1\n", encoding="utf-8")
+
+    # Symlink escape fixtures
+    (cache_dir / "dir_escape").symlink_to(outside)
+    (cache_dir / "file_escape.png").symlink_to(outside / "pwn.png")
+    (cache_dir / "to_model.png").symlink_to(model_file)
+    (cache_dir / "ws_escape").symlink_to(ws)
+
+    toolset = CadToolset(ws)
+    render_calls: list[dict] = []
+
+    def _render_spy(**kwargs):
+        render_calls.append(kwargs)
+        return {"ok": True, "image_path": str(ws / kwargs["output_path"])}
+
+    monkeypatch.setattr(toolset, "render_custom_view", _render_spy)
+
+    unsafe_paths: list[object] = [
+        str(outside / "abs.png"),
+        "/tmp/escape.png",
+        "../escape.png",
+        ".cad-cache/../escape.png",
+        ".cad-cache/sub/../../escape.png",
+        "closeup.png",
+        "views/closeup.png",
+        ".cad-cache-evil/closeup.png",
+        ".cad-cache/not_png.txt",
+        ".cad-cache/model.py",
+        ".cad-cache/.png",
+        ".cad-cache/dir_escape/view.png",
+        ".cad-cache/file_escape.png",
+        ".cad-cache/to_model.png",
+        ".cad-cache/ws_escape/view.png",
+        "model.py",
+        "",
+        123,
+    ]
+
+    for bad_path in unsafe_paths:
+        with pytest.raises(ValueError):
+            _invoke_suggested_custom_view(
+                toolset,
+                "model.py",
+                {"camera": {"preset": "iso"}, "output_path": bad_path},
+                iteration=1,
+            )
+    assert render_calls == []
+
+    # Direct model collision when model itself sits inside .cad-cache/ with .png suffix
+    with pytest.raises(ValueError):
+        _invoke_suggested_custom_view(
+            toolset,
+            ".cad-cache/model.png",
+            {"camera": {"preset": "iso"}, "output_path": ".cad-cache/model.png"},
+            iteration=1,
+        )
+    assert render_calls == []
+
+    # Symlinked .cad-cache directory itself is also rejected before rendering
+    ws_sym = tmp_path / "ws_symlink_cache"
+    ws_sym.mkdir()
+    (ws_sym / ".cad-cache").symlink_to(outside)
+    sym_toolset = CadToolset(ws_sym)
+    monkeypatch.setattr(sym_toolset, "render_custom_view", _render_spy)
+    with pytest.raises(ValueError):
+        _invoke_suggested_custom_view(
+            sym_toolset,
+            "model.py",
+            {"camera": {"preset": "iso"}, "output_path": ".cad-cache/closeup.png"},
+            iteration=1,
+        )
+    with pytest.raises(ValueError):
+        _invoke_suggested_custom_view(
+            sym_toolset,
+            "model.py",
+            {"camera": {"preset": "iso"}},
+            iteration=1,
+        )
+    assert render_calls == []
+
+    # Safe names inside .cad-cache/ are preserved and forwarded to render_custom_view
+    res_named = _invoke_suggested_custom_view(
+        toolset,
+        "model.py",
+        {
+            "camera": {"preset": "iso", "zoom": 1.5},
+            "output_path": ".cad-cache/critic_closeup.png",
+        },
+        iteration=1,
+    )
+    assert res_named is not None and res_named["ok"] is True
+
+    res_nested = _invoke_suggested_custom_view(
+        toolset,
+        "model.py",
+        {
+            "camera": {"preset": "top"},
+            "output_path": ".cad-cache/views/detail.png",
+        },
+        iteration=2,
+    )
+    assert res_nested is not None and res_nested["ok"] is True
+
+    res_default = _invoke_suggested_custom_view(
+        toolset,
+        "model.py",
+        {"preset": "front"},
+        iteration=3,
+    )
+    assert res_default is not None and res_default["ok"] is True
+
+    assert [c["output_path"] for c in render_calls] == [
+        ".cad-cache/critic_closeup.png",
+        ".cad-cache/views/detail.png",
+        ".cad-cache/custom_view_iter_3.png",
+    ]
+
+    # End-to-end inside AgentLoop: unsafe VLM output_path is rejected without rendering
+    render_calls.clear()
+    sheet_path = cache_dir / "contact_sheet.png"
+    sheet_path.write_bytes(b"fake")
+    monkeypatch.setattr(
+        toolset,
+        "build_and_verify",
+        lambda **kwargs: _stub_report(ok=True, stage_reached=2, sheet=sheet_path),
+    )
+    llm_unsafe = ScriptedLLMClient(
+        revisions=["x = 1\n", "x = 2\n"],
+        visual_critiques=[
+            VisualCritique(
+                passed=False,
+                summary="Check outside path",
+                defects=["needs closeup"],
+                suggested_custom_view={
+                    "camera": {"preset": "iso"},
+                    "output_path": "../escape.png",
+                },
+            ),
+            VisualCritique(passed=True, summary="ok", defects=[]),
+        ],
+    )
+    loop = AgentLoop(
+        toolset=toolset,
+        llm=llm_unsafe,
+        config=AgentLoopConfig(max_iterations=2, enable_visual_critic=True, git_guard=True),
+    )
+    loop_res = loop.run(model_path=model_file, brief="Check unsafe view rejection")
+    assert loop_res.ok is True
+    assert render_calls == []
+    assert not (outside / "escape.png").exists()
+
+
+def test_openai_critic_verdict_validation_via_mock_transport(tmp_path: Path):
+    """OpenAICompatibleClient accepts only JSON boolean true as approval."""
+    png_path = tmp_path / "sheet.png"
+    Image.new("RGB", (64, 64), (246, 249, 252)).save(png_path, format="PNG")
+    report_summary = {"ok": True, "bodies": [{"name": "part", "volume": 100.0}]}
+
+    def _run_verdict(payload: dict) -> VisualCritique:
+        def handler(request: httpx.Request) -> httpx.Response:
+            return httpx.Response(
+                200,
+                json={
+                    "model": "test-vlm",
+                    "choices": [{"message": {"content": json.dumps(payload)}}],
+                },
+            )
+
+        with httpx.Client(transport=httpx.MockTransport(handler)) as http_client:
+            client = OpenAICompatibleClient(
+                api_key="sk-test",
+                base_url="https://example.invalid/v1",
+                vlm_model="test-vlm",
+                http_client=http_client,
+            )
+            return client.critique_contact_sheet(
+                brief="Plate with center hole",
+                image_path=png_path,
+                report_summary=report_summary,
+            )
+
+    # True boolean approves
+    ok_res = _run_verdict({"passed": True, "summary": "Verified.", "defects": []})
+    assert ok_res.passed is True
+    assert ok_res.defects == []
+
+    # False boolean rejects cleanly
+    false_res = _run_verdict(
+        {"passed": False, "summary": "Missing hole.", "defects": ["missing hole"]}
+    )
+    assert false_res.passed is False
+    assert false_res.defects == ["missing hole"]
+
+    # String "false" MUST NOT be treated as truthy approval
+    str_false = _run_verdict({"passed": "false", "defects": ["missing hole"]})
+    assert str_false.passed is False
+    assert "missing hole" in str_false.defects
+    assert any("non-boolean" in d.lower() for d in str_false.defects)
+    assert "non-boolean" in str_false.summary.lower()
+
+    # String "true" is also non-boolean and must fail with diagnostic
+    str_true = _run_verdict({"passed": "true", "summary": "Looks ok", "defects": []})
+    assert str_true.passed is False
+    assert any("non-boolean" in d.lower() for d in str_true.defects)
+    assert "non-boolean" in str_true.summary.lower()
+
+    # Integer 1 / None are non-boolean and must fail with diagnostic
+    int_res = _run_verdict({"passed": 1, "defects": []})
+    assert int_res.passed is False
+    assert any("non-boolean" in d.lower() for d in int_res.defects)
+
+    null_res = _run_verdict({"passed": None, "defects": []})
+    assert null_res.passed is False
+    assert any("non-boolean" in d.lower() for d in null_res.defects)
+
+    # Missing "passed" key must fail with diagnostic
+    missing_res = _run_verdict({"summary": "No verdict field", "defects": []})
+    assert missing_res.passed is False
+    assert any("missing" in d.lower() for d in missing_res.defects)
+    assert "missing" in missing_res.summary.lower()
+
+
+def test_apply_unified_diff_zero_length_insertions_and_context_checks():
+    """Zero-length old ranges insert at old_start (start, middle, end) while keeping context checks."""
+    original = "a\nb\n"
+
+    # Insert before line 1 (start)
+    assert apply_unified_diff(original, "@@ -0,0 +1 @@\n+x\n") == "x\na\nb\n"
+    # Insert after line 1 (middle)
+    assert apply_unified_diff(original, "@@ -1,0 +2 @@\n+x\n") == "a\nx\nb\n"
+    # Insert after line 2 (end)
+    assert apply_unified_diff(original, "@@ -2,0 +3 @@\n+x\n") == "a\nb\nx\n"
+    # Multi-line insertion in middle
+    assert apply_unified_diff(original, "@@ -1,0 +2,2 @@\n+x\n+y\n") == "a\nx\ny\nb\n"
+    # Multiple zero-length insertion hunks in one patch
+    multi_patch = "@@ -0,0 +1 @@\n+start\n@@ -1,0 +3 @@\n+mid\n@@ -2,0 +5 @@\n+end\n"
+    assert apply_unified_diff(original, multi_patch) == "start\na\nmid\nb\nend\n"
+    # Insertion into an empty string
+    assert apply_unified_diff("", "@@ -0,0 +1 @@\n+x\n") == "x\n"
+
+    # Out-of-range zero-length insertion is rejected
+    with pytest.raises(ValueError, match="out of range"):
+        apply_unified_diff(original, "@@ -3,0 +4 @@\n+x\n")
+
+    # Existing context and removal checks still apply
+    assert (
+        apply_unified_diff(original, "@@ -1,2 +1,3 @@\n a\n+x\n b\n")
+        == "a\nx\nb\n"
+    )
+    with pytest.raises(ValueError, match="context mismatch"):
+        apply_unified_diff(original, "@@ -1,2 +1,3 @@\n wrong\n+x\n b\n")
+    with pytest.raises(ValueError, match="removal mismatch"):
+        apply_unified_diff(original, "@@ -1,2 +1,2 @@\n-wrong\n+x\n b\n")

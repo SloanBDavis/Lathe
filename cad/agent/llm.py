@@ -148,7 +148,9 @@ def apply_unified_diff(original: str, patch: str) -> str:
 
         applied_hunk = True
         old_start = int(match.group("old_start"))
-        target_idx = max(old_start - 1, 0)
+        old_count_group = match.group("old_count")
+        old_count = int(old_count_group) if old_count_group is not None else 1
+        target_idx = old_start if old_count == 0 else max(old_start - 1, 0)
         if target_idx < src_idx or target_idx > len(orig_lines):
             raise ValueError(
                 f"Unified diff hunk out of range at line {old_start} "
@@ -550,13 +552,49 @@ class OpenAICompatibleClient:
                 suggested_custom_view=None,
             )
 
-        passed = bool(parsed.get("passed", False))
-        summary = str(parsed.get("summary") or ("Visual check passed." if passed else "Visual check failed."))
-        raw_defects = parsed.get("defects") or []
-        defects = [str(d) for d in raw_defects] if isinstance(raw_defects, list) else [str(raw_defects)]
+        raw_defects = parsed.get("defects")
+        if raw_defects is None:
+            defects: list[str] = []
+        elif isinstance(raw_defects, list):
+            defects = [str(d) for d in raw_defects]
+        else:
+            defects = [str(raw_defects)]
+
         suggested = parsed.get("suggested_custom_view")
         if suggested is not None and not isinstance(suggested, dict):
             suggested = None
+
+        if "passed" not in parsed:
+            diagnostic = (
+                "VLM critique response is missing required boolean 'passed' verdict."
+            )
+            defects.append(diagnostic)
+            return VisualCritique(
+                passed=False,
+                summary=diagnostic,
+                defects=defects,
+                suggested_custom_view=None,
+            )
+
+        raw_passed = parsed["passed"]
+        if not isinstance(raw_passed, bool):
+            diagnostic = (
+                "VLM critique response has non-boolean 'passed' verdict "
+                f"({type(raw_passed).__name__}: {raw_passed!r}); expected JSON boolean."
+            )
+            defects.append(diagnostic)
+            return VisualCritique(
+                passed=False,
+                summary=diagnostic,
+                defects=defects,
+                suggested_custom_view=None,
+            )
+
+        passed = raw_passed is True
+        summary = str(
+            parsed.get("summary")
+            or ("Visual check passed." if passed else "Visual check failed.")
+        )
         return VisualCritique(
             passed=passed,
             summary=summary,
