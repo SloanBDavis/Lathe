@@ -1,45 +1,63 @@
 # Implementation Tickets Index
 
-Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHITECTURE.md](../ARCHITECTURE.md). All four architectural phases are decomposed into 14 modular tickets with explicit file ownership so up to 3 tickets can execute in parallel in separate git worktrees without merge conflicts.
+Complete end-to-end breakdown of Lathe (the Agent-Native CAD system specified in [ARCHITECTURE.md](../ARCHITECTURE.md)) and its OCCT 8.0 kernel expansion ([COVERAGE.md](../COVERAGE.md)). All 26 feature tickets (`T001`–`T026`) and 21 review/hardening fix tickets (`F001`–`F021`) are complete.
 
-## Ticket Table
+## Feature Tickets (`T001`–`T026`)
 
-| ID | Title | Status | Dependencies | File |
-| :--- | :--- | :--- | :--- | :--- |
-| T001 | Project Scaffold, Kernel Protocol & Conformance Suite | done | none | [T001-project-scaffold-and-kernel-protocol.md](T001-project-scaffold-and-kernel-protocol.md) |
-| T002 | Native OCCT Kernel Backend (`OcctKernel`) | done | T001 | [T002-occt-kernel-backend.md](T002-occt-kernel-backend.md) |
-| T003 | Second Swappable Kernel (`ManifoldKernel`) & External Adapters | done | T001 | [T003-manifold-kernel-and-external-adapters.md](T003-manifold-kernel-and-external-adapters.md) |
-| T004 | Runtime Schemas, GLB/PickMap Artifacts & Headless Renderer | done | T001 | [T004-runtime-models-artifacts-and-renderer.md](T004-runtime-models-artifacts-and-renderer.md) |
-| T005 | Python Modeling DSL (`cad/dsl/`) | done | T001, T002 | [T005-python-modeling-dsl.md](T005-python-modeling-dsl.md) |
-| T006 | Thin Browser Viewer Frontend (`viewer/`) | done | T004 | [T006-thin-threejs-browser-viewer.md](T006-thin-threejs-browser-viewer.md) |
-| T007 | Sandboxed Build & Verification Runtime (`cad/runtime/sandbox.py`) | done | T002, T004, T005 | [T007-sandboxed-build-and-verify-runtime.md](T007-sandboxed-build-and-verify-runtime.md) |
-| T008 | Agent Tool Surface & MCP Stdio Server (`cad/agent/`) | done | T007 | [T008-agent-tools-and-mcp-server.md](T008-agent-tools-and-mcp-server.md) |
-| T009 | Autonomous Agent Edit-Verify-Fix Loop (`cad/agent/loop.py`) | done | T008 | [T009-autonomous-agent-loop.md](T009-autonomous-agent-loop.md) |
-| T010 | Local FastAPI + WebSocket Daemon (`cad/server/`) | done | T008 | [T010-local-fastapi-websocket-server.md](T010-local-fastapi-websocket-server.md) |
-| T011 | Eval Corpus: Tier 1 & Tier 2 Real-Part Cases (11 Parts) | done | T005, T007 | [T011-eval-corpus-tier1-and-tier2.md](T011-eval-corpus-tier1-and-tier2.md) |
-| T012 | Eval Corpus: Tier 3 & Tier 4 Assemblies, Revisions & STEP (9 Cases) | done | T005, T007 | [T012-eval-corpus-tier3-and-tier4.md](T012-eval-corpus-tier3-and-tier4.md) |
-| T013 | Eval Runner, Scorecard & Head-to-Head Kernel Comparison | done | T003, T007, T009, T011, T012 | [T013-eval-runner-and-kernel-comparison.md](T013-eval-runner-and-kernel-comparison.md) |
-| T014 | Unified CLI Entrypoint & End-to-End Integration Suite | done | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
-| F001 | Fix `OcctKernel` Face Orientation Collisions, Outward Shell, Validation & XCAF Instance Names | done | T002 | [F001-occt-kernel-correctness-fixes.md](F001-occt-kernel-correctness-fixes.md) |
-| F002 | Fix `ManifoldKernel` Hole Winding, 3D Loft Alignment, Boolean Cylinder Classification, Non-Orthogonal Draft & Axis-Crossing Revolve | done | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
-| F003 | Fix Sandbox Runtime Entity ID Consistency, Per-Sample Sweep Isolation, Stage 1 Error Handling & Cache Preservation | done | T007 | [F003-sandbox-runtime-correctness-fixes.md](F003-sandbox-runtime-correctness-fixes.md) |
-| F004 | Verify that Tier 4 models use the STEP fixture | done | T012 | [F004-step-import-verification.md](F004-step-import-verification.md) |
-| F005 | Preserve complete rendered cache entries and repair F003 acceptance | done | F003 | [F005-sandbox-cache-consistency.md](F005-sandbox-cache-consistency.md) |
-| F006 | Guard agent edits and validate critic responses and diff insertions | done | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
-| F007 | Wire the default prompt runner and protect model and export writes | done | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
-| F008 | Grade the visual rubric independently in agent evals | done | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
-| F009 | Reject custom view outputs hard-linked to the model | done | F006 | [F009-agent-view-hard-links.md](F009-agent-view-hard-links.md) |
-| F010 | Reject hard-linked STEP targets and shadowed parameter defaults | done | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
-| F011 | Protect CLI model sources and eval baselines from output collisions | done | T014 | [F011-cli-output-collisions.md](F011-cli-output-collisions.md) |
-| F012 | Reject global PARAMS rebinding in nested scopes | done | F010 | [F012-server-global-params-rebinding.md](F012-server-global-params-rebinding.md) |
-| F013 | Fix `OcctKernel` Single-Solid & Non-Manifold Validation, 2D Sketch Winding Extrusion, and Kernel Contract Parity | done | none | [F013-occt-validity-winding-and-contract-fixes.md](F013-occt-validity-winding-and-contract-fixes.md) |
-| F014 | Fix `ManifoldKernel` Single-Solid & Non-Manifold Validation, 2D Sketch Integrity, Rigid Transforms & Interference Parity | todo | F013 | [F014-manifold-validity-sketch-and-contract-fixes.md](F014-manifold-validity-sketch-and-contract-fixes.md) |
-| F015 | Fix DSL & Runtime Verification Correctness, Deduplicate Interference Checks, and Add `Assembly.bbox()` / Degree Transform Helper | todo | F013 | [F015-dsl-runtime-verification-correctness-and-dedup.md](F015-dsl-runtime-verification-correctness-and-dedup.md) |
-| T015 | Minimum Clearance Verification, `Param` Enum Choices & CLI/Toolset Ergonomics | todo | F015 | [T015-minimum-clearance-param-enums-and-cli-ergonomics.md](T015-minimum-clearance-param-enums-and-cli-ergonomics.md) |
-| T016 | Articulated Assembly Kinematics, Joints/Mates, Named Poses, Motion Sweeps & Grouped Exploded Views | todo | T015 | [T016-articulated-kinematics-joints-poses-and-exploded-groups.md](T016-articulated-kinematics-joints-poses-and-exploded-groups.md) |
-| T017 | Engineering Materials, Assembly Mass Properties (Parallel-Axis Inertia), BOM Export & XCAF STEP Assembly Wiring | todo | T016, T019 | [T017-materials-mass-properties-and-bom-export.md](T017-materials-mass-properties-and-bom-export.md) |
-| T018 | Standard Mechanical Features (ISO Holes, Counterbore/Countersink, Grid Patterns, Ribs) & 2D Sketch Helpers | todo | F015 | [T018-standard-mechanical-features-and-sketch-helpers.md](T018-standard-mechanical-features-and-sketch-helpers.md) |
-| T019 | Hierarchical Colored XCAF STEP Assembly Export with Prototype Instancing | todo | F013, F014 | [T019-xcaf-hierarchical-colored-step-export.md](T019-xcaf-hierarchical-colored-step-export.md) |
+| ID | Title | Status | Commit | Dependencies | File |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| T001 | Project Scaffold, Kernel Protocol & Conformance Suite | Done | `29b2310` | none | [T001-project-scaffold-and-kernel-protocol.md](T001-project-scaffold-and-kernel-protocol.md) |
+| T002 | Native OCCT Kernel Backend (`OcctKernel`) | Done | `d902571` | T001 | [T002-occt-kernel-backend.md](T002-occt-kernel-backend.md) |
+| T003 | Second Swappable Kernel (`ManifoldKernel`) & External Adapters | Done | `d832c41` | T001 | [T003-manifold-kernel-and-external-adapters.md](T003-manifold-kernel-and-external-adapters.md) |
+| T004 | Runtime Schemas, GLB/PickMap Artifacts & Headless Renderer | Done | `455f936` | T001 | [T004-runtime-models-artifacts-and-renderer.md](T004-runtime-models-artifacts-and-renderer.md) |
+| T005 | Python Modeling DSL (`cad/dsl/`) | Done | `f44594a` | T001, T002 | [T005-python-modeling-dsl.md](T005-python-modeling-dsl.md) |
+| T006 | Thin Browser Viewer Frontend (`viewer/`) | Done | `97a58c1` | T004 | [T006-thin-threejs-browser-viewer.md](T006-thin-threejs-browser-viewer.md) |
+| T007 | Sandboxed Build & Verification Runtime (`cad/runtime/sandbox.py`) | Done | `f0521f6` | T002, T004, T005 | [T007-sandboxed-build-and-verify-runtime.md](T007-sandboxed-build-and-verify-runtime.md) |
+| T008 | Agent Tool Surface & MCP Stdio Server (`cad/agent/`) | Done | `878fa00` | T007 | [T008-agent-tools-and-mcp-server.md](T008-agent-tools-and-mcp-server.md) |
+| T009 | Autonomous Agent Edit-Verify-Fix Loop (`cad/agent/loop.py`) | Done | `fe13ae6` | T008 | [T009-autonomous-agent-loop.md](T009-autonomous-agent-loop.md) |
+| T010 | Local FastAPI + WebSocket Daemon (`cad/server/`) | Done | `417d87f` | T008 | [T010-local-fastapi-websocket-server.md](T010-local-fastapi-websocket-server.md) |
+| T011 | Eval Corpus: Tier 1 & Tier 2 Real-Part Cases (11 Parts) | Done | `01960e8` | T005, T007 | [T011-eval-corpus-tier1-and-tier2.md](T011-eval-corpus-tier1-and-tier2.md) |
+| T012 | Eval Corpus: Tier 3 & Tier 4 Assemblies, Revisions & STEP (9 Cases) | Done | `fc154cf` | T005, T007 | [T012-eval-corpus-tier3-and-tier4.md](T012-eval-corpus-tier3-and-tier4.md) |
+| T013 | Eval Runner, Scorecard & Head-to-Head Kernel Comparison | Done | `b71ac57` | T003, T007, T009, T011, T012 | [T013-eval-runner-and-kernel-comparison.md](T013-eval-runner-and-kernel-comparison.md) |
+| T014 | Unified CLI Entrypoint & End-to-End Integration Suite | Done | `73fadc4` | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
+| T015 | Minimum Clearance Verification, `Param` Enum Choices & CLI/Toolset Ergonomics | Done | `8d5a6f9` | F015 | [T015-minimum-clearance-param-enums-and-cli-ergonomics.md](T015-minimum-clearance-param-enums-and-cli-ergonomics.md) |
+| T016 | Articulated Assembly Kinematics, Joints/Mates, Named Poses, Motion Sweeps & Grouped Exploded Views | Done | `3cbea40` | T015 | [T016-articulated-kinematics-joints-poses-and-exploded-groups.md](T016-articulated-kinematics-joints-poses-and-exploded-groups.md) |
+| T017 | Engineering Materials, Assembly Mass Properties (Parallel-Axis Inertia), BOM Export & XCAF STEP Assembly Wiring | Done | `76e5f7f` | T016, T019 | [T017-materials-mass-properties-and-bom-export.md](T017-materials-mass-properties-and-bom-export.md) |
+| T018 | Standard Mechanical Features (ISO Holes, Counterbore/Countersink, Grid Patterns, Ribs) & 2D Sketch Helpers | Done | `7a307d9` | F015 | [T018-standard-mechanical-features-and-sketch-helpers.md](T018-standard-mechanical-features-and-sketch-helpers.md) |
+| T019 | Hierarchical Colored XCAF STEP Assembly Export with Prototype Instancing | Done | `726e9c0` | F013, F014 | [T019-xcaf-hierarchical-colored-step-export.md](T019-xcaf-hierarchical-colored-step-export.md) |
+| T020 | 3D Curves, Helices, Torus/Wedge Primitives, Advanced Pipe/Sweep, Guide-Curve Loft & ISO Threads | Done | `0df9a25` | T018, T019 | [T020-3d-curves-helices-advanced-sweep-and-loft.md](T020-3d-curves-helices-advanced-sweep-and-loft.md) |
+| T021 | Variable-Radius Fillets, Distance-Angle Chamfers, Fillet Diagnostics, 3D Offset & Surface Thickening | Done | `7bdbb7b` | T019 | [T021-advanced-fillets-chamfers-offset-and-thicken.md](T021-advanced-fillets-chamfers-offset-and-thicken.md) |
+| T022 | Freeform NURBS/Bezier Surfaces, Coons/Filling Patches & Surface-to-Solid Sewing | Done | `5f9ee74` | T021 | [T022-nurbs-surfaces-filling-sewing-and-surface-to-solid.md](T022-nurbs-surfaces-filling-sewing-and-surface-to-solid.md) |
+| T023 | Fuzzy Booleans, General Splitter, Sectioning, Projection/Wrap/Emboss, Shape Healing & Defeaturing | Done | `4f02e82` | T020, T021 | [T023-fuzzy-booleans-split-section-projection-healing-and-defeaturing.md](T023-fuzzy-booleans-split-section-projection-healing-and-defeaturing.md) |
+| T024 | Principal Inertia, Point-in-Solid Classification, Surface/Curve Curvature & Topology Adjacency Queries | Done | `b3e2cde` | T019 | [T024-geometric-queries-curvature-classification-and-adjacency.md](T024-geometric-queries-curvature-classification-and-adjacency.md) |
+| T025 | 2D Hidden Line Removal (HLR) Projections & Pure-Python SVG / DXF Technical Drawing Export | Done | `24f3aa1` | T023 | [T025-hlr-2d-projections-and-svg-dxf-drawing-export.md](T025-hlr-2d-projections-and-svg-dxf-drawing-export.md) |
+| T026 | Multi-Format Interop (IGES, BREP, STL, glTF, OBJ, AP242 Materials) & Adaptive Meshing Controls | Done | `e087aff` | T017, T019 | [T026-multi-format-interop-xcaf-metadata-and-meshing-controls.md](T026-multi-format-interop-xcaf-metadata-and-meshing-controls.md) |
+
+## Fix Tickets (`F001`–`F021`)
+
+| ID | Description | Status | Commit | Fixes | File |
+| :--- | :--- | :---: | :---: | :--- | :--- |
+| F001 | Fix `OcctKernel` face orientation collisions, outward shell, validation & XCAF instance names | Done | `7f46a0c` | T002 | [F001-occt-kernel-correctness-fixes.md](F001-occt-kernel-correctness-fixes.md) |
+| F002 | Fix `ManifoldKernel` hole winding, 3D loft alignment, boolean cylinder classification, non-orthogonal draft & axis-crossing revolve | Done | `ec7b859` | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
+| F003 | Fix sandbox runtime entity ID consistency, per-sample sweep isolation, Stage 1 error handling & cache preservation | Done | `76e8e25` | T007 | [F003-sandbox-runtime-correctness-fixes.md](F003-sandbox-runtime-correctness-fixes.md) |
+| F004 | Verify that Tier 4 models use the STEP fixture | Done | `525db38` | T012 | [F004-step-import-verification.md](F004-step-import-verification.md) |
+| F005 | Preserve complete rendered cache entries and repair F003 acceptance | Done | `be64df8` | F003 | [F005-sandbox-cache-consistency.md](F005-sandbox-cache-consistency.md) |
+| F006 | Guard agent edits and validate critic responses and diff insertions | Done | `cbb98f7` | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
+| F007 | Wire the default prompt runner and protect model and export writes | Done | `193f31f` | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
+| F008 | Grade the visual rubric independently in agent evals | Done | `c79f90b` | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
+| F009 | Reject custom view outputs hard-linked to the model | Done | `e6a694d` | F006 | [F009-agent-view-hard-links.md](F009-agent-view-hard-links.md) |
+| F010 | Reject hard-linked STEP targets and shadowed parameter defaults | Done | `771eb33` | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
+| F011 | Protect CLI model sources and eval baselines from output collisions | Done | `2ff369f` | T014 | [F011-cli-output-collisions.md](F011-cli-output-collisions.md) |
+| F012 | Reject global `PARAMS` rebinding in nested scopes | Done | `65534dd` | F010 | [F012-server-global-params-rebinding.md](F012-server-global-params-rebinding.md) |
+| F013 | Fix `OcctKernel` single-solid & non-manifold validation, 2D sketch winding extrusion, and kernel contract parity | Done | `08bdf5a` | T001, T002, F001 | [F013-occt-validity-winding-and-contract-fixes.md](F013-occt-validity-winding-and-contract-fixes.md) |
+| F014 | Fix `ManifoldKernel` single-solid & non-manifold validation, 2D sketch integrity, rigid transforms & interference parity | Done | `1c39ed6` | T003, F002 | [F014-manifold-validity-sketch-and-contract-fixes.md](F014-manifold-validity-sketch-and-contract-fixes.md) |
+| F015 | Fix DSL & runtime verification correctness, deduplicate interference checks, and add `Assembly.bbox()` / degree rotation helper | Done | `c500724` | T005, T007 | [F015-dsl-runtime-verification-correctness-and-dedup.md](F015-dsl-runtime-verification-correctness-and-dedup.md) |
+| F016 | Fix Wave 0+1 review findings: OCCT containment & vertex fan, Manifold edge contact/spline OOM/nested hole, and loft holes | Done | `14744d3` | F013, F014, F015 | [F016-wave01-review-correctness-fixes.md](F016-wave01-review-correctness-fixes.md) |
+| F017 | Fix Wave 2 review findings: displaced param sweep defaults and countersink / through-all hole cutters | Done | `15cd5a5` | T015, T018 | [F017-wave2-review-fixes.md](F017-wave2-review-fixes.md) |
+| F018 | Fix T016 kinematics review findings: empty pose sweeps, strict overlap tolerance, and ball/cylindrical joint defaults | Done | `20df09b` | T016 | [F018-t016-kinematics-review-fixes.md](F018-t016-kinematics-review-fixes.md) |
+| F019 | Fix Wave 3B–5A & server review findings: sweep defaults, BOM densities, fillet stations, ellipse closure, legacy keywords & param revert | Done | `b1f8b09` | F017, T017, T020, T021 | [F019-wave3b-5a-review-and-server-fixes.md](F019-wave3b-5a-review-and-server-fixes.md) |
+| F020 | Fix 16 Wave 6–7 review findings across freeform surfaces, BOP/healing/defeaturing, geometric queries & HLR drawings | Done | `f721189` (merged `b35dfc7`) | T022, T023, T024, T025 | [F020-wave6-7-review-fixes.md](F020-wave6-7-review-fixes.md) |
+| F021 | Fix 13 T026 interop & meshing review findings: glTF sidecar/source path safety, multi-body BREP, cavity nesting, sphere STL, per-part mesh quality & Manifold parity | Done | `0c57e73` (merged `48e2269`) | T026 | [F021-t026-interop-meshing-review-fixes.md](F021-t026-interop-meshing-review-fixes.md) |
 
 ## Dependency Graph & Parallel Waves
 
@@ -107,7 +125,7 @@ Wave 7 (Final Wiring & E2E Verification)
 
 ## Audit & Hardening Wave Plan (`F013`–`F015`, `T015`–`T019`)
 
-Derived from the Principal CAD Architect audit (`/workspace/cad-agent-runs/audit-2026-12-29/AUDIT_REPORT.md`). Every parallel wave below has **zero shared files** between sibling tickets so parallel Neon and Astra workers can execute in separate git worktrees without merge conflicts.
+Derived from the Principal CAD Architect audit. Every parallel wave below had **zero shared files** between sibling tickets so parallel workers could execute in separate git worktrees without merge conflicts.
 
 ```text
 Audit Wave 0 (Kernel Protocol + OCCT Correctness Gate)
@@ -152,9 +170,27 @@ Audit Wave 4 (Capstone Integration)
    tests/test_materials_bom.py)
 ```
 
-### Audit Wave File-Ownership Guardrails
+## OCCT 8.0 Kernel Expansion Waves (`T020`–`T026`, `F016`–`F021`)
 
-- **Wave 1 (`F014` ∥ `F015`):** `F014` touches only `cad/kernel/manifold.py` + `tests/test_kernel_manifold.py`; `F015` touches only `cad/dsl/*` + `cad/runtime/_worker.py` + DSL/sandbox tests.
-- **Wave 2 (`T015` ∥ `T018`):** `T015` owns `params.py`, `context.py`, `__init__.py`, `models.py`, `sandbox.py`, `tools.py`, `cli.py`, and `viewer/`; `T018` owns `features.py`, `sketch.py`, and `part.py` (methods attach directly to `Sketch` and `Part`, avoiding `__init__.py`).
-- **Wave 3 (`T016` ∥ `T019`):** `T016` owns `cad/dsl/kinematics.py`, `assembly.py`, `__init__.py`, `cad/runtime/renderer.py`, `_worker.py`; `T019` owns `cad/kernel/*` + `tests/test_step_xcaf.py`.
-- **Wave 4 (`T017`):** Integrates `materials.py` + `Assembly.bom()` / `Assembly.mass_properties()` + `cad bom` CLI + wires `T016` groups/colors into `T019` `export_step()`.
+All seven OCCT 8.0 expansion tickets landed behind dedicated `_occt_*.py` modules with follow-up correctness review passes (`F016`–`F021`). See [COVERAGE.md](../COVERAGE.md) for the complete before/after capability matrix.
+
+```text
+Wave 5 (Core Geometry, Features & Queries)
+  [T020] 3D Curves, Helices, Torus/Wedge, PipeShell, Guide-Loft & ISO Threads (_occt_curves.py, curves3d.py)
+  [T021] Variable Fillets, DA Chamfers, Diagnostics, 3D Offset & Thicken      (_occt_features.py)
+  [T024] Principal Inertia, Point-in-Solid, Curvature & Topology Adjacency    (_occt_queries.py, selectors.py)
+     │
+     ├──────────────────────────────────────────────────────┐
+     ▼                                                      ▼
+Wave 6 (Surfaces & Advanced Booleans/Healing)
+  [T022] NURBS/Bezier Surfaces, Coons/Filling & Sewing      [T023] Fuzzy Booleans, Splitter, Section,
+         (_occt_surfaces.py, surfaces.py)                          Projection, Wrap/Emboss, Healing & Defeaturing
+                                                                   (_occt_bop.py)
+     │                                                      │
+     └──────────────────────────┬───────────────────────────┘
+                                ▼
+Wave 7 (2D Drawings & Full Interop / Adaptive Meshing)
+  [T025] HLR 2D Projections & SVG / DXF Drawing Export      [T026] Multi-Format Interop (IGES/BREP/STL/
+         (_occt_hlr.py, drawing.py, cli `export-drawing`)          glTF/OBJ/AP242) & Adaptive Meshing
+                                                                   (_occt_interop.py, cli `export`)
+```
