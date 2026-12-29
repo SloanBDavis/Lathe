@@ -1,0 +1,14 @@
+id: t3_bench_vise
+tier: 3
+title: Parallel bench vise
+tags:
+- assembly
+- sliding
+- vise
+held_out_sweeps:
+- label: close
+  params:
+    jaw_opening: 8
+- label: open
+  params:
+    jaw_opening: 80

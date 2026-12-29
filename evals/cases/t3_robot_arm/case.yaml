@@ -1,0 +1,13 @@
+id: t3_robot_arm
+tier: 3
+title: Tabletop pick and place arm
+tags:
+- assembly
+- articulation
+- gripper
+held_out_sweeps:
+- label: reach
+  params:
+    shoulder_angle_deg: 47
+    jaw_opening: 32
+    upper_span: 175

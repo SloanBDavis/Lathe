@@ -1,0 +1,11 @@
+id: t3_pillow_block
+tier: 3
+title: Slotted pillow block
+tags:
+- assembly
+- clearance
+- bearing
+held_out_sweeps:
+- label: journal
+  params:
+    shaft_radius: 11.5

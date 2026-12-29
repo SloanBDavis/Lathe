@@ -1,0 +1,10 @@
+checks:
+- id: step
+  question: Is the reduced journal visible at one end?
+  required: true
+- id: slot
+  question: Does the slot run parallel to the shaft axis?
+  required: true
+- id: ends
+  question: Does the flat-bottomed slot stop short of both shoulders?
+  required: true

@@ -1,0 +1,15 @@
+id: t4_flange_face_pick
+tier: 4
+title: Thicken the selected flange
+tags:
+- revision
+- selection
+- holes
+held_out_sweeps:
+- label: pattern
+  params:
+    thickness: 16
+    bolt_count: 8
+starter_model: starter_model.py
+max_diff_lines: 60
+selection_file: selection.json

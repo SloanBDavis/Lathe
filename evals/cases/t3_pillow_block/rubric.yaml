@@ -1,0 +1,10 @@
+checks:
+- id: slots
+  question: Is an obround slot visible at each end of the foot?
+  required: true
+- id: bearing
+  question: Does the bushing sit concentrically in the rounded housing?
+  required: true
+- id: shaft
+  question: Does the shaft project on both sides with a collar on one end?
+  required: true

@@ -1,0 +1,14 @@
+id: t4_robot_arm_revision
+tier: 4
+title: Longer arm and wider grip
+tags:
+- revision
+- articulation
+- gripper
+held_out_sweeps:
+- label: pitch
+  params:
+    shoulder_angle_deg: 22
+    jaw_opening: 12
+starter_model: starter_model.py
+max_diff_lines: 60

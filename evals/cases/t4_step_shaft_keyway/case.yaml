@@ -1,0 +1,14 @@
+id: t4_step_shaft_keyway
+tier: 4
+title: Mill a shaft keyway
+tags:
+- revision
+- step
+- cut
+held_out_sweeps:
+- label: deeper
+  params:
+    depth: 4
+starter_model: starter_model.py
+max_diff_lines: 60
+fixture_module: fixture.py

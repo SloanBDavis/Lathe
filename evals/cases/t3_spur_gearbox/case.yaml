@@ -1,0 +1,17 @@
+id: t3_spur_gearbox
+tier: 3
+title: Two-to-one spur reducer
+tags:
+- assembly
+- gears
+- rotation
+held_out_sweeps:
+- label: rotate
+  params:
+    input_angle_deg: 5
+- label: resize
+  params:
+    input_teeth: 22
+    output_teeth: 44
+    module: 2.2
+    input_angle_deg: 7

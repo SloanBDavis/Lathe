@@ -1,0 +1,10 @@
+checks:
+- id: rim
+  question: Is a continuous circular rim visible around the holes?
+  required: true
+- id: bolts
+  question: Are six evenly spaced bolt holes visible?
+  required: true
+- id: hub
+  question: Does a raised concentric hub surround an open bore?
+  required: true

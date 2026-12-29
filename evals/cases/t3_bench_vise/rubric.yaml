@@ -1,0 +1,10 @@
+checks:
+- id: jaws
+  question: Are the clamping faces parallel and level?
+  required: true
+- id: guides
+  question: Are two rails visible below the screw?
+  required: true
+- id: handle
+  question: Does a transverse handle pass through the screw hub?
+  required: true

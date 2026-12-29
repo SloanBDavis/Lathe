@@ -1,0 +1,10 @@
+checks:
+- id: base
+  question: Is a raised turntable visible on a circular base?
+  required: true
+- id: links
+  question: Are the two links joined by a transverse elbow pin?
+  required: true
+- id: gripper
+  question: Are two parallel fingers separated by a clear opening?
+  required: true

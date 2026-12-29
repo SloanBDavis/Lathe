@@ -1,0 +1,12 @@
+{
+  "body": "flange",
+  "kind": "face",
+  "entity_id": 42,
+  "face_signature": "4e433ddddc6f68f5",
+  "geom_type": "plane",
+  "area_or_length": 5843.362335677017,
+  "centroid": [0, 0, 10],
+  "normal_or_axis": [0, 0, 1],
+  "hit_point": [30, 0, 10],
+  "provenance": "starter_model.py:12 (flange)"
+}

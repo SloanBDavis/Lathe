@@ -1,0 +1,10 @@
+checks:
+- id: radial
+  question: Are cylinders distributed radially around the center?
+  required: true
+- id: shaft
+  question: Is the propeller shaft centered on the crankcase?
+  required: true
+- id: layout
+  question: Are all cylinder banks present without displaced parts?
+  required: true

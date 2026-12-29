@@ -1,0 +1,13 @@
+id: t4_gearbox_revision
+tier: 4
+title: Three-to-one gearbox revision
+tags:
+- revision
+- gears
+- assembly
+held_out_sweeps:
+- label: rotate
+  params:
+    input_angle_deg: 6
+starter_model: starter_model.py
+max_diff_lines: 60

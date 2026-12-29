@@ -1,0 +1,14 @@
+id: t4_radial_engine_step
+tier: 4
+title: Radial engine STEP import
+tags:
+- assembly
+- step
+- latency
+held_out_sweeps:
+- label: translate
+  params:
+    axial_offset: 10
+starter_model: starter_model.py
+max_diff_lines: 60
+fixture_module: fixture.py

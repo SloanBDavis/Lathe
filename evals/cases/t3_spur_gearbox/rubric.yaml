@@ -1,0 +1,13 @@
+checks:
+- id: mesh
+  question: Do the smaller and larger gears mesh at their rims?
+  required: true
+- id: support
+  question: Do both shafts pass through both support plates?
+  required: true
+- id: mount
+  question: Are four mounting holes visible on the base?
+  required: true
+- id: spacing
+  question: Are annular spacers visible between gears and supports?
+  required: true
