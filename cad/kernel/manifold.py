@@ -22,6 +22,7 @@ from .protocol import (
     BBox,
     Bezier2D,
     Circle2D,
+    CoonsStyle,
     Curve2D,
     Curve3D,
     DistanceResult,
@@ -30,6 +31,7 @@ from .protocol import (
     EntityDescriptor,
     FaceId,
     FilletShape,
+    FillingContinuity,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -619,6 +621,122 @@ class ManifoldKernel:
     def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
         raise KernelError(
             "UNSUPPORTED_OP", "make_wire_3d", "Not supported by ManifoldKernel"
+        )
+
+    def make_bspline_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        u_degree: int = 3,
+        v_degree: int = 3,
+        weights: Sequence[Sequence[float]] | None = None,
+        u_periodic: bool = False,
+        v_periodic: bool = False,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_bspline_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def interpolate_surface(
+        self,
+        points: Sequence[Sequence[Vec3]],
+        *,
+        min_degree: int = 3,
+        max_degree: int = 8,
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "interpolate_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_bezier_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        weights: Sequence[Sequence[float]] | None = None,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_bezier_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_coons_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        style: CoonsStyle = "coons",
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_coons_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_filling_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        continuity: FillingContinuity = "g0",
+        support_faces: Sequence[tuple[int, FaceId]] = (),
+        constraint_points: Sequence[Vec3] = (),
+        degree: int = 3,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_filling_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_ruled_surface(self, wire_a: WireId, wire_b: WireId) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_ruled_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_extruded_surface(
+        self, wire: WireId, direction: Vec3, distance: float
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_extruded_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_revolved_surface(
+        self, wire: WireId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_revolved_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def make_planar_surface(
+        self, outer: WireId, holes: Sequence[WireId] = ()
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "make_planar_surface",
+            "Freeform surfaces are not supported by ManifoldKernel",
+        )
+
+    def sew_shapes(
+        self,
+        shapes: Sequence[ShapeId],
+        *,
+        tolerance: float = 1e-4,
+        make_solid: bool = True,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP",
+            "sew_shapes",
+            "Surface sewing is not supported by ManifoldKernel",
         )
 
     def _loop(self, key):

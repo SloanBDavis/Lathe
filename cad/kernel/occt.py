@@ -66,9 +66,10 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from . import _occt_curves, _occt_features
+from . import _occt_curves, _occt_features, _occt_surfaces
 from .protocol import (
     BBox,
+    CoonsStyle,
     Curve2D,
     Curve3D,
     DistanceResult,
@@ -76,6 +77,7 @@ from .protocol import (
     EntityDescriptor,
     FaceId,
     FilletShape,
+    FillingContinuity,
     Interference,
     KernelCapabilities,
     KernelError,
@@ -339,6 +341,7 @@ class OcctKernel:
             step_assembly_io=True,
             usd_brep_native=False,
             curves_3d=True,
+            freeform_surfaces=True,
         )
 
     def _register(self, arena, shape):
@@ -408,6 +411,117 @@ class OcctKernel:
     @_operation()
     def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
         return _occt_curves.make_wire_3d(self, curves)
+
+    @_operation()
+    def make_bspline_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        u_degree: int = 3,
+        v_degree: int = 3,
+        weights: Sequence[Sequence[float]] | None = None,
+        u_periodic: bool = False,
+        v_periodic: bool = False,
+    ) -> ShapeId:
+        return _occt_surfaces.make_bspline_surface(
+            self,
+            poles,
+            u_degree=u_degree,
+            v_degree=v_degree,
+            weights=weights,
+            u_periodic=u_periodic,
+            v_periodic=v_periodic,
+        )
+
+    @_operation()
+    def interpolate_surface(
+        self,
+        points: Sequence[Sequence[Vec3]],
+        *,
+        min_degree: int = 3,
+        max_degree: int = 8,
+        tolerance: float = 1e-4,
+    ) -> ShapeId:
+        return _occt_surfaces.interpolate_surface(
+            self,
+            points,
+            min_degree=min_degree,
+            max_degree=max_degree,
+            tolerance=tolerance,
+        )
+
+    @_operation()
+    def make_bezier_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        weights: Sequence[Sequence[float]] | None = None,
+    ) -> ShapeId:
+        return _occt_surfaces.make_bezier_surface(self, poles, weights=weights)
+
+    @_operation()
+    def make_coons_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        style: CoonsStyle = "coons",
+    ) -> ShapeId:
+        return _occt_surfaces.make_coons_surface(self, boundary_wires, style=style)
+
+    @_operation()
+    def make_filling_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        continuity: FillingContinuity = "g0",
+        support_faces: Sequence[tuple[int, FaceId]] = (),
+        constraint_points: Sequence[Vec3] = (),
+        degree: int = 3,
+    ) -> ShapeId:
+        return _occt_surfaces.make_filling_surface(
+            self,
+            boundary_wires,
+            continuity=continuity,
+            support_faces=support_faces,
+            constraint_points=constraint_points,
+            degree=degree,
+        )
+
+    @_operation()
+    def make_ruled_surface(self, wire_a: WireId, wire_b: WireId) -> ShapeId:
+        return _occt_surfaces.make_ruled_surface(self, wire_a, wire_b)
+
+    @_operation()
+    def make_extruded_surface(
+        self, wire: WireId, direction: Vec3, distance: float
+    ) -> ShapeId:
+        return _occt_surfaces.make_extruded_surface(self, wire, direction, distance)
+
+    @_operation()
+    def make_revolved_surface(
+        self, wire: WireId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId:
+        return _occt_surfaces.make_revolved_surface(
+            self, wire, axis_origin, axis_dir, angle_rad
+        )
+
+    @_operation()
+    def make_planar_surface(
+        self, outer: WireId, holes: Sequence[WireId] = ()
+    ) -> ShapeId:
+        return _occt_surfaces.make_planar_surface(self, outer, holes)
+
+    @_operation()
+    def sew_shapes(
+        self,
+        shapes: Sequence[ShapeId],
+        *,
+        tolerance: float = 1e-4,
+        make_solid: bool = True,
+    ) -> ShapeId:
+        return _occt_surfaces.sew_shapes(
+            self, shapes, tolerance=tolerance, make_solid=make_solid
+        )
 
     @_operation()
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:

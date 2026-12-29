@@ -19,6 +19,8 @@ Vec3 = tuple[float, float, float]
 Mat4 = tuple[float, ...]  # 16-element row-major rigid transform (mm)
 FilletShape = Literal["rational", "quasi_angular", "polynomial"]
 OffsetJoin = Literal["arc", "intersection"]
+FillingContinuity = Literal["g0", "g1", "g2"]
+CoonsStyle = Literal["stretch", "coons", "curved"]
 
 
 @dataclass(frozen=True)
@@ -263,6 +265,7 @@ class KernelCapabilities:
     step_assembly_io: bool
     usd_brep_native: bool
     curves_3d: bool = False
+    freeform_surfaces: bool = False
 
 
 InterferenceResult = Interference
@@ -303,6 +306,64 @@ class Kernel(Protocol):
     def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId: ...
     def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId: ...
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId: ...
+
+    # 1b. Freeform NURBS/Bezier Surfaces, Filling & Surface-to-Solid Sewing
+    def make_bspline_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        u_degree: int = 3,
+        v_degree: int = 3,
+        weights: Sequence[Sequence[float]] | None = None,
+        u_periodic: bool = False,
+        v_periodic: bool = False,
+    ) -> ShapeId: ...
+    def interpolate_surface(
+        self,
+        points: Sequence[Sequence[Vec3]],
+        *,
+        min_degree: int = 3,
+        max_degree: int = 8,
+        tolerance: float = 1e-4,
+    ) -> ShapeId: ...
+    def make_bezier_surface(
+        self,
+        poles: Sequence[Sequence[Vec3]],
+        *,
+        weights: Sequence[Sequence[float]] | None = None,
+    ) -> ShapeId: ...
+    def make_coons_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        style: CoonsStyle = "coons",
+    ) -> ShapeId: ...
+    def make_filling_surface(
+        self,
+        boundary_wires: Sequence[WireId],
+        *,
+        continuity: FillingContinuity = "g0",
+        support_faces: Sequence[tuple[int, FaceId]] = (),
+        constraint_points: Sequence[Vec3] = (),
+        degree: int = 3,
+    ) -> ShapeId: ...
+    def make_ruled_surface(self, wire_a: WireId, wire_b: WireId) -> ShapeId: ...
+    def make_extruded_surface(
+        self, wire: WireId, direction: Vec3, distance: float
+    ) -> ShapeId: ...
+    def make_revolved_surface(
+        self, wire: WireId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId: ...
+    def make_planar_surface(
+        self, outer: WireId, holes: Sequence[WireId] = ()
+    ) -> ShapeId: ...
+    def sew_shapes(
+        self,
+        shapes: Sequence[ShapeId],
+        *,
+        tolerance: float = 1e-4,
+        make_solid: bool = True,
+    ) -> ShapeId: ...
 
     # 2. 3D Primitives & Feature Generation
     def make_box(self, dx: float, dy: float, dz: float, plane: Plane) -> ShapeId: ...

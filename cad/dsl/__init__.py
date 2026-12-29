@@ -92,6 +92,7 @@ from .selectors import (
     Z,
 )
 from .sketch import Sketch
+from .surfaces import Surface
 
 __all__ = [
     "ABS",
@@ -161,6 +162,7 @@ __all__ = [
     "SolidSelector",
     "Spline2D",
     "Spline3D",
+    "Surface",
     "ValidationResult",
     "Vec3",
     "Wire3D",
