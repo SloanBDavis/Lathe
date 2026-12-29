@@ -1,0 +1,237 @@
+"""Optional native binding contracts for the build-scoped Kernel API.
+
+Expose an instance factory Kernel() (or SmApiBrep() for NVIDIA), or module
+functions with the protocol names and argument order below. The bridge owns
+the native handle arena, converts mm/Z-up/radians and protocol dataclasses,
+and translates SDK diagnostics to KernelError. No native pointers cross it.
+
+SMLib: wrap SmApiBrep curve/wire/face constructors, primitives, extrusion,
+revolution, skin (loft), sweep, boolean, blend, chamfer, shell, draft and
+placement operations. Use its topology traversal, manifold validator, mass
+properties and closest-point routines for queries. Return triangle/segment
+ranges from the USD BRep tessellator and use the PrelimBrep STEP converters.
+
+next.BREP.io: expose BREP_construction for profiles, primitives, sweeps,
+lofts and transforms, BREP_boolean for CSG and interference, BREP_blend
+for fillets/chamfers, BREP_offset for shell/draft, BREP_topology for
+traversal, validation, mass and tessellation, BREP_geometry for distance
+and native STEP I/O for named parts. Build the brep_kernel PyO3 extension
+with maturin in the Python environment running the build.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Mapping, Sequence
+from dataclasses import replace
+from importlib import import_module
+from typing import Literal
+
+from .protocol import (
+    BBox,
+    Curve2D,
+    DistanceResult,
+    EdgeId,
+    EntityDescriptor,
+    FaceId,
+    Interference,
+    KernelCapabilities,
+    KernelError,
+    MassProperties,
+    Mat4,
+    Plane,
+    ShapeId,
+    Tessellation,
+    ValidationResult,
+    Vec3,
+    WireId,
+)
+
+
+class _NativeAdapter:
+    name: str
+    modules: tuple[str, ...]
+    guidance: str
+    usd = False
+
+    def __init__(self):
+        self._native = None
+        self._version = "unavailable"
+        for module_name in self.modules:
+            try:
+                module = import_module(module_name)
+                factory = getattr(module, "Kernel", None) or getattr(
+                    module, "SmApiBrep", None
+                )
+                bridge = factory() if factory else module
+            except (ImportError, OSError):
+                continue
+            # A USD schema alone does not provide geometry operations.
+            if callable(getattr(bridge, "make_box", None)):
+                self._native = bridge
+                self._version = str(getattr(module, "__version__", "unknown"))
+                break
+
+    def capabilities(self) -> KernelCapabilities:
+        if hasattr(self._native, "capabilities"):
+            return replace(
+                self._native.capabilities(), name=self.name, usd_brep_native=self.usd
+            )
+        return KernelCapabilities(
+            self.name, self._version, False, False, False, False, False, self.usd
+        )
+
+    def _call(self, op, *args):
+        method = getattr(self._native, op, None)
+        if not callable(method):
+            msg = (
+                self.guidance
+                if self._native is None
+                else f"Installed {self.name} bridge lacks {op}"
+            )
+            raise KernelError("UNSUPPORTED_OP", op, msg)
+        return method(*args)
+
+    def close(self) -> None:
+        if hasattr(self._native, "close"):
+            self._native.close()
+
+    def last_face_history(self) -> Mapping[FaceId, tuple[FaceId, ...]] | None:
+        if hasattr(self._native, "last_face_history"):
+            return self._native.last_face_history()
+        return None
+
+    def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId:
+        return self._call("make_wire", curves, plane)
+
+    def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
+        return self._call("make_face", outer, holes)
+
+    def make_box(self, dx: float, dy: float, dz: float, plane: Plane) -> ShapeId:
+        return self._call("make_box", dx, dy, dz, plane)
+
+    def make_cylinder(self, radius: float, height: float, plane: Plane) -> ShapeId:
+        return self._call("make_cylinder", radius, height, plane)
+
+    def make_cone(self, r1: float, r2: float, height: float, plane: Plane) -> ShapeId:
+        return self._call("make_cone", r1, r2, height, plane)
+
+    def make_sphere(self, radius: float, center: Vec3) -> ShapeId:
+        return self._call("make_sphere", radius, center)
+
+    def extrude(
+        self, face: FaceId, distance: float, symmetric: bool = False
+    ) -> ShapeId:
+        return self._call("extrude", face, distance, symmetric)
+
+    def revolve(
+        self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId:
+        return self._call("revolve", face, axis_origin, axis_dir, angle_rad)
+
+    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
+        return self._call("sweep", profile, path)
+
+    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
+        return self._call("loft", profiles, ruled)
+
+    def boolean(
+        self,
+        op: Literal["union", "cut", "intersect"],
+        target: ShapeId,
+        tools: Sequence[ShapeId],
+    ) -> ShapeId:
+        return self._call("boolean", op, target, tools)
+
+    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
+        return self._call("fillet", shape, edges, radius)
+
+    def chamfer(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        d1: float,
+        d2: float | None = None,
+    ) -> ShapeId:
+        return self._call("chamfer", shape, edges, d1, d2)
+
+    def shell(
+        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+    ) -> ShapeId:
+        return self._call("shell", shape, open_faces, thickness)
+
+    def draft(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        pull_dir: Vec3,
+        angle_rad: float,
+        neutral_plane: Plane,
+    ) -> ShapeId:
+        return self._call("draft", shape, faces, pull_dir, angle_rad, neutral_plane)
+
+    def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:
+        return self._call("transform", shape, matrix)
+
+    def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId:
+        return self._call("mirror", shape, plane)
+
+    def entities(
+        self, shape: ShapeId, kind: Literal["solid", "face", "edge", "vertex"]
+    ) -> list[EntityDescriptor]:
+        return self._call("entities", shape, kind)
+
+    def validate(self, shape: ShapeId) -> ValidationResult:
+        return self._call("validate", shape)
+
+    def bounding_box(self, shape: ShapeId) -> BBox:
+        return self._call("bounding_box", shape)
+
+    def mass_properties(self, shape: ShapeId) -> MassProperties:
+        return self._call("mass_properties", shape)
+
+    def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:
+        return self._call("min_distance", a, b)
+
+    def interference(
+        self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
+    ) -> list[Interference]:
+        return self._call("interference", parts, clearance_tol)
+
+    def tessellate(
+        self,
+        shape: ShapeId,
+        linear_deflection: float = 0.05,
+        angular_deflection: float = 0.25,
+    ) -> Tessellation:
+        return self._call("tessellate", shape, linear_deflection, angular_deflection)
+
+    def import_step(self, path: str) -> dict[str, ShapeId]:
+        return self._call("import_step", path)
+
+    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
+        return self._call("export_step", parts, path)
+
+
+class SmlibKernel(_NativeAdapter):
+    """NVIDIA USD BRep via the SmApiBrep bridge documented above."""
+
+    name = "smlib"
+    modules = ("smlib", "pxr.UsdBrep")
+    usd = True
+    guidance = (
+        "NVIDIA USD BRep (SmApiBrep) native bindings not installed. "
+        "Install the NVIDIA USD BRep SDK with the smlib or pxr.UsdBrep "
+        "Python bridge and add its library directory to the loader path."
+    )
+
+
+class RustBrepKernel(_NativeAdapter):
+    """next.BREP.io via the brep_kernel PyO3 bridge documented above."""
+
+    name = "rust_brep"
+    modules = ("brep_kernel",)
+    guidance = (
+        "next.BREP.io PyO3 module 'brep_kernel' not installed. "
+        "Install its matching wheel or run maturin develop --release "
+        "in the brep_kernel binding project."
+    )

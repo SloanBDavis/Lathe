@@ -1,0 +1,1033 @@
+"""Faceted kernel. All coordinates and native mesh operations use doubles until display."""
+
+from __future__ import annotations
+
+import itertools
+import math
+import re
+from collections import defaultdict
+from collections.abc import Mapping, Sequence
+from functools import wraps
+from importlib.metadata import version
+from pathlib import Path
+from typing import Literal
+
+import manifold3d as m
+import numpy as np
+import trimesh
+from manifold3d import CrossSection, Manifold
+
+from .protocol import (
+    Arc2D,
+    BBox,
+    Circle2D,
+    Curve2D,
+    DistanceResult,
+    EdgeId,
+    EntityDescriptor,
+    FaceId,
+    Interference,
+    KernelCapabilities,
+    KernelError,
+    Line2D,
+    MassProperties,
+    Mat4,
+    Plane,
+    ShapeId,
+    Tessellation,
+    ValidationResult,
+    Vec3,
+    WireId,
+    compute_entity_signature,
+)
+
+
+def _operation(fn):
+    """Normalize native construction errors and invalid arena handles at the boundary."""
+
+    @wraps(fn)
+    def run(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except (
+            KeyError,
+            IndexError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            OSError,
+            m.ManifoldError,
+        ) as exc:
+            op = fn.__name__
+            code = {
+                "boolean": "BOOLEAN_FAILED",
+                "shell": "SHELL_FAILED",
+                "chamfer": "FILLET_FAILED",
+                "fillet": "FILLET_FAILED",
+                "export_step": "IO_ERROR",
+                "import_step": "IO_ERROR",
+            }.get(op, "INVALID_INPUT")
+            message = (
+                f"Unknown handle or key {exc}"
+                if isinstance(exc, KeyError)
+                else str(exc)
+            )
+            raise KernelError(code, op, message or "Invalid geometry") from exc
+
+    return run
+
+
+def _unit(v):
+    length = np.linalg.norm(v)
+    if length < 1e-12 or not np.isfinite(length):
+        raise ValueError("Degenerate direction")
+    return np.asarray(v) / length
+
+
+def _frame(plane):
+    z = _unit(plane.normal)
+    y = _unit(np.cross(z, plane.x_dir))
+    return np.column_stack((np.cross(y, z), y, z, plane.origin))
+
+
+def _world(points, plane):
+    return points @ _frame(plane)[:, :2].T + plane.origin
+
+
+def _sample(curve):
+    if isinstance(curve, Line2D):
+        return np.array([curve.start, curve.end], float)
+    if isinstance(curve, Circle2D):
+        if curve.radius <= 0:
+            raise ValueError("Radius must be positive")
+        t = np.linspace(0, math.tau, 65)
+        return curve.center + curve.radius * np.column_stack((np.cos(t), np.sin(t)))
+    if isinstance(curve, Arc2D):
+        points = np.array([curve.start, curve.mid, curve.end], float)
+        delta = points[1:] - points[0]
+        center = points[0] + np.linalg.solve(2 * delta, (delta**2).sum(axis=1))
+        start, mid, end = np.arctan2(*(points - center).T[::-1])
+        span = (end - start) % math.tau
+        if (mid - start) % math.tau > span:
+            span -= math.tau
+        t = np.linspace(
+            start, start + span, max(2, math.ceil(abs(span) * 64 / math.tau)) + 1
+        )
+        return center + np.linalg.norm(points[0] - center) * np.column_stack(
+            (np.cos(t), np.sin(t))
+        )
+
+    # Interpolating Catmull-Rom spline, with periodic or clamped end controls.
+    p = np.array(curve.points, float)
+    if curve.closed and np.allclose(p[0], p[-1]):
+        p = p[:-1]
+    if len(p) < 2:
+        raise ValueError("Spline needs at least two points")
+    controls = np.pad(
+        p,
+        ((1, 2 if curve.closed else 1), (0, 0)),
+        mode="wrap" if curve.closed else "edge",
+    )
+    t = np.arange(16)[:, None] / 16
+    spans = []
+    for i in range(len(controls) - 3):
+        a, b, c, d = controls[i : i + 4]
+        spans.append(
+            b
+            + 0.5
+            * t
+            * (c - a + t * (2 * a - 5 * b + 4 * c - d + t * (3 * (b - c) + d - a)))
+        )
+    return np.vstack([*spans, controls[-2]])
+
+
+def _mesh(body):
+    mesh = body.to_mesh64()
+    return trimesh.Trimesh(mesh.vert_properties[:, :3], mesh.tri_verts, process=False)
+
+
+def _body(vertices, triangles):
+    return Manifold(
+        m.Mesh64(
+            np.array(vertices, dtype=np.float64, order="C"),
+            np.array(triangles, dtype=np.uint64, order="C"),
+        )
+    )
+
+
+def _resample(p, n):
+    # Preserve corners while splitting the longest remaining intervals.
+    lengths = np.linalg.norm(np.roll(p, -1, axis=0) - p, axis=1)
+    counts = np.ones(len(p), int)
+    for _ in range(n - len(p)):
+        counts[np.argmax(lengths / counts)] += 1
+    return np.vstack(
+        [
+            np.linspace(a, b, num, endpoint=False)
+            for a, b, num in zip(p, np.roll(p, -1, axis=0), counts)
+        ]
+    )
+
+
+def _stitch(layers, bottom, top, closed=False):
+    """Join corresponding contours, retaining the reverse winding of holes."""
+    count = sum(map(len, bottom))
+    starts = np.cumsum([0] + list(map(len, bottom)))
+    i = np.arange(count)
+    j = i + 1
+    j[starts[1:] - 1] = starts[:-1]
+    triangles = []
+    for layer in range(len(layers) if closed else len(layers) - 1):
+        base = layer * count
+        nxt = (layer + 1) % len(layers) * count
+        triangles.extend(
+            [
+                np.column_stack((base + i, base + j, nxt + j)),
+                np.column_stack((base + i, nxt + j, nxt + i)),
+            ]
+        )
+    if not closed:
+        triangles.extend(
+            [
+                m.triangulate(bottom)[:, ::-1],
+                m.triangulate(top) + (len(layers) - 1) * count,
+            ]
+        )
+    vertices = np.vstack(layers)
+    faces = np.vstack(triangles)
+    body = _body(vertices, faces)
+    return _body(vertices, faces[:, ::-1]) if body.volume() < 0 else body
+
+
+class ManifoldKernel:
+    def __init__(self):
+        self._ids = itertools.count(1)
+        self._shapes: dict[ShapeId, Manifold] = {}
+        self._wires: dict[WireId, tuple[np.ndarray, Plane, bool]] = {}
+        self._faces: dict[FaceId, tuple[CrossSection, Plane]] = {}
+        self._edges = {}
+        self._regions = {}
+        self._topology = {}
+
+    def capabilities(self) -> KernelCapabilities:
+        return KernelCapabilities(
+            "manifold",
+            getattr(m, "__version__", None) or version("manifold3d"),
+            False,
+            True,
+            False,
+            False,
+            True,
+            False,
+        )
+
+    def close(self) -> None:
+        for arena in (
+            self._shapes,
+            self._wires,
+            self._faces,
+            self._edges,
+            self._regions,
+            self._topology,
+        ):
+            arena.clear()
+
+    def last_face_history(self) -> None:
+        return None
+
+    def _store(self, body):
+        if body.status() != m.Error.NoError or body.is_empty() or body.volume() <= 0:
+            raise ValueError(f"Empty or invalid result ({body.status()})")
+        key = ShapeId(next(self._ids))
+        self._shapes[key] = body
+        return key
+
+    @_operation
+    def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId:
+        points = []
+        for curve in curves:
+            p = _sample(curve)
+            if points and math.dist(points[-1], p[0]) > 1e-7:
+                raise ValueError("Disconnected wire")
+            points.extend(p[1:] if points else p)
+        if len(points) < 2:
+            raise ValueError("Empty wire")
+        closed = math.dist(points[0], points[-1]) < 1e-7
+        p = np.array(points[:-1] if closed else points)
+        if closed:
+            if len(p) < 3:
+                raise ValueError("Degenerate loop")
+            x, y = p.T
+            if x @ np.roll(y, -1) < y @ np.roll(x, -1):
+                p = p[::-1]
+        key = WireId(next(self._ids))
+        self._wires[key] = p, plane, closed
+        return key
+
+    def _loop(self, key):
+        p, plane, closed = self._wires[key]
+        if not closed:
+            raise ValueError("Expected a closed wire")
+        return p, plane
+
+    @_operation
+    def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
+        p, plane = self._loop(outer)
+        section = CrossSection([p])
+        for hole in holes:
+            loop, base = self._loop(hole)
+            local = (_world(loop, base) - plane.origin) @ _frame(plane)[:, :3]
+            if np.abs(local[:, 2]).max() > 1e-7:
+                raise ValueError("Noncoplanar hole")
+            section -= CrossSection(local[:, :2])
+        if section.is_empty():
+            raise ValueError("Empty profile")
+        key = FaceId(next(self._ids))
+        self._faces[key] = section, plane
+        return key
+
+    @_operation
+    def make_box(self, dx: float, dy: float, dz: float, plane: Plane) -> ShapeId:
+        return self._store(
+            Manifold.cube([dx, dy, dz], center=False).transform(_frame(plane))
+        )
+
+    @_operation
+    def make_cylinder(self, radius: float, height: float, plane: Plane) -> ShapeId:
+        return self._store(
+            Manifold.cylinder(height, radius, radius, 64).transform(_frame(plane))
+        )
+
+    @_operation
+    def make_cone(self, r1: float, r2: float, height: float, plane: Plane) -> ShapeId:
+        if min(r1, r2) < 0:
+            raise ValueError("Negative radius")
+        return self._store(
+            Manifold.cylinder(height, r1, r2, 64).transform(_frame(plane))
+        )
+
+    @_operation
+    def make_sphere(self, radius: float, center: Vec3) -> ShapeId:
+        # The initial 48-segment mesh underestimates volume by just over 1%.
+        sphere = Manifold.sphere(radius, 48).refine(2)
+        sphere = sphere.warp_batch(
+            lambda p: p * (radius / np.linalg.norm(p, axis=1, keepdims=True))
+        )
+        return self._store(sphere.translate(center))
+
+    @_operation
+    def extrude(
+        self, face: FaceId, distance: float, symmetric: bool = False
+    ) -> ShapeId:
+        section, plane = self._faces[face]
+        offset = -abs(distance) / 2 if symmetric else min(0, distance)
+        solid = Manifold.extrude(section, abs(distance)).translate((0, 0, offset))
+        return self._store(solid.transform(_frame(plane)))
+
+    @_operation
+    def revolve(
+        self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId:
+        section, plane = self._faces[face]
+        z = _unit(axis_dir)
+        n = _unit(plane.normal)
+        if abs(z @ n) > 1e-7 or abs((np.array(axis_origin) - plane.origin) @ n) > 1e-7:
+            raise ValueError("Axis must lie in the profile plane")
+        x = _unit(np.cross(n, z))
+        loops = [_world(p, plane) - axis_origin for p in section.to_polygons()]
+        if np.vstack(loops).mean(axis=0) @ x < 0:
+            x = -x
+        basis = np.column_stack((x, z))
+        reverse = np.linalg.det(_frame(plane)[:, :2].T @ basis) < 0
+        radial = CrossSection([(p[::-1] if reverse else p) @ basis for p in loops])
+        body = Manifold.revolve(radial, 64, math.degrees(angle_rad))
+        return self._store(
+            body.transform(np.column_stack((x, np.cross(z, x), z, axis_origin)))
+        )
+
+    @_operation
+    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
+        sections = []
+        for key in profiles:
+            if key in self._wires:
+                p, plane = self._loop(key)
+                loops = [p]
+            else:
+                section, plane = self._faces[key]
+                loops = section.to_polygons()
+            sections.append((loops, plane))
+        if len(sections) < 2 or len({len(s[0]) for s in sections}) != 1:
+            raise ValueError("Need two or more profiles with matching contours")
+        sizes = [max(map(len, group)) for group in zip(*(s[0] for s in sections))]
+        layers = []
+        previous = []
+        for loops, plane in sections:
+            sampled = [_resample(p, n) for p, n in zip(loops, sizes)]
+            # Align contour seams to avoid twisting between different profile types.
+            if layers:
+                for i, p in enumerate(sampled):
+                    q = previous[i]
+                    delta = p - p.mean(axis=0)
+                    start = np.argmin(
+                        np.linalg.norm(delta - (q[0] - q.mean(axis=0)), axis=1)
+                    )
+                    sampled[i] = np.roll(p, -start, axis=0)
+            else:
+                bottom = sampled
+            layers.append(_world(np.vstack(sampled), plane))
+            previous = sampled
+        return self._store(_stitch(layers, bottom, sampled))
+
+    @_operation
+    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
+        section, base = self._faces[profile]
+        loops = section.to_polygons()
+        p = np.vstack(loops)
+        points, plane, closed = self._wires[path]
+        route = _world(points, plane)
+        segments = np.diff(np.vstack((route, route[0])) if closed else route, axis=0)
+        directions = np.array([_unit(v) for v in segments])
+        tangents = [
+            _unit(directions[i - 1] + directions[i])
+            for i in range(len(directions))
+            if i or closed
+        ]
+        if not closed:
+            tangents = [directions[0], *tangents, directions[-1]]
+        prev = tangents[0]
+        x = np.asarray(base.x_dir)
+        if np.linalg.norm(np.cross(prev, x)) < 1e-9:
+            x = np.asarray(Plane.from_normal((0, 0, 0), prev).x_dir)
+        x = _unit(x - prev * (prev @ x))
+        layers = []
+        for origin, tangent in zip(route, tangents):
+            # Shortest rotation between tangents, applied to the previous transverse axis.
+            x = _unit(x - (prev + tangent) * (x @ tangent) / (1 + prev @ tangent))
+            layers.append(origin + p @ np.stack([x, np.cross(tangent, x)]))
+            prev = tangent
+        return self._store(_stitch(layers, loops, loops, closed))
+
+    @_operation
+    def boolean(
+        self,
+        op: Literal["union", "cut", "intersect"],
+        target: ShapeId,
+        tools: Sequence[ShapeId],
+    ) -> ShapeId:
+        mode = {
+            "union": m.OpType.Add,
+            "cut": m.OpType.Subtract,
+            "intersect": m.OpType.Intersect,
+        }[op]
+        return self._store(
+            Manifold.batch_boolean([self._shapes[i] for i in (target, *tools)], mode)
+        )
+
+    @_operation
+    def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:
+        return self._store(
+            self._shapes[shape].transform(np.reshape(matrix, (4, 4))[:3])
+        )
+
+    @_operation
+    def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId:
+        origin = np.asarray(plane.origin)
+        return self._store(
+            self._shapes[shape]
+            .translate(-origin)
+            .mirror(plane.normal)
+            .translate(origin)
+        )
+
+    def _describe(self, kind, geom, points, center, measure, axis=None, radius=None):
+        center = tuple(map(float, center))
+        if axis is not None:
+            axis = tuple(map(float, axis))
+        bounds = BBox(tuple(points.min(axis=0)), tuple(points.max(axis=0)))
+        signature = compute_entity_signature(kind, geom, center, measure, axis, radius)
+        return EntityDescriptor(
+            next(self._ids),
+            kind,
+            geom,
+            bounds,
+            center,
+            float(measure),
+            axis,
+            radius,
+            signature,
+        )
+
+    def _clusters(self, shape):
+        if shape in self._topology:
+            return self._topology[shape]
+        body = self._shapes[shape]
+        mesh = _mesh(body)
+        normals = mesh.face_normals
+        adjacency = mesh.face_adjacency
+        smooth = (normals[adjacency[:, 0]] * normals[adjacency[:, 1]]).sum(
+            axis=1
+        ) > math.cos(math.radians(15))
+        groups = _components(len(mesh.faces), adjacency[smooth])
+        labels = np.empty(len(mesh.faces), int)
+        faces = []
+        for i, group in enumerate(groups):
+            labels[group] = i
+            indices = np.unique(mesh.faces[group])
+            p = mesh.vertices[indices]
+            areas = mesh.area_faces[group]
+            center = np.average(mesh.triangles_center[group], weights=areas, axis=0)
+            geom, axis, radius = _surface(p, normals[group])
+            face = self._describe("face", geom, p, center, areas.sum(), axis, radius)
+            faces.append(face)
+            self._regions[face.id] = shape, indices, group, face
+
+        # Split disconnected boundaries of the same two faces (e.g. multiple bores).
+        boundaries = defaultdict(list)
+        for pair, segment in zip(
+            labels[adjacency[~smooth]], mesh.face_adjacency_edges[~smooth]
+        ):
+            if pair[0] != pair[1]:
+                boundaries[tuple(sorted(pair))].append(segment)
+        edges = []
+        polylines = []
+        corners = set()
+        for (a, b), segments in boundaries.items():
+            incident = defaultdict(list)
+            for i, segment in enumerate(segments):
+                for v in segment:
+                    incident[v].append(i)
+            corners.update(v for v, adj in incident.items() if len(adj) != 2)
+            links = [
+                pair for adj in incident.values() for pair in itertools.pairwise(adj)
+            ]
+            for group in _components(len(segments), links):
+                ids = np.asarray(segments)[group]
+                lines = mesh.vertices[ids]
+                p = mesh.vertices[np.unique(ids)]
+                lengths = np.linalg.norm(lines[:, 1] - lines[:, 0], axis=1)
+                center = np.average(lines.mean(axis=1), weights=lengths, axis=0)
+                geom, axis, radius = _curve(p)
+                edge = self._describe(
+                    "edge", geom, p, center, lengths.sum(), axis, radius
+                )
+                self._edges[edge.id] = shape, edge, faces[a], faces[b]
+                edges.append(edge)
+                polylines.append(lines)
+
+        vertices = [
+            self._describe("vertex", "point", v[None, :], v, 0)
+            for v in mesh.vertices[sorted(corners)]
+        ]
+        solids = []
+        for component in body.decompose():
+            if component.volume() > 0:
+                part = _mesh(component)
+                solids.append(
+                    self._describe(
+                        "solid",
+                        "solid",
+                        part.vertices,
+                        part.center_mass,
+                        component.volume(),
+                    )
+                )
+        entities = {"face": faces, "edge": edges, "solid": solids, "vertex": vertices}
+        self._topology[shape] = mesh, entities, groups, polylines
+        return self._topology[shape]
+
+    @_operation
+    def entities(
+        self, shape: ShapeId, kind: Literal["solid", "face", "edge", "vertex"]
+    ) -> list[EntityDescriptor]:
+        return list(self._clusters(shape)[1][kind])
+
+    @_operation
+    def tessellate(
+        self,
+        shape: ShapeId,
+        linear_deflection: float = 0.05,
+        angular_deflection: float = 0.25,
+    ) -> Tessellation:
+        mesh, entities, groups, lines = self._clusters(shape)
+        # Duplicate across creases but smooth within a logical face.
+        positions, normals, indices = [], [], []
+        offset = 0
+        for group in groups:
+            unique, local = np.unique(mesh.faces[group].ravel(), return_inverse=True)
+            positions.append(mesh.vertices[unique])
+            normal = np.zeros((len(unique), 3))
+            np.add.at(
+                normal,
+                local,
+                np.repeat(
+                    mesh.face_normals[group] * mesh.area_faces[group, None], 3, axis=0
+                ),
+            )
+            normals.append(normal / np.linalg.norm(normal, axis=1, keepdims=True))
+            indices.append(local.reshape(-1, 3) + offset)
+            offset += len(unique)
+        segments = np.vstack(lines).reshape(-1, 3) if lines else np.empty((0, 3))
+        return Tessellation(
+            np.vstack(positions).astype(np.float32),
+            np.vstack(normals).astype(np.float32),
+            np.vstack(indices).astype(np.uint32),
+            segments.astype(np.float32),
+            _ranges(groups),
+            _ranges(lines),
+            tuple(entities["face"]),
+            tuple(entities["edge"]),
+        )
+
+    @_operation
+    def validate(self, shape: ShapeId) -> ValidationResult:
+        body = self._shapes[shape]
+        closed = (
+            body.status() == m.Error.NoError
+            and body.num_tri() > 0
+            and _mesh(body).is_watertight
+        )
+        issues = []
+        if not closed:
+            issues.append(f"Mesh is not closed ({body.status()})")
+        if not body.volume() > 0:
+            issues.append("Nonpositive volume")
+        count = sum(c.volume() > 0 for c in body.decompose())
+        return ValidationResult(not issues, closed, count, tuple(issues))
+
+    @_operation
+    def bounding_box(self, shape: ShapeId) -> BBox:
+        bounds = self._shapes[shape].bounding_box()
+        return BBox(tuple(bounds[:3]), tuple(bounds[3:]))
+
+    @_operation
+    def mass_properties(self, shape: ShapeId) -> MassProperties:
+        body = self._shapes[shape]
+        props = _mesh(body).mass_properties
+        return MassProperties(
+            body.volume(),
+            body.surface_area(),
+            tuple(props.center_mass),
+            tuple(map(tuple, props.inertia)),
+        )
+
+    def _blend(self, shape, edges, d1, d2, rounding):
+        body = self._shapes[shape]
+        if not edges or min(d1, d2) <= 0:
+            raise ValueError("Expected edges and positive blend distances")
+        for key in edges:
+            owner, edge, a, b = self._edges[key]
+            if (
+                owner != shape
+                or edge.geom_type != "line"
+                or a.geom_type != "plane"
+                or b.geom_type != "plane"
+            ):
+                raise ValueError(
+                    "Select straight edges between planar faces of this shape"
+                )
+            u, v = map(np.asarray, (a.normal_or_axis, b.normal_or_axis))
+            point = np.array(edge.centroid)
+            # Global half-space trims are local only for supporting face planes.
+            vertices = self._clusters(shape)[0].vertices
+            if ((vertices - point) @ np.stack((u, v)).T).max() > 1e-7:
+                raise ValueError("Cannot trim a reentrant edge")
+            angle = math.acos(np.clip(u @ v, -1, 1))
+            for face, direction, setback in ((a, v, d1), (b, u, d2)):
+                indices, _, _ = self._region(shape, face.id)
+                width = ((point - vertices[indices]) @ direction).max() / math.sin(
+                    angle
+                )
+                required = setback * math.tan(angle / 2) if rounding else setback
+                if required > width + 1e-8:
+                    raise ValueError("Blend exceeds the adjacent face width")
+            if rounding:
+                center = point - _unit(u + v) * d1 / math.cos(angle / 2)
+                for t in np.linspace(0, angle, 13)[1:-1]:
+                    n = _unit(math.sin(angle - t) * u + math.sin(t) * v)
+                    body = body.trim_by_plane(-n, float(-n @ center - d1))
+            else:
+                n = _unit(d1 * u + d2 * v)
+                corner = point - d1 * _unit(v - u * (u @ v))
+                body = body.trim_by_plane(-n, float(-n @ corner))
+        return self._store(body)
+
+    @_operation
+    def chamfer(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        d1: float,
+        d2: float | None = None,
+    ) -> ShapeId:
+        return self._blend(shape, edges, d1, d1 if d2 is None else d2, False)
+
+    @_operation
+    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
+        return self._blend(shape, edges, radius, radius, True)
+
+    def _region(self, shape, key):
+        owner, indices, group, face = self._regions[key]
+        if owner != shape:
+            raise ValueError("Face belongs to a different shape")
+        return indices, group, face
+
+    @_operation
+    def shell(
+        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+    ) -> ShapeId:
+        body = self._shapes[shape]
+        distance = abs(thickness)
+        if not distance:
+            raise ValueError("Zero wall thickness")
+        mesh, entities, _, _ = self._clusters(shape)
+        openings = [self._region(shape, key) for key in open_faces]
+        for _, _, face in openings:
+            if face.geom_type != "plane":
+                raise ValueError("Opening must be planar")
+        faces = entities["face"]
+        if all(
+            f.geom_type == "plane"
+            and ((mesh.vertices - f.centroid) @ f.normal_or_axis).max() < 1e-8
+            for f in faces
+        ):
+            # Supporting planes give exact offsets even on rotated polyhedra.
+            interior = body
+            for face in faces:
+                if face.id not in open_faces:
+                    inward = -np.asarray(face.normal_or_axis)
+                    interior = interior.trim_by_plane(
+                        inward, inward @ face.centroid + distance
+                    )
+        else:
+            # For concavities use erosion. Extend openings first so the cutter exits.
+            extended = body
+            for _, group, face in openings:
+                normal = np.asarray(face.normal_or_axis)
+                for tri in mesh.triangles[group]:
+                    extended += Manifold.hull_points(
+                        np.vstack([tri, tri + 2 * distance * normal])
+                    )
+            interior = extended.minkowski_difference(Manifold.sphere(distance, 16))
+        if interior.is_empty() or interior.volume() <= 0:
+            raise ValueError("Wall thickness leaves no interior")
+        return self._store(body - interior)
+
+    @_operation
+    def draft(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        pull_dir: Vec3,
+        angle_rad: float,
+        neutral_plane: Plane,
+    ) -> ShapeId:
+        mesh = self._clusters(shape)[0]
+        points = np.array(mesh.vertices)
+        pull = _unit(pull_dir)
+        neutral = _unit(neutral_plane.normal)
+        if not faces or abs(pull @ neutral) < 1e-9 or abs(angle_rad) >= math.pi / 2:
+            raise ValueError("Invalid draft faces, angle or pull direction")
+        heights = (mesh.vertices - neutral_plane.origin) @ neutral / (pull @ neutral)
+        for key in set(faces):
+            indices, _, face = self._region(shape, key)
+            if face.geom_type != "plane":
+                raise ValueError("Draft requires planar side faces")
+            n = np.array(face.normal_or_axis)
+            outward = _unit(n - pull * (n @ pull))
+            points[indices] += heights[indices, None] * math.tan(angle_rad) * outward
+        return self._store(_body(points, mesh.faces))
+
+    @_operation
+    def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:
+        left, right = self._shapes[a], self._shapes[b]
+        return _distance(left, right, left ^ right)
+
+    @_operation
+    def interference(
+        self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
+    ) -> list[Interference]:
+        results = []
+        for (name, a), (other, b) in itertools.combinations(parts.items(), 2):
+            left, right = self._shapes[a], self._shapes[b]
+            overlap = left ^ right
+            distance = _distance(left, right, overlap).distance
+            if distance <= clearance_tol:
+                results.append(
+                    Interference(name, other, max(0.0, overlap.volume()), distance)
+                )
+        return results
+
+    @_operation
+    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
+        writer = _StepWriter()
+        for name, (key, matrix) in parts.items():
+            writer.add(
+                name, _mesh(self._shapes[key].transform(np.reshape(matrix, (4, 4))[:3]))
+            )
+        Path(path).write_text(writer.render(), encoding="utf8")
+
+    @_operation
+    def import_step(self, path: str) -> dict[str, ShapeId]:
+        bodies = _read_step(Path(path).read_text(encoding="utf8"))
+        return {name: self._store(body) for name, body in bodies.items()}
+
+
+def _components(size, links):
+    neighbors = [[] for _ in range(size)]
+    for i, j in links:
+        neighbors[i].append(j)
+        neighbors[j].append(i)
+    seen = set()
+    groups = []
+    for i in range(size):
+        if i in seen:
+            continue
+        group = [i]
+        seen.add(i)
+        for v in group:
+            for n in neighbors[v]:
+                if n not in seen:
+                    group.append(n)
+                    seen.add(n)
+        groups.append(group)
+    return groups
+
+
+def _ranges(groups):
+    lengths = np.array(list(map(len, groups)), dtype=np.uint32)
+    return np.column_stack((np.cumsum(lengths) - lengths, lengths)).astype(np.uint32)
+
+
+def _canonical(axis):
+    return axis if axis[np.argmax(abs(axis))] >= 0 else -axis
+
+
+def _radius(points):
+    """Least-squares circumradius, rejecting noncircular / nonspherical samples."""
+    delta = points - points.mean(axis=0)
+    squared = (delta * delta).sum(axis=1)
+    center = np.linalg.lstsq(2 * delta, squared - squared.mean(), rcond=None)[0]
+    radii = np.linalg.norm(delta - center, axis=1)
+    if np.ptp(radii) < max(1e-7, radii.mean() * 1e-5):
+        return float(radii.mean())
+
+
+def _surface(p, normals):
+    if np.allclose(normals, normals[0], atol=1e-7):
+        return "plane", normals[0], None
+    _, s, axes = np.linalg.svd(normals - normals.mean(axis=0), full_matrices=False)
+    if len(s) == 3 and s[-1] < 1e-6 and s[1] > 1e-6:
+        axis = _canonical(axes[-1])
+        if abs(axis @ normals[0]) > 1e-6:
+            return "cone", axis, None
+        radius = _radius(p @ axes[:2].T)
+        if radius:
+            return "cylinder", axis, radius
+    if len(p) > 4 and (radius := _radius(p)):
+        return "sphere", (0.0, 0.0, 1.0), radius
+    return "nurbs", normals[0], None
+
+
+def _curve(p):
+    _, s, axes = np.linalg.svd(p - p.mean(axis=0), full_matrices=False)
+    if s[1] < 1e-7:
+        return "line", _canonical(axes[0]), None
+    if s[2] < 1e-7 and (radius := _radius(p)):
+        return "circle", _canonical(axes[-1]), radius
+    return "bspline", None, None
+
+
+def _near_pairs(a, b, gap):
+    """Stream primitive pairs whose bounding boxes can contain closest points."""
+    lo, hi = b.min(axis=1), b.max(axis=1)
+    lower, upper = a.min(axis=1) - gap, a.max(axis=1) + gap
+    for start in range(0, len(a), 64):
+        mask = np.ones((min(64, len(a) - start), len(b)), bool)
+        for axis in range(3):
+            mask &= lower[start : start + 64, None, axis] <= hi[:, axis]
+            mask &= upper[start : start + 64, None, axis] >= lo[:, axis]
+        i, j = np.nonzero(mask)
+        if len(i):
+            yield a[start + i], b[j]
+
+
+def _distance(left, right, overlap):
+    if not overlap.is_empty() and overlap.volume() > 0:
+        witness = tuple(overlap.to_mesh64().vert_properties[0, :3])
+        return DistanceResult(0.0, witness, witness)
+    a, b = _mesh(left), _mesh(right)
+    bound = np.linalg.norm(a.vertices[0] - b.vertices[0]) + 1
+    gap = left.min_gap(right, float(bound))
+    tolerance = 1e-9 * max(1.0, gap)
+    best = DistanceResult(math.inf, (), ())
+
+    def consider(p, q):
+        nonlocal best
+        distances = np.linalg.norm(p - q, axis=1)
+        i = np.argmin(distances)
+        if distances[i] < best.distance:
+            d = float(distances[i])
+            best = DistanceResult(0.0 if d < 1e-12 else d, tuple(p[i]), tuple(q[i]))
+        return best.distance <= gap + tolerance
+
+    # For disjoint polyhedra the minimizer is vertex/face or interior edge/edge.
+    for source, target in [(a, b), (b, a)]:
+        for vertices, triangles in _near_pairs(
+            source.vertices[:, None, :], target.triangles, gap + tolerance
+        ):
+            p = vertices[:, 0]
+            q = trimesh.triangles.closest_point(triangles, p)
+            if source is b:
+                p, q = q, p
+            if consider(p, q):
+                return best
+    for first, second in _near_pairs(
+        a.vertices[a.edges_unique], b.vertices[b.edges_unique], gap + tolerance
+    ):
+        p, q = first[:, 0], second[:, 0]
+        u, v = first[:, 1] - p, second[:, 1] - q
+        cross = np.cross(u, v)
+        denom = (cross * cross).sum(axis=1)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            s = (np.cross(q - p, v) * cross).sum(axis=1) / denom
+            t = (np.cross(q - p, u) * cross).sum(axis=1) / denom
+        keep = (s >= 0) & (s <= 1) & (t >= 0) & (t <= 1)
+        if keep.any() and consider(
+            p[keep] + s[keep, None] * u[keep], q[keep] + t[keep, None] * v[keep]
+        ):
+            return best
+    return best
+
+
+def _numbers(values):
+    return "(" + ",".join(repr(float(x)).upper() for x in values) + ")"
+
+
+class _StepWriter:
+    """AP214 in millimetres with placements baked into each named faceted body."""
+
+    def __init__(self):
+        self.records = []
+        self.app = self.emit("APPLICATION_CONTEXT('automotive design')")
+        self.emit(
+            f"APPLICATION_PROTOCOL_DEFINITION('international standard','automotive_design',2000,{self.app})"
+        )
+        length = self.emit("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+        angle = self.emit("(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))")
+        solid = self.emit("(NAMED_UNIT(*) SI_UNIT($,.STERADIAN.) SOLID_ANGLE_UNIT())")
+        self.context = self.emit(
+            f"(GEOMETRIC_REPRESENTATION_CONTEXT(3) GLOBAL_UNIT_ASSIGNED_CONTEXT(({length},{angle},{solid})) REPRESENTATION_CONTEXT('','3D'))"
+        )
+        self.product_context = self.emit(f"PRODUCT_CONTEXT('',{self.app},'mechanical')")
+        self.definition_context = self.emit(
+            f"PRODUCT_DEFINITION_CONTEXT('part definition',{self.app},'design')"
+        )
+
+    def emit(self, record):
+        ref = f"#{len(self.records) + 1}"
+        self.records.append(f"{ref}={record};")
+        return ref
+
+    def add(self, name, mesh):
+        label = "'" + name.replace("'", "''") + "'"
+        points = [
+            self.emit(f"CARTESIAN_POINT('',{_numbers(v)})") for v in mesh.vertices
+        ]
+        faces = []
+        for tri, normal in zip(mesh.faces, mesh.face_normals):
+            refs = ",".join(points[i] for i in tri)
+            loop = self.emit(f"POLY_LOOP('',({refs}))")
+            bound = self.emit(f"FACE_OUTER_BOUND('',{loop},.T.)")
+            x = _unit(mesh.vertices[tri[1]] - mesh.vertices[tri[0]])
+            axis = self.emit(f"DIRECTION('',{_numbers(normal)})")
+            ref = self.emit(f"DIRECTION('',{_numbers(x)})")
+            placement = self.emit(
+                f"AXIS2_PLACEMENT_3D('',{points[tri[0]]},{axis},{ref})"
+            )
+            plane = self.emit(f"PLANE('',{placement})")
+            faces.append(self.emit(f"FACE_SURFACE('',({bound}),{plane},.T.)"))
+        shell = self.emit(f"CLOSED_SHELL('',({','.join(faces)}))")
+        brep = self.emit(f"FACETED_BREP({label},{shell})")
+        rep = self.emit(
+            f"FACETED_BREP_SHAPE_REPRESENTATION({label},({brep}),{self.context})"
+        )
+        product = self.emit(f"PRODUCT({label},{label},'',({self.product_context}))")
+        formation = self.emit(f"PRODUCT_DEFINITION_FORMATION('','',{product})")
+        definition = self.emit(
+            f"PRODUCT_DEFINITION('design','',{formation},{self.definition_context})"
+        )
+        shape = self.emit(f"PRODUCT_DEFINITION_SHAPE('','',{definition})")
+        self.emit(f"SHAPE_DEFINITION_REPRESENTATION({shape},{rep})")
+
+    def render(self):
+        header = """ISO-10303-21;
+HEADER;
+FILE_DESCRIPTION(('Faceted B-Rep'),'2;1');
+FILE_NAME('parts.step','2000-01-01T00:00:00',('Astra'),('Astra'),'manifold3d','Astra','');
+FILE_SCHEMA(('AUTOMOTIVE_DESIGN'));
+ENDSEC;
+DATA;
+"""
+        return header + "\n".join(self.records) + "\nENDSEC;\nEND-ISO-10303-21;\n"
+
+
+def _read_step(text):
+    # Parse only the faceted subset. Follow references, independent of record order.
+    records = {}
+    pattern = r"#(\d+)\s*=\s*(\w+)\s*\(((?:'[^']*'|[^';])*)\)\s*;"
+    for match in re.finditer(pattern, text):
+        key, kind, args = match.groups()
+        records[key] = kind, args
+
+    def refs(key, *expected):
+        kind, args = records[key]
+        if kind not in expected:
+            raise ValueError(f"Expected {expected}, got {kind}")
+        return re.findall(r"#(\d+)", args)
+
+    bodies = {}
+    for kind, args in records.values():
+        if kind != "FACETED_BREP":
+            continue
+        match = re.fullmatch(r"\s*'((?:''|[^'])*)'\s*,\s*#(\d+)\s*", args)
+        if not match:
+            raise ValueError("Malformed FACETED_BREP")
+        name, shell = match.groups()
+        name = name.replace("''", "'") or f"part_{len(bodies) + 1}"
+        if name in bodies:
+            raise ValueError(f"Duplicate body {name}")
+        points, triangles = {}, []
+        for face in refs(shell, "CLOSED_SHELL"):
+            bound = refs(face, "FACE", "FACE_SURFACE")[0]
+            (loop,) = refs(bound, "FACE_OUTER_BOUND")
+            ids = []
+            polygon = refs(loop, "POLY_LOOP")
+            if records[bound][1].rstrip().endswith(".F."):
+                polygon.reverse()
+            for point in polygon:
+                if point not in points:
+                    entity, params = records[point]
+                    if entity != "CARTESIAN_POINT":
+                        raise ValueError("Expected CARTESIAN_POINT")
+                    values = params.split("(")[-1].rstrip(" )").split(",")
+                    x, y, z = map(float, values)
+                    points[point] = len(points), (x, y, z)
+                ids.append(points[point][0])
+            if len(ids) < 3:
+                raise ValueError("Degenerate POLY_LOOP")
+            if len(ids) == 3:
+                triangles.append(ids)
+            else:
+                # Triangulate in the loop's oriented plane, including concave faces.
+                coords = np.array([points[p][1] for p in polygon])
+                coords -= coords[0]
+                normal = _unit(
+                    np.cross(coords, np.roll(coords, -1, axis=0)).sum(axis=0)
+                )
+                x = _unit(coords[1])
+                contour = coords @ np.column_stack((x, np.cross(normal, x)))
+                triangles.extend(np.asarray(ids)[m.triangulate([contour])])
+        bodies[name] = _body([v for _, v in points.values()], triangles)
+    if not bodies:
+        raise ValueError("No FACETED_BREP bodies found")
+    return bodies
