@@ -99,6 +99,100 @@ def _ccw(points):
     return points[::-1] if x @ np.roll(y, -1) < y @ np.roll(x, -1) else points
 
 
+def _orient_2d(a, b, c) -> float:
+    return float((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]))
+
+
+def _on_segment_2d(a, b, c, eps: float = 1e-9) -> bool:
+    return (
+        min(a[0], b[0]) - eps <= c[0] <= max(a[0], b[0]) + eps
+        and min(a[1], b[1]) - eps <= c[1] <= max(a[1], b[1]) + eps
+    )
+
+
+def _segments_intersect(p1, p2, p3, p4, eps: float = 1e-9) -> bool:
+    d1 = _orient_2d(p3, p4, p1)
+    d2 = _orient_2d(p3, p4, p2)
+    d3 = _orient_2d(p1, p2, p3)
+    d4 = _orient_2d(p1, p2, p4)
+    t34 = eps * math.hypot(p4[0] - p3[0], p4[1] - p3[1])
+    t12 = eps * math.hypot(p2[0] - p1[0], p2[1] - p1[1])
+    if ((d1 > t34 and d2 < -t34) or (d1 < -t34 and d2 > t34)) and (
+        (d3 > t12 and d4 < -t12) or (d3 < -t12 and d4 > t12)
+    ):
+        return True
+    return (
+        (abs(d1) <= t34 and _on_segment_2d(p3, p4, p1, eps))
+        or (abs(d2) <= t34 and _on_segment_2d(p3, p4, p2, eps))
+        or (abs(d3) <= t12 and _on_segment_2d(p1, p2, p3, eps))
+        or (abs(d4) <= t12 and _on_segment_2d(p1, p2, p4, eps))
+    )
+
+
+def _has_self_intersection(loop: np.ndarray, eps: float = 1e-9) -> bool:
+    n = len(loop)
+    if n < 3:
+        return True
+    p0 = np.roll(loop, 1, axis=0)
+    p1 = loop
+    p2 = np.roll(loop, -1, axis=0)
+    u = p0 - p1
+    v = p2 - p1
+    u_len = np.hypot(u[:, 0], u[:, 1])
+    v_len = np.hypot(v[:, 0], v[:, 1])
+    if np.any(u_len <= 1e-12):
+        return True
+    cross = np.abs(u[:, 0] * v[:, 1] - u[:, 1] * v[:, 0])
+    dot = u[:, 0] * v[:, 0] + u[:, 1] * v[:, 1]
+    if np.any((cross <= eps * u_len * v_len) & (dot > 0)):
+        return True
+    if n < 4:
+        return False
+    min_x = np.minimum(p1[:, 0], p2[:, 0])
+    max_x = np.maximum(p1[:, 0], p2[:, 0])
+    min_y = np.minimum(p1[:, 1], p2[:, 1])
+    max_y = np.maximum(p1[:, 1], p2[:, 1])
+    i_idx, j_idx = np.triu_indices(n, k=2)
+    non_adjacent = ~((i_idx == 0) & (j_idx == n - 1))
+    i_idx, j_idx = i_idx[non_adjacent], j_idx[non_adjacent]
+    overlap = (
+        (max_x[i_idx] >= min_x[j_idx] - eps)
+        & (max_x[j_idx] >= min_x[i_idx] - eps)
+        & (max_y[i_idx] >= min_y[j_idx] - eps)
+        & (max_y[j_idx] >= min_y[i_idx] - eps)
+    )
+    for i, j in zip(i_idx[overlap], j_idx[overlap]):
+        if _segments_intersect(p1[i], p2[i], p1[j], p2[j], eps):
+            return True
+    return False
+
+
+def _loops_intersect(
+    loop_a: np.ndarray, loop_b: np.ndarray, eps: float = 1e-7
+) -> bool:
+    a1, a2 = loop_a, np.roll(loop_a, -1, axis=0)
+    b1, b2 = loop_b, np.roll(loop_b, -1, axis=0)
+    a_min_x = np.minimum(a1[:, 0], a2[:, 0])[:, None]
+    a_max_x = np.maximum(a1[:, 0], a2[:, 0])[:, None]
+    a_min_y = np.minimum(a1[:, 1], a2[:, 1])[:, None]
+    a_max_y = np.maximum(a1[:, 1], a2[:, 1])[:, None]
+    b_min_x = np.minimum(b1[:, 0], b2[:, 0])[None, :]
+    b_max_x = np.maximum(b1[:, 0], b2[:, 0])[None, :]
+    b_min_y = np.minimum(b1[:, 1], b2[:, 1])[None, :]
+    b_max_y = np.maximum(b1[:, 1], b2[:, 1])[None, :]
+    overlap = (
+        (a_max_x >= b_min_x - eps)
+        & (b_max_x >= a_min_x - eps)
+        & (a_max_y >= b_min_y - eps)
+        & (b_max_y >= a_min_y - eps)
+    )
+    i_idx, j_idx = np.nonzero(overlap)
+    for i, j in zip(i_idx, j_idx):
+        if _segments_intersect(a1[i], a2[i], b1[j], b2[j], eps):
+            return True
+    return False
+
+
 def _loop_normal(points):
     centered = points - points.mean(axis=0)
     return np.cross(centered, np.roll(centered, -1, axis=0)).sum(axis=0)
@@ -263,10 +357,14 @@ class ManifoldKernel:
         if len(points) < 2:
             raise ValueError("Empty wire")
         closed = math.dist(points[0], points[-1]) < 1e-7
-        p = np.array(points[:-1] if closed else points)
+        p = np.array(points[:-1] if closed else points, dtype=float)
+        if not np.isfinite(p).all():
+            raise ValueError("Nonfinite wire coordinates")
         if closed:
             if len(p) < 3:
                 raise ValueError("Degenerate loop")
+            if _has_self_intersection(p):
+                raise ValueError("Self-intersecting 2D wire")
             p = _ccw(p)
         key = WireId(next(self._ids))
         self._wires[key] = p, plane, closed
@@ -281,14 +379,39 @@ class ManifoldKernel:
     @_operation
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
         p, plane = self._loop(outer)
-        section = CrossSection([p])
+        outer_cs = CrossSection([p])
+        outer_area = float(outer_cs.area())
+        if outer_cs.is_empty() or outer_area <= 0:
+            raise ValueError("Empty profile")
+        section = outer_cs
+        accum_holes = CrossSection()
+        prev_holes: list[np.ndarray] = []
+        frame = _frame(plane)[:, :3]
         for hole in holes:
             loop, base = self._loop(hole)
-            local = (_world(loop, base) - plane.origin) @ _frame(plane)[:, :3]
+            local = (_world(loop, base) - plane.origin) @ frame
             if np.abs(local[:, 2]).max() > 1e-7:
                 raise ValueError("Noncoplanar hole")
-            section -= CrossSection([_ccw(local[:, :2])])
-        if section.is_empty():
+            h_2d = _ccw(local[:, :2])
+            h_cs = CrossSection([h_2d])
+            h_area = float(h_cs.area())
+            if (
+                h_cs.is_empty()
+                or h_area <= 0
+                or (h_cs ^ outer_cs).is_empty()
+                or float((h_cs - outer_cs).area()) > 1e-6
+                or float((outer_cs - h_cs).area()) > outer_area - h_area + 1e-5
+                or _loops_intersect(p, h_2d)
+                or float((accum_holes ^ h_cs).area()) > 1e-6
+                or any(_loops_intersect(prev, h_2d) for prev in prev_holes)
+            ):
+                raise ValueError(
+                    "Invalid hole: must lie strictly inside outer boundary without overlapping"
+                )
+            section -= h_cs
+            accum_holes += h_cs
+            prev_holes.append(h_2d)
+        if section.is_empty() or float(section.area()) <= 0:
             raise ValueError("Empty profile")
         key = FaceId(next(self._ids))
         self._faces[key] = section, plane
@@ -308,8 +431,10 @@ class ManifoldKernel:
 
     @_operation
     def make_cone(self, r1: float, r2: float, height: float, plane: Plane) -> ShapeId:
-        if min(r1, r2) < 0:
-            raise ValueError("Negative radius")
+        if not (math.isfinite(height) and height > 0):
+            raise ValueError("Expected finite positive height")
+        if not (0 <= r1 < math.inf and 0 <= r2 < math.inf and r1 != r2):
+            raise ValueError("Invalid cone radii")
         return self._store(
             Manifold.cylinder(height, r1, r2, 64).transform(_frame(plane))
         )
@@ -336,6 +461,10 @@ class ManifoldKernel:
     def revolve(
         self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
     ) -> ShapeId:
+        if not (math.isfinite(angle_rad) and 0 < abs(angle_rad) <= math.tau + 1e-9):
+            raise ValueError("Revolve angle must be in (0, 2*pi] radians")
+        if not np.isfinite([axis_origin, axis_dir]).all():
+            raise ValueError("Expected a finite axis with nonzero direction")
         section, plane = self._faces[face]
         z = _unit(axis_dir)
         n = _unit(plane.normal)
@@ -352,7 +481,8 @@ class ManifoldKernel:
             if contour[:, 0].min() < -1e-7:
                 raise ValueError("Profile must not cross the revolve axis")
             contour[:, 0] = np.maximum(contour[:, 0], 0)
-        body = Manifold.revolve(CrossSection(radial), 64, math.degrees(angle_rad))
+        clamped = math.copysign(min(abs(angle_rad), math.tau), angle_rad)
+        body = Manifold.revolve(CrossSection(radial), 64, math.degrees(clamped))
         return self._store(
             body.transform(np.column_stack((x, np.cross(z, x), z, axis_origin)))
         )
@@ -442,9 +572,16 @@ class ManifoldKernel:
 
     @_operation
     def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:
-        return self._store(
-            self._shapes[shape].transform(np.reshape(matrix, (4, 4))[:3])
-        )
+        m_arr = np.asarray(matrix, dtype=float).reshape(4, 4)
+        r = m_arr[:3, :3]
+        if not (
+            np.isfinite(m_arr).all()
+            and np.allclose(m_arr[3], (0, 0, 0, 1))
+            and np.allclose(r.T @ r, np.eye(3), atol=1e-5)
+            and np.isclose(np.linalg.det(r), 1.0, atol=1e-5)
+        ):
+            raise ValueError("Expected a proper rigid transform (det=+1)")
+        return self._store(self._shapes[shape].transform(m_arr[:3]))
 
     @_operation
     def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId:
@@ -596,19 +733,38 @@ class ManifoldKernel:
         )
 
     @_operation
-    def validate(self, shape: ShapeId) -> ValidationResult:
+    def validate(
+        self, shape: ShapeId, allow_multi_solid: bool = False
+    ) -> ValidationResult:
         body = self._shapes[shape]
+        mesh = _mesh(body)
+        comps = [c for c in body.decompose() if c.volume() > 0]
+        count = len(comps)
         closed = (
             body.status() == m.Error.NoError
             and body.num_tri() > 0
-            and _mesh(body).is_watertight
+            and bool(mesh.is_watertight)
         )
         issues = []
         if not closed:
             issues.append(f"Mesh is not closed ({body.status()})")
         if not body.volume() > 0:
             issues.append("Nonpositive volume")
-        count = sum(c.volume() > 0 for c in body.decompose())
+        if len(mesh.vertices) > 0:
+            pts = np.round(mesh.vertices, 7) + 0.0
+            unique_pts, inv = np.unique(pts, axis=0, return_inverse=True)
+            if len(unique_pts) < len(mesh.vertices):
+                edges_geom = np.sort(inv[mesh.edges], axis=1)
+                _, edge_counts = np.unique(edges_geom, axis=0, return_counts=True)
+                if np.any(edge_counts != 2):
+                    issues.append("Non-manifold shared edge detected")
+                else:
+                    issues.append("Non-manifold pinch vertex detected")
+                closed = False
+        if count == 0:
+            issues.append("No solids")
+        elif not allow_multi_solid and count != 1:
+            issues.append(f"Expected 1 connected solid, found {count}")
         return ValidationResult(not issues, closed, count, tuple(issues))
 
     @_operation
@@ -621,10 +777,10 @@ class ManifoldKernel:
         body = self._shapes[shape]
         props = _mesh(body).mass_properties
         return MassProperties(
-            body.volume(),
-            body.surface_area(),
-            tuple(props.center_mass),
-            tuple(map(tuple, props.inertia)),
+            float(body.volume()),
+            float(body.surface_area()),
+            tuple(float(x) for x in props.center_mass),
+            tuple(tuple(float(v) for v in row) for row in props.inertia),
         )
 
     def _blend(self, shape, edges, d1, d2, rounding):
@@ -770,15 +926,27 @@ class ManifoldKernel:
     def interference(
         self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
     ) -> list[Interference]:
+        if not (math.isfinite(clearance_tol) and clearance_tol >= 0):
+            raise ValueError("Invalid clearance")
+        boxes = {k: self.bounding_box(v) for k, v in parts.items()}
         results = []
         for (name, a), (other, b) in itertools.combinations(parts.items(), 2):
+            box_a, box_b = boxes[name], boxes[other]
+            if any(
+                max(a_lo, b_lo) - min(a_hi, b_hi) > clearance_tol + 1e-9
+                for a_lo, b_lo, a_hi, b_hi in zip(
+                    box_a.min_pt, box_b.min_pt, box_a.max_pt, box_b.max_pt
+                )
+            ):
+                continue
             left, right = self._shapes[a], self._shapes[b]
             overlap = left ^ right
+            overlap_vol = max(0.0, float(overlap.volume()))
             distance = _distance(left, right, overlap).distance
-            if distance <= clearance_tol:
-                results.append(
-                    Interference(name, other, max(0.0, overlap.volume()), distance)
-                )
+            if overlap_vol > 1e-6 or (
+                clearance_tol > 0.0 and distance < clearance_tol - 1e-9
+            ):
+                results.append(Interference(name, other, overlap_vol, distance))
         return results
 
     @_operation

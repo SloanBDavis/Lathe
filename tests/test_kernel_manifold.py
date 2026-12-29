@@ -307,3 +307,236 @@ def test_bridge_dispatch(name, module, factory, monkeypatch):
     assert kernel.capabilities().version == "1.2.3"
     assert kernel.make_box(2, 3, 4, Plane.xy()) == (2, 3, 4, Plane.xy())
     kernel.close()
+
+
+def test_self_intersecting_2d_wire_rejected(k):
+    # Bowtie polygon crosses itself in the interior.
+    bowtie = [(0, 0), (10, 10), (10, 0), (0, 10)]
+    with pytest.raises(KernelError) as exc:
+        _polygon(k, bowtie, Plane.xy())
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_wire")
+
+    # Figure-8 polygon touching at a shared vertex.
+    figure8 = [(0, 0), (5, 0), (5, 5), (0, 0), (-5, 0), (-5, -5)]
+    with pytest.raises(KernelError) as exc:
+        _polygon(k, figure8, Plane.xy())
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_wire")
+
+    # Collinear overlapping non-adjacent edges.
+    collinear_overlap = [(0, 0), (10, 0), (10, 5), (3, 5), (3, 0), (7, 0), (7, 8), (0, 8)]
+    with pytest.raises(KernelError) as exc:
+        _polygon(k, collinear_overlap, Plane.xy())
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_wire")
+
+    # Valid concave L-shape and valid polygon with a collinear split edge still work.
+    l_shape = [(0, 0), (5, 0), (10, 0), (10, 4), (4, 4), (4, 10), (0, 10)]
+    solid = k.extrude(k.make_face(_polygon(k, l_shape, Plane.xy())), 5)
+    assert k.validate(solid).valid
+    assert k.mass_properties(solid).volume == pytest.approx(5 * (40 + 24))
+
+
+def test_invalid_holes_rejected(k):
+    outer = _polygon(k, [(0, 0), (10, 0), (10, 10), (0, 10)], Plane.xy())
+
+    # Hole completely outside outer wire.
+    outside = _polygon(k, [(12, 2), (16, 2), (16, 6), (12, 6)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [outside])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Hole crossing outer boundary.
+    crossing = _polygon(k, [(8, 3), (12, 3), (12, 7), (8, 7)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [crossing])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Hole touching outer boundary along an edge.
+    touching_edge = _polygon(k, [(0, 3), (4, 3), (4, 7), (0, 7)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [touching_edge])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Hole enclosing outer boundary.
+    enclosing = _polygon(k, [(-2, -2), (12, -2), (12, 12), (-2, 12)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [enclosing])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Two overlapping holes inside outer wire.
+    hole_a = _polygon(k, [(1, 1), (5, 1), (5, 5), (1, 5)], Plane.xy())
+    hole_b = _polygon(k, [(4, 4), (8, 4), (8, 8), (4, 8)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [hole_a, hole_b])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Two holes touching at a shared vertex.
+    hole_touch = _polygon(k, [(5, 5), (8, 5), (8, 8), (5, 8)], Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.make_face(outer, [hole_a, hole_touch])
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_face")
+
+    # Two disjoint strictly interior holes succeed.
+    hole_c = _polygon(k, [(6, 6), (9, 6), (9, 9), (6, 9)], Plane.xy())
+    plate = k.extrude(k.make_face(outer, [hole_a, hole_c]), 4)
+    assert k.validate(plate).valid
+    assert k.mass_properties(plate).volume == pytest.approx(4 * (100 - 16 - 9))
+
+
+def test_validate_multi_solid_disjoint_and_split_bar(k):
+    b1 = k.make_box(10, 10, 10, Plane.xy())
+    b2 = k.transform(k.make_box(10, 10, 10, Plane.xy()), mat4_translate(30, 0, 0))
+    disjoint = k.boolean("union", b1, [b2])
+    rep = k.validate(disjoint)
+    assert not rep.valid and rep.is_closed_manifold
+    assert rep.solid_count == 2
+    assert any("Expected 1 connected solid, found 2" in issue for issue in rep.issues)
+    rep_opt_in = k.validate(disjoint, allow_multi_solid=True)
+    assert rep_opt_in.valid and rep_opt_in.is_closed_manifold
+    assert rep_opt_in.solid_count == 2
+
+    bar = k.make_box(30, 10, 10, Plane.xy())
+    cutter = k.transform(
+        k.make_box(4, 20, 20, Plane.xy(-5)), mat4_translate(13, -5, 0)
+    )
+    split = k.boolean("cut", bar, [cutter])
+    split_rep = k.validate(split)
+    assert not split_rep.valid and split_rep.solid_count == 2
+    assert k.validate(split, allow_multi_solid=True).valid
+
+
+@pytest.mark.parametrize(
+    "offset,expected_issue",
+    [
+        ((10, 10, 0), "Non-manifold shared edge detected"),
+        ((10, 10, 10), "Non-manifold pinch vertex detected"),
+    ],
+)
+def test_validate_non_manifold_edge_and_vertex_touch(k, offset, expected_issue):
+    b1 = k.make_box(10, 10, 10, Plane.xy())
+    b2 = k.transform(b1, mat4_translate(*offset))
+    union = k.boolean("union", b1, [b2])
+    for allow_multi in (False, True):
+        rep = k.validate(union, allow_multi_solid=allow_multi)
+        assert not rep.valid and not rep.is_closed_manifold
+        assert any(expected_issue in issue for issue in rep.issues)
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        (2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1),  # uniform scale
+        (2, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # non-uniform scale
+        (1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # shear
+        (-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # det=-1 reflection
+        (1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 2),  # bad bottom row
+        (1, 0, 0, math.nan, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # non-finite
+    ],
+)
+def test_transform_rejects_non_rigid_and_reflection(k, matrix):
+    box = k.make_box(10, 10, 10, Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.transform(box, matrix)
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "transform")
+
+
+@pytest.mark.parametrize(
+    "angle_rad", [math.radians(450), -math.radians(450), 0.0, math.nan, math.inf]
+)
+def test_revolve_rejects_invalid_angle(k, angle_rad):
+    wire = _polygon(k, [(2, 0), (5, 0), (5, 6), (2, 6)], Plane.xz())
+    profile = k.make_face(wire)
+    with pytest.raises(KernelError) as exc:
+        k.revolve(profile, (0, 0, 0), (0, 0, 1), angle_rad)
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "revolve")
+
+
+@pytest.mark.parametrize(
+    "origin,direction",
+    [
+        ((0, 0, 0), (math.nan, 0, 1)),
+        ((0, math.inf, 0), (0, 0, 1)),
+        ((0, 0, 0), (0, 0, 0)),
+    ],
+)
+def test_revolve_rejects_invalid_axis(k, origin, direction):
+    wire = _polygon(k, [(2, 0), (5, 0), (5, 6), (2, 6)], Plane.xz())
+    profile = k.make_face(wire)
+    with pytest.raises(KernelError) as exc:
+        k.revolve(profile, origin, direction, math.pi / 2)
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "revolve")
+
+
+def test_make_cone_validation(k):
+    for r1, r2, height in [
+        (5, 5, 10),
+        (-1, 2, 10),
+        (2, -1, 10),
+        (4, 2, 0),
+        (4, 2, -5),
+        (math.inf, 2, 10),
+        (4, 2, math.nan),
+    ]:
+        with pytest.raises(KernelError) as exc:
+            k.make_cone(r1, r2, height, Plane.xy())
+        assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "make_cone")
+
+    for r1, r2 in [(4, 0), (0, 4), (4, 2)]:
+        cone = k.make_cone(r1, r2, 10, Plane.xy())
+        assert k.validate(cone).valid
+
+
+def test_mass_properties_plain_python_floats(k):
+    box = k.make_box(10, 8, 6, Plane.xy())
+    props = k.mass_properties(box)
+    assert type(props.volume) is float
+    assert type(props.surface_area) is float
+    assert all(type(x) is float for x in props.center_of_mass)
+    assert all(type(v) is float for row in props.inertia_tensor for v in row)
+
+
+def test_interference_parity_with_occt_and_aabb_broadphase(k, monkeypatch):
+    import cad.kernel.manifold as manifold_mod
+    from cad.kernel.occt import OcctKernel
+
+    with pytest.raises(KernelError) as exc:
+        k.interference({}, clearance_tol=-0.1)
+    assert (exc.value.code, exc.value.op) == ("INVALID_INPUT", "interference")
+
+    occt = OcctKernel()
+    try:
+        for offset in (10.0, 10.25):
+            mf_a = k.make_box(10, 10, 10, Plane.xy())
+            mf_b = k.transform(mf_a, mat4_translate(offset, 0, 0))
+            oc_a = occt.make_box(10, 10, 10, Plane.xy())
+            oc_b = occt.transform(oc_a, mat4_translate(offset, 0, 0))
+            for tol in (0.0, 0.25, 0.5):
+                mf_res = k.interference({"a": mf_a, "b": mf_b}, clearance_tol=tol)
+                oc_res = occt.interference({"a": oc_a, "b": oc_b}, clearance_tol=tol)
+                assert len(mf_res) == len(oc_res)
+                for mf_item, oc_item in zip(mf_res, oc_res, strict=True):
+                    assert (mf_item.part_a, mf_item.part_b) == (
+                        oc_item.part_a,
+                        oc_item.part_b,
+                    )
+                    assert mf_item.min_distance == pytest.approx(
+                        oc_item.min_distance, abs=1e-6
+                    )
+                    assert mf_item.overlap_volume == pytest.approx(
+                        oc_item.overlap_volume, abs=1e-6
+                    )
+    finally:
+        occt.close()
+
+    # AABB broad-phase skips exact distance/boolean for well-separated pairs.
+    calls = []
+    real_distance = manifold_mod._distance
+
+    def spy_distance(*args, **kwargs):
+        calls.append(args)
+        return real_distance(*args, **kwargs)
+
+    monkeypatch.setattr(manifold_mod, "_distance", spy_distance)
+    box_a = k.make_box(10, 10, 10, Plane.xy())
+    box_far = k.transform(box_a, mat4_translate(25, 0, 0))
+    assert k.interference({"a": box_a, "b": box_far}, clearance_tol=5.0) == []
+    assert calls == []
