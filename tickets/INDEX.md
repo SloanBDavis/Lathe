@@ -7,9 +7,9 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | ID | Title | Status | Dependencies | File |
 | :--- | :--- | :--- | :--- | :--- |
 | T001 | Project Scaffold, Kernel Protocol & Conformance Suite | done | none | [T001-project-scaffold-and-kernel-protocol.md](T001-project-scaffold-and-kernel-protocol.md) |
-| T002 | Native OCCT Kernel Backend (`OcctKernel`) | todo | T001 | [T002-occt-kernel-backend.md](T002-occt-kernel-backend.md) |
-| T003 | Second Swappable Kernel (`ManifoldKernel`) & External Adapters | todo | T001 | [T003-manifold-kernel-and-external-adapters.md](T003-manifold-kernel-and-external-adapters.md) |
-| T004 | Runtime Schemas, GLB/PickMap Artifacts & Headless Renderer | todo | T001 | [T004-runtime-models-artifacts-and-renderer.md](T004-runtime-models-artifacts-and-renderer.md) |
+| T002 | Native OCCT Kernel Backend (`OcctKernel`) | done | T001 | [T002-occt-kernel-backend.md](T002-occt-kernel-backend.md) |
+| T003 | Second Swappable Kernel (`ManifoldKernel`) & External Adapters | done | T001 | [T003-manifold-kernel-and-external-adapters.md](T003-manifold-kernel-and-external-adapters.md) |
+| T004 | Runtime Schemas, GLB/PickMap Artifacts & Headless Renderer | done | T001 | [T004-runtime-models-artifacts-and-renderer.md](T004-runtime-models-artifacts-and-renderer.md) |
 | T005 | Python Modeling DSL (`cad/dsl/`) | todo | T001, T002 | [T005-python-modeling-dsl.md](T005-python-modeling-dsl.md) |
 | T006 | Thin Browser Viewer Frontend (`viewer/`) | todo | T004 | [T006-thin-threejs-browser-viewer.md](T006-thin-threejs-browser-viewer.md) |
 | T007 | Sandboxed Build & Verification Runtime (`cad/runtime/sandbox.py`) | todo | T002, T004, T005 | [T007-sandboxed-build-and-verify-runtime.md](T007-sandboxed-build-and-verify-runtime.md) |
