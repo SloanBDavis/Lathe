@@ -28,13 +28,20 @@ function Field({
     step: multipleOf ?? (type === 'integer' ? 1 : 'any'),
   }
   const current = String(value ?? property.default ?? '')
+  const choices = property.enum
   const numeric = type === 'integer' || type === 'number'
   return (
     <div className="field">
       <label htmlFor={name}>
         {name} <small>{property['x-unit']}</small>
       </label>
-      {type === 'boolean' ? (
+      {choices?.length ? (
+        <select id={name} value={current} onChange={(e) => change(choices[e.target.selectedIndex])}>
+          {choices.map((option, index) => (
+            <option key={index} value={String(option)}>{String(option)}</option>
+          ))}
+        </select>
+      ) : type === 'boolean' ? (
         <input
           id={name}
           type="checkbox"
@@ -53,7 +60,7 @@ function Field({
       ) : (
         <input id={name} type="text" value={current} onChange={(e) => change(e.target.value)} />
       )}
-      {numeric && minimum != null && maximum != null && (
+      {!choices?.length && numeric && minimum != null && maximum != null && (
         <input
           type="range"
           aria-label={name + ' slider'}

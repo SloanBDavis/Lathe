@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import math
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -24,6 +25,7 @@ class ExpectationRecord:
     message: str = ""
     actual: Any = None
     expected: Any = None
+    clearances: tuple[Interference, ...] = ()
 
 
 @dataclass
@@ -176,10 +178,18 @@ def feature(name: str) -> Iterator[None]:
 
 
 def expect_custom(
-    name: str, passed: bool, message: str = "", actual: Any = None, expected: Any = None
+    name: str,
+    passed: bool,
+    message: str = "",
+    actual: Any = None,
+    expected: Any = None,
+    *,
+    clearances: Sequence[Interference] = (),
 ):
     current_context().expectations.append(
-        ExpectationRecord(name, bool(passed), message, actual, expected)
+        ExpectationRecord(
+            name, bool(passed), message, actual, expected, tuple(clearances)
+        )
     )
 
 
@@ -241,3 +251,59 @@ def expect_no_interference(assembly: Assembly, tol: float = 1e-3, name: str = ""
         f"{i.part_a}/{i.part_b}: {i.overlap_volume:g} mm³" for i in overlaps
     )
     expect_custom(name or "no_interference", not overlaps, message, len(overlaps), 0)
+
+
+def expect_min_clearance(
+    assembly: Assembly,
+    min_clearance: float,
+    *,
+    exclude_pairs: Sequence[tuple[str, str]] = (),
+    exclude_adjacent: bool = False,
+    exclude_prefixes: Sequence[tuple[str, str]] = (),
+    tol: float = 1e-6,
+    name: str = "",
+) -> list[Interference]:
+    """Check running clearance between all non-excluded assembly bodies."""
+    if not 0 < min_clearance < math.inf:
+        raise ValueError(
+            "min_clearance must be positive (use expect_no_interference for zero)"
+        )
+    if not 0 <= tol < math.inf:
+        raise ValueError("tol must be finite and non-negative")
+    excluded = {tuple(sorted((a, b))) for a, b in exclude_pairs}
+    if exclude_adjacent and hasattr(assembly, "adjacent_pairs"):
+        excluded.update(tuple(sorted(pair)) for pair in assembly.adjacent_pairs())
+
+    violations = []
+    messages = []
+    for pair in assembly.check_interferences(clearance_tol=min_clearance):
+        a, b = pair.part_a, pair.part_b
+        if tuple(sorted((a, b))) in excluded or any(
+            (a.startswith(pa) and b.startswith(pb))
+            or (a.startswith(pb) and b.startswith(pa))
+            for pa, pb in exclude_prefixes
+        ):
+            continue
+        if pair.overlap_volume > tol:
+            detail = f"COLLISION overlap={pair.overlap_volume:g} mm³"
+        elif pair.min_distance < min_clearance - tol:
+            gap = (
+                "TOUCHING gap=0"
+                if pair.min_distance <= tol
+                else f"gap={pair.min_distance:.4f}"
+            )
+            detail = f"{gap} mm (< {min_clearance:g} mm)"
+        else:
+            continue
+        violations.append(pair)
+        messages.append(f"{a}/{b}: {detail}")
+
+    expect_custom(
+        name or f"min_clearance_{min_clearance:g}mm",
+        not violations,
+        "; ".join(messages) or "No clearance violations",
+        actual=min((pair.min_distance for pair in violations), default=0),
+        expected=min_clearance,
+        clearances=violations,
+    )
+    return violations

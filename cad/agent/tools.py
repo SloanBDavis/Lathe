@@ -111,7 +111,11 @@ class CadToolset:
         )
 
     def _target(
-        self, path: str | None, kernel: str | None = None
+        self,
+        path: str | None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> tuple[Path, BuildOptions]:
         model, options = self._latest
         if path is not None and (self.workspace / path).resolve() != model.resolve():
@@ -119,6 +123,10 @@ class CadToolset:
             options = BuildOptions(kernel=self.default_kernel)
         if kernel is not None:
             options = replace(options, kernel=kernel)
+        if params_override is not None:
+            options = replace(options, params_override=params_override)
+        if timeout_s is not None:
+            options = replace(options, timeout_s=timeout_s)
         return model, options
 
     def build_and_verify(
@@ -127,12 +135,13 @@ class CadToolset:
         params_override: dict[str, Any] | None = None,
         run_sweep: bool = False,
         kernel: str | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Build the Python model and return verification results and artifact paths."""
-        model, options = self._target(path, kernel)
-        options = replace(options, params_override=params_override, run_sweep=run_sweep)
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        options = replace(options, run_sweep=run_sweep)
         report = build_model(model, options)
-        self._latest = (model, options)
+        self._latest = (model, replace(options, timeout_s=BuildOptions.timeout_s))
         return report.model_dump()
 
     def inspect_entities(
@@ -141,12 +150,16 @@ class CadToolset:
         kind: Literal["face", "edge"] = "face",
         filter: dict[str, Any] | None = None,
         path: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Filter by geom_type, min_area, max_area, radius, radius_tol, provenance_contains,
         normal_axis (X, Y, Z, -X, -Y, -Z) and limit (default 50).
         """
         criteria = _EntityFilter.model_validate(filter if filter is not None else {})
-        model, options = self._target(path)
+        model, options = self._target(
+            path, params_override=params_override, timeout_s=timeout_s
+        )
         # Let the runtime check the content hash and rebuild missing or stale maps.
         report = build_model(
             model, replace(options, run_sweep=False, render_views=False)
@@ -155,7 +168,7 @@ class CadToolset:
             raise RuntimeError(
                 report.errors[0].message if report.errors else "Missing pick map"
             )
-        self._latest = (model, options)
+        self._latest = (model, replace(options, timeout_s=BuildOptions.timeout_s))
         picks = PickMap.model_validate_json(
             Path(report.artifacts["pick_map"]).read_bytes()
         )
@@ -180,9 +193,11 @@ class CadToolset:
         body_b: str | None = None,
         path: str | None = None,
         kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Measure mass properties and optionally distance and interference with another body."""
-        model, options = self._target(path, kernel)
+        model, options = self._target(path, kernel, params_override, timeout_s)
         return measure_model(model, body_a, body_b, options)
 
     def render_custom_view(
@@ -193,11 +208,15 @@ class CadToolset:
         bodies: list[str] | None = None,
         path: str | None = None,
         output_path: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Render a PNG with camera preset or position/target/up, optional section
         (origin and normal) and highlights (body and id).
         """
-        model, options = self._target(path)
+        model, options = self._target(
+            path, params_override=params_override, timeout_s=timeout_s
+        )
         view = CameraSpec.model_validate(camera, extra="forbid")
         plane = (
             SectionPlaneSpec.model_validate(section_plane, extra="forbid")
@@ -231,9 +250,11 @@ class CadToolset:
         path: str | None = None,
         kernel: str | None = None,
         verify_roundtrip: bool = True,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Export STEP and optionally verify reimported solids and volume drift."""
-        model, options = self._target(path, kernel)
+        model, options = self._target(path, kernel, params_override, timeout_s)
         result = export_model_step(
             model, self.workspace / output_path, options, verify_roundtrip
         )

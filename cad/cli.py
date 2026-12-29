@@ -144,15 +144,26 @@ def _format_build_summary(report: Any) -> str:
     else:
         lines.append("Interferences: none")
 
+    if report.clearances:
+        lines.append(f"Clearance violations: {len(report.clearances)}")
+
     if report.assertions:
         passed_n = sum(1 for a in report.assertions if a.passed)
         lines.append(f"Assertions: {passed_n}/{len(report.assertions)} passed")
+        measurements = []
         for assertion in report.assertions:
             if not assertion.passed:
                 lines.append(
                     f"  - FAIL {assertion.name}: {assertion.message} "
                     f"(actual={assertion.actual}, expected={assertion.expected})"
                 )
+            elif assertion.actual is not None and not isinstance(assertion.actual, bool):
+                measurements.append(assertion)
+        for assertion in measurements[:8]:
+            detail = f" ({assertion.message})" if assertion.message else ""
+            lines.append(f"  - PASS {assertion.name}: actual={assertion.actual}{detail}")
+        if len(measurements) > 8:
+            lines.append(f"  ... {len(measurements) - 8} more measurements (see --json)")
 
     if report.sweep is not None and report.sweep.ran:
         sweep_status = "PASS" if report.sweep.passed else "FAIL"
@@ -188,6 +199,7 @@ def _cmd_build(args: argparse.Namespace) -> int:
     options = BuildOptions(
         kernel=args.kernel,
         params_override=params_override,
+        timeout_s=args.timeout if args.timeout is not None else BuildOptions.timeout_s,
         run_sweep=args.sweep,
         render_views=not args.no_render,
         use_cache=not args.no_cache,
@@ -230,6 +242,8 @@ def _cmd_inspect(args: argparse.Namespace) -> int:
         kind=args.kind,
         filter=entity_filter,
         path=model_path.name,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout,
     )
     print(json.dumps(result, indent=2))
     return 0
@@ -248,6 +262,8 @@ def _cmd_measure(args: argparse.Namespace) -> int:
         body_a=args.body_a,
         body_b=args.body_b,
         path=model_path.name,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout,
         kernel=args.kernel,
     )
     print(json.dumps(result, indent=2))
@@ -280,6 +296,8 @@ def _cmd_render(args: argparse.Namespace) -> int:
         highlight_entities=highlights,
         bodies=args.bodies,
         path=model_path.name,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout,
         output_path=str(output_path),
     )
     print(result["image_path"])
@@ -303,6 +321,8 @@ def _cmd_export_step(args: argparse.Namespace) -> int:
     result = toolset.export_step(
         output_path=str(output_path),
         path=model_path.name,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=args.timeout,
         kernel=args.kernel,
         verify_roundtrip=not args.no_verify,
     )
@@ -519,16 +539,9 @@ def build_parser() -> argparse.ArgumentParser:
         help="Kernel backend name (e.g. occt, manifold). Default: occt.",
     )
     p_build.add_argument(
-        "--param",
-        action="append",
-        default=[],
-        metavar="KEY=VAL",
-        help="Parameter override in key=val format (repeatable).",
-    )
-    p_build.add_argument(
         "--sweep",
         action="store_true",
-        help="Run parametric min/max sweep verification.",
+        help="Verify parameter choices and numeric bounds.",
     )
     p_build.add_argument(
         "--no-render",
@@ -704,6 +717,21 @@ def build_parser() -> argparse.ArgumentParser:
         help="Skip STEP roundtrip reimport verification.",
     )
     p_export.set_defaults(func=_cmd_export_step)
+
+    for command in (p_build, p_inspect, p_measure, p_render, p_export):
+        command.add_argument(
+            "--timeout",
+            type=float,
+            default=None,
+            help="Build/query subprocess timeout in seconds (default: 30).",
+        )
+        command.add_argument(
+            "--param",
+            action="append",
+            default=[],
+            metavar="KEY=VAL",
+            help="Parameter override in key=val format (repeatable).",
+        )
 
     # 6. cad mcp
     p_mcp = subparsers.add_parser(

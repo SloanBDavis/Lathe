@@ -1,7 +1,7 @@
 """Declarative model inputs and deterministic verification samples."""
 
 import math
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Self
 
@@ -16,6 +16,7 @@ class Param:
     step: float | None = None
     unit: str = "mm"
     description: str = ""
+    choices: Sequence[str | int | float] | None = None
 
     def __post_init__(self):
         if type(self.default) not in _TYPES:
@@ -29,6 +30,14 @@ class Param:
                 raise ValueError("Bounds and steps require finite numeric values")
         if self.step is not None and self.step <= 0:
             raise ValueError("step must be positive")
+        if self.choices is not None:
+            if not self.choices or isinstance(self.choices, str):
+                raise ValueError("choices must be a non-empty sequence of values")
+            object.__setattr__(self, "choices", tuple(self.choices))
+            for choice in self.choices:
+                if type(choice) is not type(self.default):
+                    raise ValueError("choices must have the same type as the default")
+                self.validate("choice", choice)
         self.validate("default", self.default)
 
     def validate(self, name: str, value: Any):
@@ -41,6 +50,8 @@ class Param:
                 if kind is float
                 else f"{name} must be {kind.__name__}"
             )
+        if self.choices is not None and value not in self.choices:
+            raise ValueError(f"{name} must be one of {list(self.choices)}, got {value!r}")
         if self.min is not None and value < self.min:
             raise ValueError(f"{name} must be >= {self.min}")
         if self.max is not None and value > self.max:
@@ -61,6 +72,8 @@ class Param:
         ):
             if value is not None:
                 result[key] = value
+        if self.choices is not None:
+            result["enum"] = list(self.choices)
         return result
 
 
@@ -99,11 +112,17 @@ class Params:
         }
 
     @classmethod
-    def sweep_samples(cls) -> list[tuple[str, dict[str, Any]]]:
+    def sweep_samples(cls, max_samples: int = 16) -> list[tuple[str, dict[str, Any]]]:
         defaults = cls().to_dict()
         bounds = {"min": {}, "max": {}}
+        samples = []
         singles = []
         for key, param in cls._fields().items():
+            if param.choices is not None:
+                for choice in dict.fromkeys(param.choices):
+                    if choice != param.default:
+                        samples.append((f"{key}_{choice}", defaults | {key: choice}))
+                continue
             for side, rounding in (("min", math.ceil), ("max", math.floor)):
                 value = getattr(param, side)
                 if value is not None:
@@ -112,13 +131,16 @@ class Params:
                     )
                     bounds[side][key] = value
                     singles.append((f"{key}_{side}", defaults | {key: value}))
-        samples = [
+        extremes = [
             (f"all_{side}", defaults | values)
             for side, values in bounds.items()
             if values
         ]
-        for label, values in singles:
-            if len(samples) >= 10:
+        # Named configurations are mandatory. Keep the original ten-sample
+        # numeric budget within the remaining space.
+        limit = min(max_samples, len(samples) + 10)
+        for label, values in extremes + singles:
+            if len(samples) >= limit:
                 break
             if values != defaults and all(values != s for _, s in samples):
                 samples.append((label, values))

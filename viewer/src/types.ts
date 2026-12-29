@@ -52,6 +52,7 @@ export interface SelectionContext {
 }
 
 export interface ParamProperty {
+  enum?: Array<string | number>
   type: 'integer' | 'number' | 'string' | 'boolean'
   default?: string | boolean | number
   minimum?: number
@@ -98,6 +99,7 @@ export interface BuildReport {
     overlap_volume: number
     min_distance: number
   }[]
+  clearances?: BuildReport['interferences']
   assertions: {
     name: string
     passed: boolean

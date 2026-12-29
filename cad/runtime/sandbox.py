@@ -1,6 +1,7 @@
 """Process isolation and caching for CAD builds and exact kernel queries."""
 
 import json
+import math
 import os
 import signal
 import subprocess
@@ -36,6 +37,10 @@ class BuildOptions:
     cache_root: Path | None = None
     linear_deflection: float = 0.05
     angular_deflection: float = 0.25
+
+    def __post_init__(self):
+        if not 0 < self.timeout_s < math.inf:
+            raise ValueError("timeout must be positive and finite")
 
 
 def _report(path: Path, options: BuildOptions, key: str) -> BuildReport:

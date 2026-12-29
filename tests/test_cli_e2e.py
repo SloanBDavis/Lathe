@@ -805,3 +805,93 @@ def test_cli_eval_baseline_diff_with_separate_output(tmp_path: Path) -> None:
     assert kernel_card.summaries[0].checks_pass_count == 1
     assert "## Kernel Regression Diff vs Baseline" in kernel_proc.stdout
     assert "| `occt` | 0/1 | 1/1 | +1 |" in kernel_proc.stdout
+
+
+def test_cli_query_overrides(tmp_path: Path) -> None:
+    from cad.kernel.occt import OcctKernel
+
+    model = tmp_path / "model.py"
+    model.write_text("""
+from cad.dsl import Param, Params, Part
+
+class PARAMS(Params):
+    width = Param(10)
+    height = Param(2)
+
+def build(p):
+    return Part.box(p.width, 10, p.height).named("plate")
+""")
+    args = (str(model), "--param", "width=25", "--param", "height=4", "--timeout", "60")
+    measure = _run_cad("measure", *args, "--body-a", "plate")
+    assert measure.returncode == 0, measure.stderr
+    assert json.loads(measure.stdout)["mass_properties"]["volume"] == pytest.approx(1000)
+
+    inspect = _run_cad("inspect", *args, "--body", "plate", "--min-area", "200")
+    assert inspect.returncode == 0, inspect.stderr
+    faces = json.loads(inspect.stdout)["entities"]
+    assert [face["area_or_length"] for face in faces] == pytest.approx([250, 250])
+
+    default = tmp_path / "default.png"
+    wide = tmp_path / "wide.png"
+    for output, options in [(default, (str(model),)), (wide, args)]:
+        render = _run_cad("render", *options, "--preset", "top", "--output", str(output))
+        assert render.returncode == 0, render.stderr
+    with Image.open(default) as original, Image.open(wide) as overridden:
+        assert original.tobytes() != overridden.tobytes()
+
+    step = tmp_path / "wide.step"
+    export = _run_cad("export-step", *args, "--output", str(step))
+    assert export.returncode == 0, export.stderr
+    kernel = OcctKernel()
+    try:
+        (plate,) = kernel.import_step(str(step)).values()
+        assert kernel.mass_properties(plate).volume == pytest.approx(1000)
+    finally:
+        kernel.close()
+
+
+def test_cli_timeout_and_passing_measurements(tmp_path: Path) -> None:
+    model = tmp_path / "model.py"
+    model.write_text("""
+import time
+from cad.dsl import Part, expect_custom
+
+time.sleep(0.2)
+RESULT = Part.box(1, 1, 1)
+expect_custom("index_gap", True, "pad separation mm", actual=0.45)
+""")
+    args = ("build", str(model), "--no-render", "--timeout")
+    failed = _run_cad(*args, "0.1")
+    assert failed.returncode == 1
+    assert "TIMEOUT" in failed.stdout
+    passed = _run_cad(*args, "60")
+    assert passed.returncode == 0, passed.stdout
+    assert "PASS index_gap: actual=0.45 (pad separation mm)" in passed.stdout
+    invalid = _run_cad(*args, "0")
+    assert invalid.returncode == 1
+    assert "timeout must be positive" in invalid.stderr
+
+
+def test_cli_sweep_checks_non_default_clearance(tmp_path: Path) -> None:
+    model = tmp_path / "model.py"
+    model.write_text("""
+from cad.dsl import Assembly, Param, Params, Part, expect_min_clearance
+
+class PARAMS(Params):
+    pose = Param("neutral", choices=["neutral", "fist", "pinch"])
+
+def build(p):
+    box = Part.box(1, 1, 1)
+    offset = {"neutral": 2, "fist": 1.5, "pinch": 1}[p.pose]
+    asm = Assembly().add("a", box).add_instance("b", box, (offset, 0, 0))
+    expect_min_clearance(asm, 0.1)
+    return asm
+""")
+    proc = _run_cad("build", str(model), "--no-render", "--sweep", "--json")
+    assert proc.returncode == 1
+    report = BuildReport.model_validate_json(proc.stdout)
+    assert report.sweep is not None
+    fist, pinch = report.sweep.samples
+    assert fist.label == "pose_fist" and fist.ok
+    assert pinch.label == "pose_pinch" and not pinch.ok
+    assert "TOUCHING" in (pinch.error or "")

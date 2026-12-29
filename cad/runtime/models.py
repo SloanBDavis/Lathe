@@ -2,7 +2,7 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_serializer
 
 Vec3Model = tuple[float, float, float]
 
@@ -54,6 +54,7 @@ class AssertionResult(BaseModel):
     message: str
     actual: Any = None
     expected: Any = None
+    clearances: list[InterferenceReport] = Field(default_factory=list, exclude=True)
 
 
 class SweepSampleReport(BaseModel):
@@ -91,10 +92,21 @@ class BuildReport(BaseModel):
     params_schema: dict[str, Any]
     bodies: list[BodyReport]
     interferences: list[InterferenceReport]
+    clearances: list[InterferenceReport] = Field(default_factory=list)
     assertions: list[AssertionResult]
     sweep: SweepReport | None = None
     artifacts: dict[str, str]
     errors: list[BuildStageError] = Field(default_factory=list)
+
+    @field_serializer("clearances")
+    def _serialize_clearances(
+        self, value: list[InterferenceReport]
+    ) -> list[InterferenceReport]:
+        # The worker appends assertions after report creation. Promote their
+        # violations once at the IPC boundary, preserving loaded reports.
+        return value + [
+            pair for assertion in self.assertions for pair in assertion.clearances
+        ]
 
 
 class PickMapBody(BaseModel):
