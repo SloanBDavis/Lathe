@@ -19,7 +19,7 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | T011 | Eval Corpus: Tier 1 & Tier 2 Real-Part Cases (11 Parts) | done | T005, T007 | [T011-eval-corpus-tier1-and-tier2.md](T011-eval-corpus-tier1-and-tier2.md) |
 | T012 | Eval Corpus: Tier 3 & Tier 4 Assemblies, Revisions & STEP (9 Cases) | done | T005, T007 | [T012-eval-corpus-tier3-and-tier4.md](T012-eval-corpus-tier3-and-tier4.md) |
 | T013 | Eval Runner, Scorecard & Head-to-Head Kernel Comparison | done | T003, T007, T009, T011, T012 | [T013-eval-runner-and-kernel-comparison.md](T013-eval-runner-and-kernel-comparison.md) |
-| T014 | Unified CLI Entrypoint & End-to-End Integration Suite | todo | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
+| T014 | Unified CLI Entrypoint & End-to-End Integration Suite | done | T006, T008, T009, T010, T013 | [T014-unified-cli-and-e2e-integration.md](T014-unified-cli-and-e2e-integration.md) |
 | F001 | Fix `OcctKernel` Face Orientation Collisions, Outward Shell, Validation & XCAF Instance Names | done | T002 | [F001-occt-kernel-correctness-fixes.md](F001-occt-kernel-correctness-fixes.md) |
 | F002 | Fix `ManifoldKernel` Hole Winding, 3D Loft Alignment, Boolean Cylinder Classification, Non-Orthogonal Draft & Axis-Crossing Revolve | done | T003 | [F002-manifold-kernel-correctness-fixes.md](F002-manifold-kernel-correctness-fixes.md) |
 | F003 | Fix Sandbox Runtime Entity ID Consistency, Per-Sample Sweep Isolation, Stage 1 Error Handling & Cache Preservation | done | T007 | [F003-sandbox-runtime-correctness-fixes.md](F003-sandbox-runtime-correctness-fixes.md) |
@@ -27,7 +27,7 @@ Complete end-to-end breakdown of the Agent-Native CAD system specified in [ARCHI
 | F005 | Preserve complete rendered cache entries and repair F003 acceptance | done | F003 | [F005-sandbox-cache-consistency.md](F005-sandbox-cache-consistency.md) |
 | F006 | Guard agent edits and validate critic responses and diff insertions | done | T009 | [F006-agent-edit-safety.md](F006-agent-edit-safety.md) |
 | F007 | Wire the default prompt runner and protect model and export writes | done | T010 | [F007-server-edit-and-export-safety.md](F007-server-edit-and-export-safety.md) |
-| F008 | Grade the visual rubric independently in agent evals | todo | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
+| F008 | Grade the visual rubric independently in agent evals | done | T013 | [F008-independent-visual-rubric.md](F008-independent-visual-rubric.md) |
 | F009 | Reject custom view outputs hard-linked to the model | todo | F006 | [F009-agent-view-hard-links.md](F009-agent-view-hard-links.md) |
 | F010 | Reject hard-linked STEP targets and shadowed parameter defaults | todo | F007 | [F010-server-export-and-parameter-collisions.md](F010-server-export-and-parameter-collisions.md) |
 
