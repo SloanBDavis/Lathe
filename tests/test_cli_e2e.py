@@ -895,3 +895,46 @@ def build(p):
     assert fist.label == "pose_fist" and fist.ok
     assert pinch.label == "pose_pinch" and not pinch.ok
     assert "TOUCHING" in (pinch.error or "")
+
+
+def test_export_gltf_protects_source_and_buffer(tmp_path: Path) -> None:
+    source = tmp_path / "model.py"
+    original = "from cad.dsl import Part\nRESULT=Part.box(1,2,3)"
+    source.write_text(original)
+    (tmp_path / "alias.bin").symlink_to("model.py")
+    for args in (
+        ("--output", "alias.gltf"),
+        ("--format", "gltf", "--output", "same.bin"),
+    ):
+        proc = _run_cad("export", "model.py", *args, cwd=tmp_path)
+        assert proc.returncode != 0 and "collides" in proc.stderr
+        assert source.read_text() == original
+        assert not (tmp_path / args[-1]).exists()
+
+
+@pytest.mark.parametrize(
+    "out,flag,value",
+    [
+        ("mf.step", "--schema", "AP203"),
+        ("invalid.stl", "--linear-deflection", "-1"),
+    ],
+)
+def test_manifold_export_rejects_unsupported_options(
+    tmp_path: Path, out, flag, value
+) -> None:
+    (tmp_path / "model.py").write_text(
+        "from cad.dsl import Part\nRESULT=Part.box(1,2,3)"
+    )
+    proc = _run_cad(
+        "export",
+        "model.py",
+        "--kernel",
+        "manifold",
+        "--output",
+        out,
+        flag,
+        value,
+        cwd=tmp_path,
+    )
+    assert proc.returncode != 0
+    assert not (tmp_path / out).exists()

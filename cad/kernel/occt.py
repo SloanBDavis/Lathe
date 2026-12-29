@@ -70,6 +70,7 @@ from .protocol import (
     DistanceResult,
     EdgeId,
     EntityDescriptor,
+    ExportMeshOptions,
     FaceId,
     FilletShape,
     FillingContinuity,
@@ -1251,7 +1252,7 @@ class OcctKernel:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         materials: Mapping[str, tuple[str, float]] | None = None,
-        schema: StepSchema = "AP242DIS",
+        schema: StepSchema | None = None,
     ) -> None:
         _occt_interop.export_step(
             self,
@@ -1260,7 +1261,7 @@ class OcctKernel:
             colors=colors,
             groups=groups,
             materials=materials,
-            schema=schema,
+            schema="AP242DIS" if schema is None else schema,
         )
 
     @_operation("IO_ERROR")
@@ -1285,7 +1286,7 @@ class OcctKernel:
         return _occt_interop.import_iges(self, path)
 
     @_operation("IO_ERROR")
-    def export_brep(self, shape: ShapeId, path: str) -> None:
+    def export_brep(self, shape: ShapeId | list[ShapeId], path: str) -> None:
         _occt_interop.export_brep(self, shape, path)
 
     @_operation("IO_ERROR")
@@ -1299,7 +1300,7 @@ class OcctKernel:
         path: str,
         *,
         ascii_mode: bool = False,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
         _occt_interop.export_stl(
             self,
@@ -1322,7 +1323,7 @@ class OcctKernel:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         binary: bool = True,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
         _occt_interop.export_gltf(
             self,

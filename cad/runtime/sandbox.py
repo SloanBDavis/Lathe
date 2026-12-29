@@ -14,6 +14,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory, TemporaryFile
 from typing import Any
 
+from cad._export_paths import check_export_paths
+
 from .artifacts import CacheManager, compute_content_hash
 from .models import (
     BuildReport,
@@ -322,19 +324,21 @@ def export_model(
     output_path: str | Path,
     *,
     fmt: str = "auto",
-    schema: str = "AP242DIS",
+    schema: str | None = None,
     ascii_mode: bool = False,
     linear_deflection: float | None = None,
     angular_deflection: float | None = None,
     relative: bool = False,
     options: BuildOptions | None = None,
 ) -> dict[str, Any]:
+    output = Path(output_path).absolute()
+    resolved = check_export_paths(Path(model_path), output, fmt)
     return _query(
         model_path,
         options,
         "export_format",
-        output=str(Path(output_path).resolve()),
-        fmt=fmt,
+        output=str(output),
+        fmt=resolved,
         schema=schema,
         ascii_mode=ascii_mode,
         linear_deflection=linear_deflection,

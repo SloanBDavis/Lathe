@@ -34,7 +34,7 @@ from cad.kernel.manifold import ManifoldKernel
 from cad.kernel.occt import OcctKernel
 from cad.kernel.protocol import KernelError
 from cad.runtime import _worker
-from cad.runtime.sandbox import BuildOptions, build_model
+from cad.runtime.sandbox import BuildOptions, build_model, export_model
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
@@ -378,12 +378,12 @@ def test_stl_binary_and_ascii_coarse_vs_fine(
         sphere.export_stl(
             coarse_stl,
             ascii_mode=False,
-            mesh_options=MeshOptions(linear_deflection=0.5, angular_deflection=0.5),
+            mesh_options=MeshOptions(linear_deflection=0.5),
         )
         sphere.export_stl(
             fine_stl,
             ascii_mode=False,
-            mesh_options=MeshOptions(linear_deflection=0.01, angular_deflection=0.06),
+            mesh_options=MeshOptions(linear_deflection=0.02),
         )
         sphere.export_stl(
             ascii_stl,
@@ -399,11 +399,11 @@ def test_stl_binary_and_ascii_coarse_vs_fine(
     assert isinstance(m_fine, trimesh.Trimesh)
     assert isinstance(m_ascii, trimesh.Trimesh)
     for m_sphere in (m_coarse, m_fine, m_ascii):
-        # OCCT emits two zero-area polar seam triangles on spheres; drop degenerate faces.
-        m_sphere.update_faces(m_sphere.nondegenerate_faces())
+        assert m_sphere.nondegenerate_faces().all()
         assert m_sphere.is_watertight
     assert len(m_fine.faces) > len(m_coarse.faces) * 4
-    assert abs(m_fine.volume - exact_vol) / exact_vol < 1e-3
+    for mesh in (m_coarse, m_fine):
+        assert abs(mesh.volume / exact_vol - 1) < 1e-3
     assert ascii_stl.read_text(encoding="utf-8", errors="ignore").lstrip().startswith(
         "solid"
     )
@@ -597,15 +597,14 @@ def test_manifold_kernel_interop_and_unsupported_ops(tmp_path: Path) -> None:
             mf.tessellate(box, options=MeshOptions(linear_deflection=-1.0))
         assert exc.value.code == "INVALID_INPUT"
 
-        # export_step accepts schema + materials
+        # Default Manifold export preserves its legacy AP214 workflow.
         step_p = tmp_path / "mf.step"
         mf.export_step(
             {"box": (box, mat4_identity())},
             str(step_p),
             materials={"box": ("AL_6061", 2.7)},
-            schema="AP242DIS",
         )
-        assert step_p.is_file()
+        assert "AUTOMOTIVE_DESIGN" in step_p.read_text()
 
         # export_stl (binary & ASCII) + import_stl via trimesh
         stl_bin = tmp_path / "mf_bin.stl"
@@ -813,3 +812,214 @@ def test_cli_export_rejects_source_collision(tmp_path: Path, kind: str) -> None:
     assert proc.returncode == 1
     assert "collides" in proc.stderr.lower()
     assert model_path.read_bytes() == original
+
+
+def test_export_model_rejects_source_and_sidecar_aliases(tmp_path: Path) -> None:
+    source = tmp_path / "source.py"
+    original = "from cad.dsl import Part\nRESULT=Part.box(1,2,3)"
+    source.write_text(original)
+    alias = tmp_path / "alias.bin"
+    alias.hardlink_to(source)
+    for output, fmt in (
+        (source, "stl"),
+        (alias, "stl"),
+        (tmp_path / "alias.gltf", "auto"),
+    ):
+        with pytest.raises(ValueError, match="collides"):
+            export_model(source, output, fmt=fmt)
+    assert source.read_text() == original
+    assert not (tmp_path / "alias.gltf").exists()
+
+
+def test_gltf_rejects_aliased_buffers_before_writing(
+    k: OcctKernel, tmp_path: Path
+) -> None:
+    dest = tmp_path / "scene.gltf"
+    dest.write_text("original")
+    dest.with_suffix(".bin").hardlink_to(dest)
+    with pytest.raises(KernelError, match="collides"):
+        k.export_gltf(
+            {"box": (k.make_box(1, 2, 3, Plane.xy()), mat4_identity())},
+            str(dest),
+            binary=False,
+        )
+    assert dest.read_text() == "original"
+
+
+def test_brep_touching_assembly_keeps_both_solids(
+    k: OcctKernel, tmp_path: Path
+) -> None:
+    source = tmp_path / "pair.py"
+    source.write_text("""
+from cad.dsl import *
+p = Part.box(10,10,10)
+RESULT = (Assembly().add("a", p)
+          .add("b", p, mat4_translate(10,0,0)))
+""")
+    dest = tmp_path / "pair.brep"
+    assert export_model(source, dest)["body_count"] == 2
+    shape = k.import_brep(str(dest))
+    assert k.validate(shape).solid_count == 2
+    assert len(k._items(shape, "face")) == 12
+    assert k.bounding_box(shape).max_pt[0] == pytest.approx(20)
+
+
+@pytest.mark.parametrize("ext", ["stl", "igs"])
+def test_nested_shells_preserve_cavity(k: OcctKernel, tmp_path: Path, ext: str) -> None:
+    path = tmp_path / f"void.{ext}"
+    with build_context(k):
+        p = Part.box(10, 10, 10).cut(Part.box(6, 6, 6).translate(2, 2, 2))
+        assert p.mass_properties().volume == pytest.approx(784)
+        if ext == "stl":
+            p.export_stl(path)
+            q = Part.import_stl(path)
+        else:
+            writer = IGESControl_Writer("MM", 0)
+            assert writer.AddShape(k._shapes[p.shape_id])
+            writer.ComputeModel()
+            assert writer.Write(str(path))
+            (q,) = Part.import_iges(path).values()
+        assert q.validate().valid
+        assert q.validate().solid_count == 1
+        assert q.mass_properties().volume == pytest.approx(784)
+
+
+def test_stl_island_in_void_and_disconnected_solid(
+    k: OcctKernel, tmp_path: Path
+) -> None:
+    boxes = [trimesh.creation.box(extents=[size] * 3) for size in (10, 6, 2, 1)]
+    boxes[-1].apply_translation([20, 0, 0])
+    path = tmp_path / "islands.stl"
+    trimesh.util.concatenate(boxes).export(path)
+    result = k.import_stl(str(path))
+    assert k.validate(result, allow_multi_solid=True).solid_count == 3
+    assert k.mass_properties(result).volume == pytest.approx(793)
+
+
+def test_step_rejects_material_density_conflict(k: OcctKernel, tmp_path: Path) -> None:
+    box = k.make_box(10, 10, 10, Plane.xy())
+    parts = {"a": (box, mat4_identity()), "b": (box, mat4_translate(30, 0, 0))}
+    path = tmp_path / "density.step"
+    with pytest.raises(KernelError, match="Conflicting densities.*steel"):
+        k.export_step(
+            parts, str(path), materials={"a": ("steel", 7.8), "b": ("steel", 8.0)}
+        )
+    assert not path.exists()
+
+
+def test_iges_sews_separate_face_roots(k: OcctKernel, tmp_path: Path) -> None:
+    box = k.make_box(10, 10, 10, Plane.xy())
+    writer = IGESControl_Writer("MM", 0)
+    for face in k._items(box, "face"):
+        assert writer.AddShape(face)
+    writer.ComputeModel()
+    path = tmp_path / "faces.igs"
+    assert writer.Write(str(path))
+    (shape,) = k.import_iges(str(path)).values()
+    assert k.validate(shape).valid and k.validate(shape).solid_count == 1
+    assert k.mass_properties(shape).volume == pytest.approx(1000)
+
+
+@pytest.mark.parametrize("ext", ["stl", "glb", "gltf", "obj"])
+def test_export_component_quality_and_defaults(tmp_path: Path, ext: str) -> None:
+    model = tmp_path / "quality.py"
+    model.write_text("""
+from cad.dsl import *
+p = Part.cylinder(10,20)
+RESULT = (Assembly()
+    .add("fine", p.with_mesh_quality(linear_deflection=.001))
+    .add("coarse", p.with_mesh_quality(linear_deflection=.5),
+         mat4_translate(30,0,0)))
+""")
+    out = tmp_path / f"quality.{ext}"
+    export_model(model, out)
+    mesh = trimesh.load(out, force="mesh")
+    x = mesh.triangles_center[:, 0]
+    fine, coarse = sum(x < 15), sum(x > 15)
+    assert fine > 4 * coarse > 0
+    export_model(model, out, linear_deflection=0.5)
+    assert len(trimesh.load(out, force="mesh").faces) == 2 * coarse
+    model.write_text("from cad.dsl import Part\nRESULT=Part.cylinder(10,20)")
+    export_model(model, out, options=BuildOptions(linear_deflection=0.001))
+    assert len(trimesh.load(out, force="mesh").faces) == fine
+
+
+def test_stl_rejects_mixed_open_and_closed(k: OcctKernel, tmp_path: Path) -> None:
+    triangle = trimesh.Trimesh(
+        vertices=[[5, 0, 0], [5, 0, 1], [5, 1, 1]], faces=[[0, 1, 2]]
+    )
+    path = tmp_path / "mixed.stl"
+    trimesh.util.concatenate([trimesh.creation.box(), triangle]).export(path)
+    with pytest.raises(KernelError, match="Mixed open and closed") as exc:
+        k.import_stl(str(path))
+    assert exc.value.code == "IO_ERROR"
+
+
+@pytest.fixture
+def manifold_box():
+    kernel = ManifoldKernel()
+    try:
+        yield kernel, {"a": (kernel.make_box(1, 1, 1, Plane.xy()), mat4_identity())}
+    finally:
+        kernel.close()
+
+
+@pytest.mark.parametrize("schema", ["AP242DIS", "AP203"])
+def test_manifold_rejects_unsupported_schema(
+    manifold_box, tmp_path: Path, schema: str
+) -> None:
+    kernel, parts = manifold_box
+    path = tmp_path / "mf.step"
+    with pytest.raises(KernelError, match=schema) as exc:
+        kernel.export_step(parts, str(path), schema=schema)
+    assert exc.value.code == "UNSUPPORTED_OP"
+    assert not path.exists()
+
+
+def test_manifold_stl_parser_ignores_extension(manifold_box, tmp_path: Path) -> None:
+    kernel, parts = manifold_box
+    path = tmp_path / "mesh.dat"
+    kernel.export_stl(parts, str(path))
+    assert kernel.mass_properties(kernel.import_stl(str(path))).volume == pytest.approx(
+        1
+    )
+    obj = tmp_path / "box.obj"
+    trimesh.creation.box().export(obj)
+    with pytest.raises(KernelError):
+        kernel.import_stl(str(obj))
+
+
+def test_manifold_stl_rejects_invalid_quality(manifold_box, tmp_path: Path) -> None:
+    kernel, parts = manifold_box
+    path = tmp_path / "invalid.stl"
+    with pytest.raises(KernelError, match="linear_deflection"):
+        kernel.export_stl(
+            parts, str(path), mesh_options=MeshOptions(linear_deflection=-1)
+        )
+    assert not path.exists()
+
+
+def test_failed_gltf_writer_leaves_existing_pair_intact(
+    k: OcctKernel, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from cad.kernel import _occt_interop
+
+    class FailedWriter:
+        def __init__(self, filename, binary):
+            self.path = Path(filename.ToCString())
+
+        def Perform(self, *args):
+            self.path.write_text("partial")
+            self.path.with_suffix(".bin").write_bytes(b"partial")
+            return False
+
+    monkeypatch.setattr(_occt_interop, "RWGltf_CafWriter", FailedWriter)
+    path = tmp_path / "scene.gltf"
+    path.write_text("original")
+    path.with_suffix(".bin").write_bytes(b"original")
+    box = k.make_box(1, 2, 3, Plane.xy())
+    with pytest.raises(KernelError, match="glTF write failed"):
+        k.export_gltf({"box": (box, mat4_identity())}, str(path), binary=False)
+    assert path.read_text() == "original"
+    assert path.with_suffix(".bin").read_bytes() == b"original"
+    assert len(list(tmp_path.iterdir())) == 2

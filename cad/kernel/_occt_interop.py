@@ -2,22 +2,26 @@
 
 from __future__ import annotations
 
+import json
 import math
 from collections import defaultdict
 from collections.abc import Mapping
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING
+from urllib.parse import quote
 
 import numpy as np
 import OCP
 from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepAdaptor import BRepAdaptor_Curve
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepBuilderAPI import (
     BRepBuilderAPI_Copy,
     BRepBuilderAPI_MakeSolid,
     BRepBuilderAPI_Sewing,
     BRepBuilderAPI_Transform,
 )
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
@@ -27,7 +31,8 @@ from OCP.collections import (
     Sequence_TDF_Label,
 )
 from OCP.GCPnts import GCPnts_TangentialDeflection
-from OCP.gp import gp_Trsf
+from OCP.GeomAbs import GeomAbs_Sphere
+from OCP.gp import gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.IGESCAFControl import IGESCAFControl_Reader, IGESCAFControl_Writer
@@ -53,7 +58,7 @@ from OCP.TCollection import (
 from OCP.TDataStd import TDataStd_Name, TDataStd_TreeNode
 from OCP.TDF import TDF_Label
 from OCP.TDocStd import TDocStd_Document
-from OCP.TopAbs import TopAbs_FACE, TopAbs_REVERSED
+from OCP.TopAbs import TopAbs_FACE, TopAbs_IN, TopAbs_REVERSED
 from OCP.TopExp import TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Compound, TopoDS_Shape
@@ -69,7 +74,10 @@ from OCP.XCAFDoc import (
     XCAFDoc_VisMaterialPBR,
 )
 
+from cad._export_paths import gltf_sidecar
+
 from .protocol import (
+    ExportMeshOptions,
     ImportedPartInfo,
     Mat4,
     MeshOptions,
@@ -279,7 +287,7 @@ def _build_xcaf_document(
     colors: Mapping[str, tuple[float, float, float]] | None = None,
     groups: Mapping[str, str] | None = None,
     materials: Mapping[str, tuple[str, float]] | None = None,
-    mesh_params: IMeshTools_Parameters | None = None,
+    mesh_options: Mapping[str, MeshOptions] | None = None,
     vis_materials: bool = False,
 ) -> TDocStd_Document:
     parsed_colors: dict[str, tuple[float, float, float]] = {}
@@ -290,9 +298,16 @@ def _build_xcaf_document(
 
     parsed_materials: dict[str, tuple[str, float]] = {}
     if materials:
+        densities: dict[str, float] = {}
         for name in parts:
             if name in materials:
-                parsed_materials[name] = _parse_material(materials[name])
+                material, density = _parse_material(materials[name])
+                # The STEP writer merges density representations by material name.
+                _require(
+                    densities.setdefault(material, density) == density,
+                    f"Conflicting densities for material {material!r}",
+                )
+                parsed_materials[name] = (material, density)
 
     group_paths = {
         name: _normalize_group_path(groups.get(name) if groups else "")
@@ -341,19 +356,19 @@ def _build_xcaf_document(
             )
         return vis_label_cache[rgb]
 
-    def maybe_mesh(shape: TopoDS_Shape) -> TopoDS_Shape:
-        if mesh_params is not None:
+    def maybe_mesh(name: str, shape: TopoDS_Shape) -> None:
+        if mesh_options is not None:
             BRepTools.Clean_s(shape)
-            mesher = BRepMesh_IncrementalMesh(shape, mesh_params)
+            params = build_mesh_parameters(mesh_options[name])
+            mesher = BRepMesh_IncrementalMesh(shape, params)
             _require(mesher.IsDone(), "Meshing failed")
-        return shape
 
     if len(parts) == 1 and not has_groups:
         ((name, (handle, matrix)),) = parts.items()
         placed = BRepBuilderAPI_Transform(
             kernel._shapes[handle], _transform(matrix), True
         ).Shape()
-        maybe_mesh(placed)
+        maybe_mesh(name, placed)
         label = shape_tool.AddShape(placed, False)
         TDataStd_Name.Set_s(label, TCollection_ExtendedString(name, True))
         if name in parsed_colors:
@@ -385,9 +400,9 @@ def _build_xcaf_document(
         asm_labels[group_path] = child_asm
         return child_asm
 
-    # Key prototypes by (ShapeId, material) so XCAF instancing is preserved while
-    # allowing distinct materials on instances of the same geometry.
-    ProtoKey = tuple[ShapeId, tuple[str, float] | None]
+    # Only instances with identical geometry, material and quality can share a mesh.
+    ProtoKey = tuple[ShapeId, tuple[str, float] | None, MeshOptions | None]
+    keys: dict[str, ProtoKey] = {}
     proto_counts: dict[ProtoKey, int] = defaultdict(int)
     proto_colors: dict[ProtoKey, list[tuple[float, float, float] | None]] = (
         defaultdict(list)
@@ -397,7 +412,9 @@ def _build_xcaf_document(
     )
     for name, (handle, _) in parts.items():
         mat_spec = parsed_materials.get(name)
-        pkey: ProtoKey = (handle, mat_spec)
+        pkey = keys[name] = (
+            handle, mat_spec, mesh_options[name] if mesh_options else None
+        )
         proto_counts[pkey] += 1
         proto_colors[pkey].append(parsed_colors.get(name))
         materials_per_handle[handle].add(mat_spec)
@@ -406,16 +423,16 @@ def _build_xcaf_document(
     proto_seq = 0
     for name, (handle, matrix) in parts.items():
         mat_spec = parsed_materials.get(name)
-        pkey = (handle, mat_spec)
+        pkey = keys[name]
         if pkey not in proto_labels:
             proto_seq += 1
             needs_copy = (
-                mesh_params is not None or len(materials_per_handle[handle]) > 1
+                mesh_options is not None or len(materials_per_handle[handle]) > 1
             )
             proto_shape = _prototype_shape(
                 kernel._shapes[handle], force_copy=needs_copy
             )
-            maybe_mesh(proto_shape)
+            maybe_mesh(name, proto_shape)
             proto_label = shape_tool.AddShape(proto_shape, False)
             proto_name = (
                 f"proto_{handle}"
@@ -700,35 +717,62 @@ def _normalize_imported_shape(shape: TopoDS_Shape, *, tol: float = 1e-4) -> Topo
     if not shells:
         return sewed
 
-    built_solids: list[TopoDS_Shape] = []
-    for shell in shells:
-        if not BRep_Tool.IsClosed_s(shell):
-            continue
+    closed = [shell for shell in shells if BRep_Tool.IsClosed_s(shell)]
+    if not closed:
+        return sewed
+    _require(
+        sum(len(_subshapes(shell, "face")) for shell in closed)
+        == len(_subshapes(sewed, "face")),
+        "Mixed open and closed geometry cannot be converted to solids",
+    )
+
+    # Orient each boundary outwards before testing nesting. For disjoint
+    # boundaries any vertex on a shell is representative of the entire shell.
+    boundaries = []
+    for shell in closed:
         maker = BRepBuilderAPI_MakeSolid(shell)
-        if not maker.IsDone():
-            continue
+        _require(maker.IsDone(), "Cannot construct solid from closed shell")
         solid = maker.Solid()
         fixer = ShapeFix_Solid(solid)
         fixer.Perform()
         fixed = fixer.Solid()
         if not fixed.IsNull():
-            solid = fixed
+            solid = TopoDS.Solid(fixed)
         props = GProp_GProps()
         BRepGProp.VolumeProperties_s(solid, props)
         if props.Mass() < 0.0:
             solid = TopoDS.Solid(solid.Reversed())
-        built_solids.append(solid)
+        boundaries.append(solid)
 
-    if len(built_solids) == 1:
-        return built_solids[0]
-    if len(built_solids) > 1:
-        comp = TopoDS_Compound()
-        builder = BRep_Builder()
-        builder.MakeCompound(comp)
-        for solid in built_solids:
-            builder.Add(comp, solid)
-        return comp
-    return sewed
+    if len(boundaries) == 1:
+        return boundaries[0]
+    classifiers = [BRepClass3d_SolidClassifier(solid) for solid in boundaries]
+    containers: list[set[int]] = []
+    for index, solid in enumerate(boundaries):
+        point = BRep_Tool.Pnt_s(_subshapes(solid, "vertex")[0])
+        enclosing = set()
+        for other, classifier in enumerate(classifiers):
+            if index != other:
+                classifier.Perform(point, tol)
+                if classifier.State() == TopAbs_IN:
+                    enclosing.add(other)
+        containers.append(enclosing)
+
+    # Even depths are material (including islands inside voids). Only direct
+    # odd-depth children become reversed shells of that solid.
+    result = []
+    for index, solid in enumerate(boundaries):
+        depth = len(containers[index])
+        if depth % 2:
+            continue
+        maker = BRepBuilderAPI_MakeSolid(solid)
+        for child, ancestors in enumerate(containers):
+            if index in ancestors and len(ancestors) == depth + 1:
+                inner = _subshapes(boundaries[child], "shell")[0]
+                maker.Add(TopoDS.Shell(inner.Reversed()))
+        result.append(maker.Solid())
+    _require(result, "Cannot determine shell nesting")
+    return result[0] if len(result) == 1 else _compound(result)
 
 
 def export_iges(
@@ -811,9 +855,29 @@ def import_iges(kernel: OcctKernel, path: str) -> dict[str, ShapeId]:
 
             for i in range(1, roots.Length() + 1):
                 for nm, sh in visit(roots.Value(i), TopLoc_Location()):
-                    entries.append((nm, _normalize_imported_shape(sh)))
+                    entries.append((nm, sh))
     except (ValueError, RuntimeError, OCP.Standard.Standard_Failure):
         entries = []
+
+    # Trimmed surfaces may be separate CAF roots. Sew them together before
+    # classifying closed boundaries, while keeping existing solids independent.
+    roots, entries = entries, []
+    loose = []
+    for name, shape in roots:
+        if not _subshapes(shape, "solid") and _subshapes(shape, "face"):
+            loose.append((name, shape))
+        else:
+            entries.append((name, _normalize_imported_shape(shape)))
+    if len(loose) == 1:
+        name, shape = loose[0]
+        entries.append((name, _normalize_imported_shape(shape)))
+    elif loose:
+        joined = _normalize_imported_shape(_compound([shape for _, shape in loose]))
+        solids = _subshapes(joined, "solid")
+        if solids:
+            entries.extend(("", solid) for solid in solids)
+        else:
+            entries.extend(loose)
 
     if not entries:
         reader = IGESControl_Reader()
@@ -847,8 +911,21 @@ def import_iges(kernel: OcctKernel, path: str) -> dict[str, ShapeId]:
     return result
 
 
-def export_brep(kernel: OcctKernel, shape: ShapeId, path: str) -> None:
-    raw = kernel._shapes[shape]
+def _compound(shapes: list[TopoDS_Shape]) -> TopoDS_Compound:
+    compound = TopoDS_Compound()
+    builder = BRep_Builder()
+    builder.MakeCompound(compound)
+    for shape in shapes:
+        builder.Add(compound, shape)
+    return compound
+
+
+def export_brep(kernel: OcctKernel, shape: ShapeId | list[ShapeId], path: str) -> None:
+    if isinstance(shape, list):
+        _require(shape, "No BREP parts")
+        raw = _compound([kernel._shapes[key] for key in shape])
+    else:
+        raw = kernel._shapes[shape]
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
     _require(
@@ -865,33 +942,72 @@ def import_brep(kernel: OcctKernel, path: str) -> ShapeId:
     return kernel._store(out)
 
 
+def _component_quality(
+    parts: Mapping[str, tuple[ShapeId, Mat4]], options: ExportMeshOptions | None
+) -> dict[str, MeshOptions]:
+    if isinstance(options, Mapping):
+        return {name: resolve_mesh_options(options=options[name]) for name in parts}
+    return dict.fromkeys(parts, resolve_mesh_options(options=options))
+
+
 def export_stl(
     kernel: OcctKernel,
     parts: Mapping[str, tuple[ShapeId, Mat4]],
     path: str,
     *,
     ascii_mode: bool = False,
-    mesh_options: MeshOptions | None = None,
+    mesh_options: ExportMeshOptions | None = None,
 ) -> None:
+    from .occt import _subshapes
+
     _require(parts, "No STL parts")
-    opts = resolve_mesh_options(options=mesh_options)
-    params = build_mesh_parameters(opts)
+    quality = _component_quality(parts, mesh_options)
     dest = Path(path)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
-    compound = TopoDS_Compound()
-    builder = BRep_Builder()
-    builder.MakeCompound(compound)
-    for handle, matrix in parts.values():
+    placed_shapes = []
+    for name, (handle, matrix) in parts.items():
         placed = BRepBuilderAPI_Transform(
             kernel._shapes[handle], _transform(matrix), True
         ).Shape()
-        builder.Add(compound, placed)
+        faces = _subshapes(placed, "face")
+        params = build_mesh_parameters(quality[name])
+        for face in faces:
+            surface = BRepAdaptor_Surface(face)
+            if surface.GetType() == GeomAbs_Sphere:
+                # Bound the volume deficit of inscribed facets. Tighten angular
+                # spacing with chordal tolerance, leaving very fine meshes to
+                # the requested linear tolerance instead of multiplying their cost.
+                radius = surface.Sphere().Radius()
+                ratio = (
+                    params.Deflection if params.Relative else params.Deflection / radius
+                )
+                angle = max(0.03, math.sqrt(ratio / 2))
+                params.Angle = min(params.Angle, 0.07, angle)
+        BRepTools.Clean_s(placed)
+        mesher = BRepMesh_IncrementalMesh(placed, params)
+        _require(mesher.IsDone(), "STL meshing failed")
+        for face in faces:
+            mesh = BRep_Tool.Triangulation_s(face, TopLoc_Location())
+            _require(mesh is not None, "Missing STL triangulation")
+            kept = 0
+            for index in range(1, mesh.NbTriangles() + 1):
+                triangle = mesh.Triangle(index)
+                a, b, c = (mesh.Node(j) for j in triangle.Get())
+                ab, ac = gp_Vec(a, b), gp_Vec(a, c)
+                if ab.Crossed(ac).Magnitude() <= 1e-9 * max(
+                    ab.Magnitude(), ac.Magnitude()
+                ):
+                    continue
+                kept += 1
+                if kept != index:
+                    mesh.SetTriangle(kept, triangle)
+            _require(kept, "STL face contains only degenerate triangles")
+            if kept < mesh.NbTriangles():
+                mesh.ResizeTriangles(kept, True)
+        placed_shapes.append(placed)
 
-    BRepTools.Clean_s(compound)
-    mesher = BRepMesh_IncrementalMesh(compound, params)
-    _require(mesher.IsDone(), "STL meshing failed")
-
+    compound = _compound(placed_shapes)
     writer = StlAPI_Writer()
     writer.ASCIIMode = bool(ascii_mode)
     _require(writer.Write(compound, str(dest)), "STL write failed")
@@ -915,12 +1031,12 @@ def export_gltf(
     colors: Mapping[str, tuple[float, float, float]] | None = None,
     groups: Mapping[str, str] | None = None,
     binary: bool = True,
-    mesh_options: MeshOptions | None = None,
+    mesh_options: ExportMeshOptions | None = None,
 ) -> None:
     _require(parts, "No glTF parts")
-    opts = resolve_mesh_options(options=mesh_options)
-    params = build_mesh_parameters(opts)
     dest = Path(path)
+    sidecar = None if binary else gltf_sidecar(dest)
+    quality = _component_quality(parts, mesh_options)
     dest.parent.mkdir(parents=True, exist_ok=True)
 
     doc = _build_xcaf_document(
@@ -928,12 +1044,21 @@ def export_gltf(
         parts,
         colors=colors,
         groups=groups,
-        mesh_params=params,
+        mesh_options=quality,
         vis_materials=True,
     )
-    writer = RWGltf_CafWriter(TCollection_AsciiString(str(dest)), bool(binary))
-    file_info = IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString()
-    _require(
-        writer.Perform(doc, file_info, Message_ProgressRange()),
-        "glTF write failed",
-    )
+    with TemporaryDirectory(dir=dest.parent) as directory:
+        staged = Path(directory) / ("model.glb" if binary else "model.gltf")
+        writer = RWGltf_CafWriter(TCollection_AsciiString(str(staged)), bool(binary))
+        file_info = IndexedDataMap_TCollection_AsciiString_TCollection_AsciiString()
+        _require(
+            writer.Perform(doc, file_info, Message_ProgressRange()),
+            "glTF write failed",
+        )
+        if sidecar is not None:
+            data = json.loads(staged.read_text(encoding="utf-8"))
+            data["buffers"][0]["uri"] = quote(sidecar.name)
+            staged.write_text(json.dumps(data), encoding="utf-8")
+            _require(not dest.is_dir(), f"Invalid glTF destination {dest}")
+            staged.with_suffix(".bin").replace(sidecar)
+        staged.replace(dest)
