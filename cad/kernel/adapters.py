@@ -21,6 +21,7 @@ with maturin in the Python environment running the build.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from importlib import import_module
@@ -29,6 +30,7 @@ from typing import Literal
 from .protocol import (
     BBox,
     Curve2D,
+    Curve3D,
     DistanceResult,
     EdgeId,
     EntityDescriptor,
@@ -105,6 +107,9 @@ class _NativeAdapter:
     def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId:
         return self._call("make_wire", curves, plane)
 
+    def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
+        return self._call("make_wire_3d", curves)
+
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
         return self._call("make_face", outer, holes)
 
@@ -119,6 +124,28 @@ class _NativeAdapter:
 
     def make_sphere(self, radius: float, center: Vec3) -> ShapeId:
         return self._call("make_sphere", radius, center)
+
+    def make_torus(
+        self,
+        major_radius: float,
+        minor_radius: float,
+        plane: Plane,
+        angle_rad: float = math.tau,
+    ) -> ShapeId:
+        return self._call("make_torus", major_radius, minor_radius, plane, angle_rad)
+
+    def make_wedge(
+        self,
+        dx: float,
+        dy: float,
+        dz: float,
+        xmin: float,
+        zmin: float,
+        xmax: float,
+        zmax: float,
+        plane: Plane,
+    ) -> ShapeId:
+        return self._call("make_wedge", dx, dy, dz, xmin, zmin, xmax, zmax, plane)
 
     def extrude(
         self,
@@ -143,11 +170,67 @@ class _NativeAdapter:
     ) -> ShapeId:
         return self._call("revolve", face, axis_origin, axis_dir, angle_rad)
 
-    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
-        return self._call("sweep", profile, path)
+    def sweep(
+        self,
+        profile: FaceId | WireId | Sequence[FaceId | WireId],
+        path: WireId,
+        *,
+        mode: Literal[
+            "corrected_frenet", "frenet", "fixed", "fixed_binormal"
+        ] = "corrected_frenet",
+        binormal: Vec3 | None = None,
+        aux_spine: WireId | None = None,
+        aux_contact: Literal["none", "contact", "contact_on_border"] = "none",
+        transition: Literal["transformed", "round", "right"] = "transformed",
+        scale_law: Sequence[tuple[float, float]] | None = None,
+        make_solid: bool = True,
+    ) -> ShapeId:
+        kwargs: dict[str, object] = {}
+        if mode != "corrected_frenet":
+            kwargs["mode"] = mode
+        if binormal is not None:
+            kwargs["binormal"] = binormal
+        if aux_spine is not None:
+            kwargs["aux_spine"] = aux_spine
+        if aux_contact != "none":
+            kwargs["aux_contact"] = aux_contact
+        if transition != "transformed":
+            kwargs["transition"] = transition
+        if scale_law is not None:
+            kwargs["scale_law"] = scale_law
+        if not make_solid:
+            kwargs["make_solid"] = make_solid
+        return self._call("sweep", profile, path, **kwargs)
 
-    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
-        return self._call("loft", profiles, ruled)
+    def loft(
+        self,
+        profiles: Sequence[WireId | FaceId],
+        ruled: bool = False,
+        *,
+        guides: Sequence[WireId] = (),
+        continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
+        smoothing: bool = False,
+        check_compatibility: bool = True,
+        start_vertex: Vec3 | None = None,
+        end_vertex: Vec3 | None = None,
+        solid: bool = True,
+    ) -> ShapeId:
+        kwargs: dict[str, object] = {}
+        if guides:
+            kwargs["guides"] = guides
+        if continuity != "c2":
+            kwargs["continuity"] = continuity
+        if smoothing:
+            kwargs["smoothing"] = smoothing
+        if not check_compatibility:
+            kwargs["check_compatibility"] = check_compatibility
+        if start_vertex is not None:
+            kwargs["start_vertex"] = start_vertex
+        if end_vertex is not None:
+            kwargs["end_vertex"] = end_vertex
+        if not solid:
+            kwargs["solid"] = solid
+        return self._call("loft", profiles, ruled, **kwargs)
 
     def boolean(
         self,

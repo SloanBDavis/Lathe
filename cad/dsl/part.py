@@ -25,6 +25,7 @@ from cad.kernel.protocol import (
     ShapeId,
     ValidationResult,
     Vec3,
+    WireId,
     mat4_rotate_axis,
     mat4_translate,
 )
@@ -34,6 +35,7 @@ from .materials import Material
 from .selectors import EdgeSelector, FaceSelector, SolidSelector, Z
 
 if TYPE_CHECKING:
+    from .curves3d import Wire3D
     from .sketch import Sketch
 
 _XY = Plane.xy()
@@ -51,6 +53,10 @@ def _entity_id(entity: int | EntityDescriptor) -> int:
 
 def _face(profile: Sketch | FaceId) -> FaceId:
     return profile if isinstance(profile, int) else profile.to_face()
+
+
+def _wire(path: Sketch | Wire3D | WireId) -> WireId:
+    return path if isinstance(path, int) else path.to_wire()
 
 
 def _kernel():
@@ -141,6 +147,62 @@ class Part:
         return cls._new("sphere", _kernel().make_sphere(radius, center))
 
     @classmethod
+    def torus(
+        cls,
+        major_radius: float,
+        minor_radius: float,
+        plane: Plane = _XY,
+        angle_deg: float = 360.0,
+    ) -> Part:
+        return cls._new(
+            "torus",
+            _kernel().make_torus(major_radius, minor_radius, plane, radians(angle_deg)),
+        )
+
+    @classmethod
+    def wedge(
+        cls,
+        dx: float,
+        dy: float,
+        dz: float,
+        xmin: float,
+        zmin: float,
+        xmax: float,
+        zmax: float,
+        plane: Plane = _XY,
+    ) -> Part:
+        return cls._new(
+            "wedge",
+            _kernel().make_wedge(dx, dy, dz, xmin, zmin, xmax, zmax, plane),
+        )
+
+    @classmethod
+    def thread(
+        cls,
+        spec_or_pitch: str | float,
+        length: float,
+        *,
+        diameter: float | None = None,
+        internal: bool = False,
+        left_handed: bool = False,
+        clearance: float = 0.0,
+        plane: Plane = _XY,
+        lead_in_chamfer: bool = True,
+    ) -> Part:
+        from .curves3d import make_iso_thread
+
+        return make_iso_thread(
+            spec_or_pitch,
+            length,
+            diameter=diameter,
+            internal=internal,
+            left_handed=left_handed,
+            clearance=clearance,
+            plane=plane,
+            lead_in_chamfer=lead_in_chamfer,
+        )
+
+    @classmethod
     def extrude(
         cls,
         sketch_or_face: Sketch | FaceId,
@@ -176,32 +238,108 @@ class Part:
         )
 
     @classmethod
-    def sweep(cls, profile_sketch: Sketch, path_sketch: Sketch) -> Part:
+    def sweep(
+        cls,
+        profile_or_profiles: (
+            Sketch | Wire3D | FaceId | WireId | Sequence[Sketch | Wire3D | FaceId | WireId]
+        ),
+        path: Sketch | Wire3D | WireId,
+        *,
+        mode: Literal[
+            "corrected_frenet", "frenet", "fixed", "fixed_binormal"
+        ] = "corrected_frenet",
+        binormal: Vec3 | None = None,
+        aux_spine: Sketch | Wire3D | WireId | None = None,
+        aux_contact: Literal["none", "contact", "contact_on_border"] = "none",
+        transition: Literal["transformed", "round", "right"] = "transformed",
+        scale_law: Sequence[tuple[float, float]] | None = None,
+        make_solid: bool = True,
+    ) -> Part:
+        def resolve_profile(item: Sketch | Wire3D | FaceId | WireId) -> FaceId | WireId:
+            if isinstance(item, int):
+                return item
+            if make_solid and hasattr(item, "to_face"):
+                return item.to_face()
+            return item.to_wire()
+
+        if isinstance(profile_or_profiles, Sequence) and not isinstance(
+            profile_or_profiles, (str, bytes)
+        ):
+            profile_arg: FaceId | WireId | list[FaceId | WireId] = [
+                resolve_profile(p) for p in profile_or_profiles
+            ]
+        else:
+            profile_arg = resolve_profile(profile_or_profiles)
+
+        aux_wire = None if aux_spine is None else _wire(aux_spine)
         return cls._new(
-            "sweep", _kernel().sweep(profile_sketch.to_face(), path_sketch.to_wire())
+            "sweep",
+            _kernel().sweep(
+                profile_arg,
+                _wire(path),
+                mode=mode,
+                binormal=binormal,
+                aux_spine=aux_wire,
+                aux_contact=aux_contact,
+                transition=transition,
+                scale_law=scale_law,
+                make_solid=make_solid,
+            ),
         )
 
     @classmethod
-    def loft(cls, sketches: Sequence[Sketch], ruled: bool = False) -> Part:
-        if not sketches:
-            return cls._new("loft", _kernel().loft([], ruled))
-        counts = {len(s._holes) for s in sketches}
-        if len(counts) > 1:
-            raise ValueError("All loft sketches must have the same number of holes")
+    def loft(
+        cls,
+        profiles: Sequence[Sketch | Wire3D | WireId | FaceId],
+        ruled: bool = False,
+        *,
+        guides: Sequence[Sketch | Wire3D | WireId] = (),
+        continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
+        smoothing: bool = False,
+        check_compatibility: bool = True,
+        start_vertex: Vec3 | None = None,
+        end_vertex: Vec3 | None = None,
+        solid: bool = True,
+    ) -> Part:
         kernel = _kernel()
-        outer_wires = [s.to_wire() for s in sketches]
-        hole_count = len(sketches[0]._holes)
-        hole_wires = [
-            [kernel.make_wire(h, s.plane) for h in s._holes] for s in sketches
+        guide_wires = tuple(_wire(g) for g in guides)
+        loft_kwargs = {
+            "guides": guide_wires,
+            "continuity": continuity,
+            "smoothing": smoothing,
+            "check_compatibility": check_compatibility,
+            "start_vertex": start_vertex,
+            "end_vertex": end_vertex,
+            "solid": solid,
+        }
+        if not profiles:
+            return cls._new("loft", kernel.loft([], ruled, **loft_kwargs))
+
+        all_sketches = all(hasattr(p, "_holes") for p in profiles)
+        if all_sketches:
+            counts = {len(s._holes) for s in profiles}
+            if len(counts) > 1:
+                raise ValueError("All loft sketches must have the same number of holes")
+            outer_wires = [s.to_wire() for s in profiles]
+            hole_count = len(profiles[0]._holes)
+            hole_wires = [
+                [kernel.make_wire(h, s.plane) for h in s._holes] for s in profiles
+            ]
+            if hole_count:
+                for outer, holes in zip(outer_wires, hole_wires, strict=True):
+                    kernel.make_face(outer, holes)
+            result = cls._new("loft", kernel.loft(outer_wires, ruled, **loft_kwargs))
+            for i in range(hole_count):
+                wires = [section_holes[i] for section_holes in hole_wires]
+                result = result.cut(
+                    cls._new("loft", kernel.loft(wires, ruled, **loft_kwargs))
+                )
+            return result
+
+        wire_ids: list[WireId | FaceId] = [
+            p if isinstance(p, int) else p.to_wire() for p in profiles
         ]
-        if hole_count:
-            for outer, holes in zip(outer_wires, hole_wires, strict=True):
-                kernel.make_face(outer, holes)
-        result = cls._new("loft", kernel.loft(outer_wires, ruled))
-        for i in range(hole_count):
-            wires = [section_holes[i] for section_holes in hole_wires]
-            result = result.cut(cls._new("loft", kernel.loft(wires, ruled)))
-        return result
+        return cls._new("loft", kernel.loft(wire_ids, ruled, **loft_kwargs))
 
     @classmethod
     def import_step(cls, path: str) -> dict[str, Part]:

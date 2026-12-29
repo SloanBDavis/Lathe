@@ -8,8 +8,10 @@ from typing import Literal, Self
 
 from cad.kernel.protocol import (
     Arc2D,
+    Bezier2D,
     Circle2D,
     Curve2D,
+    Ellipse2D,
     FaceId,
     Line2D,
     Plane,
@@ -93,6 +95,50 @@ class Sketch:
         self._curves.append(Circle2D(center, radius))
         return self
 
+    def ellipse(
+        self,
+        major_radius: float,
+        minor_radius: float,
+        center: Point = (0.0, 0.0),
+        rotation_deg: float = 0.0,
+        start_deg: float = 0.0,
+        end_deg: float = 360.0,
+    ) -> Self:
+        self._curves.append(
+            Ellipse2D(
+                center=center,
+                major_radius=major_radius,
+                minor_radius=minor_radius,
+                rotation_rad=math.radians(rotation_deg),
+                start_rad=math.radians(start_deg),
+                end_rad=math.radians(end_deg),
+            )
+        )
+        return self
+
+    def bezier(
+        self,
+        control_points: Sequence[Point],
+        *,
+        weights: Sequence[float] | None = None,
+    ) -> Self:
+        pts = list(control_points)
+        if (
+            self._cursor is not None
+            and pts
+            and self._cursor != pts[0]
+            and weights is None
+        ):
+            pts.insert(0, self._cursor)
+        if len(pts) < 2:
+            raise ValueError("Bezier needs at least two control points")
+        if self._start is None:
+            self._start = pts[0]
+        w_tuple = tuple(weights) if weights is not None else None
+        self._curves.append(Bezier2D(tuple(pts), weights=w_tuple))
+        self._cursor = pts[-1]
+        return self
+
     def polygon(self, points: Sequence[Point]) -> Self:
         if len(points) < 3:
             raise ValueError("Polygon requires at least three points")
@@ -147,7 +193,14 @@ class Sketch:
         self._cursor = end_xy
         return self
 
-    def spline(self, points: Sequence[Point], closed: bool = False) -> Self:
+    def spline(
+        self,
+        points: Sequence[Point],
+        closed: bool = False,
+        *,
+        start_tangent: Point | None = None,
+        end_tangent: Point | None = None,
+    ) -> Self:
         pts = list(points)
         if self._cursor is not None and pts and self._cursor != pts[0]:
             pts.insert(0, self._cursor)
@@ -155,7 +208,14 @@ class Sketch:
             raise ValueError("Spline needs at least two points")
         if self._start is None:
             self._start = pts[0]
-        self._curves.append(Spline2D(tuple(pts), closed))
+        self._curves.append(
+            Spline2D(
+                tuple(pts),
+                closed=closed,
+                start_tangent=start_tangent,
+                end_tangent=end_tangent,
+            )
+        )
         self._cursor = pts[0] if closed else pts[-1]
         return self
 
@@ -199,6 +259,11 @@ class Sketch:
             x, y = p
             return (2 * offset - x, y) if axis == "x" else (x, 2 * offset - y)
 
+        def reflect_vec(v: Point | None) -> Point | None:
+            if v is None:
+                return None
+            return (-v[0], v[1]) if axis == "x" else (v[0], -v[1])
+
         def mirrored(curve: Curve2D) -> Curve2D:
             match curve:
                 case Line2D(start, end):
@@ -207,8 +272,27 @@ class Sketch:
                     return Arc2D(reflect(start), reflect(mid), reflect(end))
                 case Circle2D(center, radius):
                     return Circle2D(reflect(center), radius)
-                case Spline2D(points, closed):
-                    return Spline2D(tuple(map(reflect, points)), closed)
+                case Ellipse2D(
+                    center, major_radius, minor_radius, rotation_rad, start_rad, end_rad
+                ):
+                    rot = math.pi - rotation_rad if axis == "x" else -rotation_rad
+                    return Ellipse2D(
+                        reflect(center),
+                        major_radius,
+                        minor_radius,
+                        rot,
+                        -end_rad,
+                        -start_rad,
+                    )
+                case Bezier2D(control_points, weights):
+                    return Bezier2D(tuple(map(reflect, control_points)), weights)
+                case Spline2D(points, closed, start_tangent, end_tangent):
+                    return Spline2D(
+                        tuple(map(reflect, points)),
+                        closed,
+                        reflect_vec(start_tangent),
+                        reflect_vec(end_tangent),
+                    )
 
         result = Sketch(self.plane)
         result._curves = list(map(mirrored, self._curves))

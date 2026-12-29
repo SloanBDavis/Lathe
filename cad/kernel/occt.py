@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from functools import wraps
-from itertools import combinations, pairwise
+from itertools import combinations
 from pathlib import Path
 from typing import Literal
 
@@ -19,7 +19,6 @@ from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
-    BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeWire,
     BRepBuilderAPI_Transform,
@@ -29,10 +28,6 @@ from OCP.BRepExtrema import BRepExtrema_DistShapeShape
 from OCP.BRepGProp import BRepGProp
 from OCP.BRepLib import BRepLib_ToolTriangulatedShape
 from OCP.BRepMesh import BRepMesh_IncrementalMesh
-from OCP.BRepOffsetAPI import (
-    BRepOffsetAPI_MakePipe,
-    BRepOffsetAPI_ThruSections,
-)
 from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeBox,
     BRepPrimAPI_MakeCone,
@@ -41,15 +36,13 @@ from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeSphere,
 )
 from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
-from OCP.collections import Array1_gp_Pnt, List_TopoDS_Shape, Sequence_TDF_Label
 from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
-from OCP.GC import GC_MakeArcOfCircle
+from OCP.collections import List_TopoDS_Shape, Sequence_TDF_Label
 from OCP.GCPnts import GCPnts_TangentialDeflection
-from OCP.GeomAPI import GeomAPI_PointsToBSpline
-from OCP.gp import gp_Ax1, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
 from OCP.Quantity import Quantity_Color, Quantity_TOC_sRGB
@@ -73,12 +66,11 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 from OCP.XCAFDoc import XCAFDoc_ColorGen, XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
 
-from . import _occt_features
+from . import _occt_curves, _occt_features
 from .protocol import (
-    Arc2D,
     BBox,
-    Circle2D,
     Curve2D,
+    Curve3D,
     DistanceResult,
     EdgeId,
     EntityDescriptor,
@@ -88,13 +80,11 @@ from .protocol import (
     KernelCapabilities,
     KernelError,
     KernelErrorCode,
-    Line2D,
     MassProperties,
     Mat4,
     OffsetJoin,
     Plane,
     ShapeId,
-    Spline2D,
     Tessellation,
     ValidationResult,
     Vec3,
@@ -307,42 +297,7 @@ def _normal(face):
 
 
 def _curve_edge(curve, frame):
-    def point(xy):
-        _require(all(map(math.isfinite, xy)), "Nonfinite point")
-        x, y = xy
-        return frame.Location().Translated(
-            gp_Vec(frame.XDirection()) * x + gp_Vec(frame.YDirection()) * y
-        )
-
-    if isinstance(curve, Line2D):
-        edge = BRepBuilderAPI_MakeEdge(point(curve.start), point(curve.end))
-    elif isinstance(curve, Arc2D):
-        arc = GC_MakeArcOfCircle(point(curve.start), point(curve.mid), point(curve.end))
-        _require(arc.IsDone(), "Degenerate arc")
-        edge = BRepBuilderAPI_MakeEdge(arc.Value())
-    elif isinstance(curve, Circle2D):
-        _positive(curve.radius)
-        axes = frame.Ax2()
-        axes.SetLocation(point(curve.center))
-        edge = BRepBuilderAPI_MakeEdge(gp_Circ(axes, curve.radius))
-    elif isinstance(curve, Spline2D):
-        pts = list(curve.points)
-        _require(len(pts) >= 2, "Spline requires at least two points")
-        if curve.closed:
-            _require(len(set(pts)) >= 3, "Closed spline needs three distinct points")
-        if curve.closed and pts[-1] != pts[0]:
-            pts.append(pts[0])
-        _require(all(a != b for a, b in pairwise(pts)), "Repeated spline point")
-        arr = Array1_gp_Pnt(1, len(pts))
-        for i, p in enumerate(pts, 1):
-            arr.SetValue(i, point(p))
-        fit = GeomAPI_PointsToBSpline(arr, Tol3D=1e-8)
-        _require(fit.IsDone(), "Spline fitting failed")
-        edge = BRepBuilderAPI_MakeEdge(fit.Curve())
-    else:
-        raise TypeError("Unknown curve")
-    _require(edge.IsDone(), "Degenerate edge")
-    return edge.Edge()
+    return _occt_curves.curve_2d_edge(curve, frame)
 
 
 class OcctKernel:
@@ -379,10 +334,11 @@ class OcctKernel:
             OCP.__version__,
             variable_fillet=True,
             draft=True,
-            loft_with_guides=False,
+            loft_with_guides=True,
             op_history=True,
             step_assembly_io=True,
             usd_brep_native=False,
+            curves_3d=True,
         )
 
     def _register(self, arena, shape):
@@ -448,6 +404,10 @@ class OcctKernel:
         handle = self._register(self._wires, wire.Wire())
         self._wire_planes[handle] = plane
         return handle
+
+    @_operation()
+    def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
+        return _occt_curves.make_wire_3d(self, curves)
 
     @_operation()
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
@@ -518,6 +478,32 @@ class OcctKernel:
         return self._store(BRepPrimAPI_MakeSphere(gp_Pnt(*center), radius).Shape())
 
     @_operation()
+    def make_torus(
+        self,
+        major_radius: float,
+        minor_radius: float,
+        plane: Plane,
+        angle_rad: float = math.tau,
+    ) -> ShapeId:
+        return _occt_curves.make_torus(self, major_radius, minor_radius, plane, angle_rad)
+
+    @_operation()
+    def make_wedge(
+        self,
+        dx: float,
+        dy: float,
+        dz: float,
+        xmin: float,
+        zmin: float,
+        xmax: float,
+        zmax: float,
+        plane: Plane,
+    ) -> ShapeId:
+        return _occt_curves.make_wedge(
+            self, dx, dy, dz, xmin, zmin, xmax, zmax, plane
+        )
+
+    @_operation()
     def extrude(
         self,
         face: FaceId,
@@ -550,27 +536,60 @@ class OcctKernel:
         )
 
     @_operation()
-    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
-        pipe = BRepOffsetAPI_MakePipe(self._wires[path], self._faces[profile])
-        _require(pipe.IsDone() and _subshapes(pipe.Shape(), "solid"), "Sweep failed")
-        return self._store(pipe.Shape())
+    def sweep(
+        self,
+        profile: FaceId | WireId | Sequence[FaceId | WireId],
+        path: WireId,
+        *,
+        mode: Literal[
+            "corrected_frenet", "frenet", "fixed", "fixed_binormal"
+        ] = "corrected_frenet",
+        binormal: Vec3 | None = None,
+        aux_spine: WireId | None = None,
+        aux_contact: Literal["none", "contact", "contact_on_border"] = "none",
+        transition: Literal["transformed", "round", "right"] = "transformed",
+        scale_law: Sequence[tuple[float, float]] | None = None,
+        make_solid: bool = True,
+    ) -> ShapeId:
+        return _occt_curves.sweep(
+            self,
+            profile,
+            path,
+            mode=mode,
+            binormal=binormal,
+            aux_spine=aux_spine,
+            aux_contact=aux_contact,
+            transition=transition,
+            scale_law=scale_law,
+            make_solid=make_solid,
+        )
 
     @_operation()
-    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
-        _require(len(profiles) >= 2, "Loft requires two or more profiles")
-        loft = BRepOffsetAPI_ThruSections(True, ruled)
-        loft.SetMutableInput(False)
-        for p in profiles:
-            wire = (
-                self._wires[p]
-                if p in self._wires
-                else BRepTools.OuterWire_s(self._faces[p])
-            )
-            _require(BRep_Tool.IsClosed_s(wire), "Open loft profile")
-            loft.AddWire(wire)
-        loft.Build()
-        _require(loft.IsDone(), "Loft failed")
-        return self._store(loft.Shape())
+    def loft(
+        self,
+        profiles: Sequence[WireId | FaceId],
+        ruled: bool = False,
+        *,
+        guides: Sequence[WireId] = (),
+        continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
+        smoothing: bool = False,
+        check_compatibility: bool = True,
+        start_vertex: Vec3 | None = None,
+        end_vertex: Vec3 | None = None,
+        solid: bool = True,
+    ) -> ShapeId:
+        return _occt_curves.loft(
+            self,
+            profiles,
+            ruled,
+            guides=guides,
+            continuity=continuity,
+            smoothing=smoothing,
+            check_compatibility=check_compatibility,
+            start_vertex=start_vertex,
+            end_vertex=end_vertex,
+            solid=solid,
+        )
 
     @_operation("BOOLEAN_FAILED")
     def boolean(

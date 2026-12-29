@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Literal, NewType, Protocol
 
 import numpy as np
@@ -83,12 +83,87 @@ class Circle2D:
 
 
 @dataclass(frozen=True)
+class Ellipse2D:
+    center: tuple[float, float]
+    major_radius: float
+    minor_radius: float
+    rotation_rad: float = 0.0
+    start_rad: float = 0.0
+    end_rad: float = math.tau
+
+
+@dataclass(frozen=True)
+class Bezier2D:
+    control_points: Sequence[tuple[float, float]]
+    weights: Sequence[float] | None = None
+
+
+@dataclass(frozen=True)
 class Spline2D:
     points: Sequence[tuple[float, float]]
     closed: bool = False
+    start_tangent: tuple[float, float] | None = None
+    end_tangent: tuple[float, float] | None = None
 
 
-Curve2D = Line2D | Arc2D | Circle2D | Spline2D
+Curve2D = Line2D | Arc2D | Circle2D | Ellipse2D | Spline2D | Bezier2D
+
+
+# --- 3D space curves (world coords, mm, radians) ---
+@dataclass(frozen=True)
+class Line3D:
+    start: Vec3
+    end: Vec3
+
+
+@dataclass(frozen=True)
+class Arc3D:
+    start: Vec3
+    mid: Vec3
+    end: Vec3
+
+
+@dataclass(frozen=True)
+class Circle3D:
+    plane: Plane
+    radius: float
+
+
+@dataclass(frozen=True)
+class Ellipse3D:
+    plane: Plane
+    major_radius: float
+    minor_radius: float
+    start_rad: float = 0.0
+    end_rad: float = math.tau
+
+
+@dataclass(frozen=True)
+class Spline3D:
+    points: Sequence[Vec3]
+    closed: bool = False
+    start_tangent: Vec3 | None = None
+    end_tangent: Vec3 | None = None
+
+
+@dataclass(frozen=True)
+class Bezier3D:
+    control_points: Sequence[Vec3]
+    weights: Sequence[float] | None = None
+
+
+@dataclass(frozen=True)
+class Helix3D:
+    pitch: float
+    height: float
+    radius: float
+    plane: Plane = field(default_factory=Plane.xy)
+    top_radius: float | None = None
+    left_handed: bool = False
+    start_angle_rad: float = 0.0
+
+
+Curve3D = Line3D | Arc3D | Circle3D | Ellipse3D | Spline3D | Bezier3D | Helix3D
 
 
 # --- Normalized descriptors & results ---
@@ -187,6 +262,7 @@ class KernelCapabilities:
     op_history: bool  # supports modified/generated face tracking
     step_assembly_io: bool
     usd_brep_native: bool
+    curves_3d: bool = False
 
 
 InterferenceResult = Interference
@@ -223,8 +299,9 @@ class Kernel(Protocol):
     def capabilities(self) -> KernelCapabilities: ...
     def close(self) -> None: ...  # frees native arena
 
-    # 1. 2D Construction
+    # 1. 2D & 3D Wire / Face Construction
     def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId: ...
+    def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId: ...
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId: ...
 
     # 2. 3D Primitives & Feature Generation
@@ -234,6 +311,24 @@ class Kernel(Protocol):
         self, r1: float, r2: float, height: float, plane: Plane
     ) -> ShapeId: ...
     def make_sphere(self, radius: float, center: Vec3) -> ShapeId: ...
+    def make_torus(
+        self,
+        major_radius: float,
+        minor_radius: float,
+        plane: Plane,
+        angle_rad: float = math.tau,
+    ) -> ShapeId: ...
+    def make_wedge(
+        self,
+        dx: float,
+        dy: float,
+        dz: float,
+        xmin: float,
+        zmin: float,
+        xmax: float,
+        zmax: float,
+        plane: Plane,
+    ) -> ShapeId: ...
     def extrude(
         self,
         face: FaceId,
@@ -247,9 +342,33 @@ class Kernel(Protocol):
     ) -> ShapeId:
         """Revolve a planar face about an axis with 0 < abs(angle_rad) <= 2*pi + 1e-9."""
         ...
-    def sweep(self, profile: FaceId, path: WireId) -> ShapeId: ...
+    def sweep(
+        self,
+        profile: FaceId | WireId | Sequence[FaceId | WireId],
+        path: WireId,
+        *,
+        mode: Literal[
+            "corrected_frenet", "frenet", "fixed", "fixed_binormal"
+        ] = "corrected_frenet",
+        binormal: Vec3 | None = None,
+        aux_spine: WireId | None = None,
+        aux_contact: Literal["none", "contact", "contact_on_border"] = "none",
+        transition: Literal["transformed", "round", "right"] = "transformed",
+        scale_law: Sequence[tuple[float, float]] | None = None,
+        make_solid: bool = True,
+    ) -> ShapeId: ...
     def loft(
-        self, profiles: Sequence[WireId | FaceId], ruled: bool = False
+        self,
+        profiles: Sequence[WireId | FaceId],
+        ruled: bool = False,
+        *,
+        guides: Sequence[WireId] = (),
+        continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
+        smoothing: bool = False,
+        check_compatibility: bool = True,
+        start_vertex: Vec3 | None = None,
+        end_vertex: Vec3 | None = None,
+        solid: bool = True,
     ) -> ShapeId: ...
 
     # 3. Booleans, Local Modifiers & Transforms

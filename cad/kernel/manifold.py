@@ -20,10 +20,13 @@ from manifold3d import CrossSection, Manifold
 from .protocol import (
     Arc2D,
     BBox,
+    Bezier2D,
     Circle2D,
     Curve2D,
+    Curve3D,
     DistanceResult,
     EdgeId,
+    Ellipse2D,
     EntityDescriptor,
     FaceId,
     FilletShape,
@@ -428,6 +431,41 @@ def _sample(curve):
         return center + np.linalg.norm(points[0] - center) * np.column_stack(
             (np.cos(t), np.sin(t))
         )
+    if isinstance(curve, Ellipse2D):
+        if not (
+            math.isfinite(curve.major_radius)
+            and math.isfinite(curve.minor_radius)
+            and curve.major_radius >= curve.minor_radius > 0
+        ):
+            raise ValueError("Ellipse requires major_radius >= minor_radius > 0")
+        span = curve.end_rad - curve.start_rad
+        if not (1e-12 < abs(span) <= math.tau + 1e-9):
+            raise ValueError("Ellipse angular span must be in (0, 2*pi]")
+        n = max(4, math.ceil(abs(span) * 64 / math.tau)) + 1
+        t = np.linspace(curve.start_rad, curve.end_rad, n)
+        local = np.column_stack(
+            (curve.major_radius * np.cos(t), curve.minor_radius * np.sin(t))
+        )
+        c, s = math.cos(curve.rotation_rad), math.sin(curve.rotation_rad)
+        rot = np.array([[c, -s], [s, c]])
+        return np.asarray(curve.center, float) + local @ rot.T
+    if isinstance(curve, Bezier2D):
+        pts = np.asarray(curve.control_points, float)
+        if len(pts) < 2:
+            raise ValueError("Bezier requires at least two control points")
+        n = len(pts) - 1
+        weights = (
+            np.ones(len(pts), float)
+            if curve.weights is None
+            else np.asarray(curve.weights, float)
+        )
+        if len(weights) != len(pts) or np.any(weights <= 0) or not np.isfinite(weights).all():
+            raise ValueError("Invalid Bezier weights")
+        t = np.linspace(0.0, 1.0, 33)
+        binom = np.array([math.comb(n, i) for i in range(n + 1)], float)
+        k = np.arange(n + 1)
+        basis = binom * (t[:, None] ** k) * ((1.0 - t[:, None]) ** (n - k)) * weights
+        return (basis @ pts) / basis.sum(axis=1, keepdims=True)
 
     # Interpolating Catmull-Rom spline, with periodic or clamped end controls.
     p = np.array(curve.points, float)
@@ -578,6 +616,11 @@ class ManifoldKernel:
         self._wires[key] = p, plane, closed
         return key
 
+    def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
+        raise KernelError(
+            "UNSUPPORTED_OP", "make_wire_3d", "Not supported by ManifoldKernel"
+        )
+
     def _loop(self, key):
         p, plane, closed = self._wires[key]
         if not closed:
@@ -656,6 +699,32 @@ class ManifoldKernel:
         )
         return self._store(sphere.translate(center))
 
+    def make_torus(
+        self,
+        major_radius: float,
+        minor_radius: float,
+        plane: Plane,
+        angle_rad: float = math.tau,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP", "make_torus", "Not supported by ManifoldKernel"
+        )
+
+    def make_wedge(
+        self,
+        dx: float,
+        dy: float,
+        dz: float,
+        xmin: float,
+        zmin: float,
+        xmax: float,
+        zmax: float,
+        plane: Plane,
+    ) -> ShapeId:
+        raise KernelError(
+            "UNSUPPORTED_OP", "make_wedge", "Not supported by ManifoldKernel"
+        )
+
     @_operation
     def extrude(
         self,
@@ -707,7 +776,33 @@ class ManifoldKernel:
         )
 
     @_operation
-    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
+    def loft(
+        self,
+        profiles: Sequence[WireId | FaceId],
+        ruled: bool = False,
+        *,
+        guides: Sequence[WireId] = (),
+        continuity: Literal["c0", "g1", "c1", "g2", "c2"] = "c2",
+        smoothing: bool = False,
+        check_compatibility: bool = True,
+        start_vertex: Vec3 | None = None,
+        end_vertex: Vec3 | None = None,
+        solid: bool = True,
+    ) -> ShapeId:
+        if (
+            guides
+            or start_vertex is not None
+            or end_vertex is not None
+            or not solid
+            or continuity != "c2"
+            or smoothing
+            or not check_compatibility
+        ):
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "loft",
+                "Advanced loft options (guides, vertices, continuity/smoothing, shell) are not supported by ManifoldKernel",
+            )
         sections = []
         for key in profiles:
             if key in self._wires:
@@ -745,8 +840,41 @@ class ManifoldKernel:
         return self._store(_stitch(layers, bottom, sampled))
 
     @_operation
-    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
-        section, base = self._faces[profile]
+    def sweep(
+        self,
+        profile: FaceId | WireId | Sequence[FaceId | WireId],
+        path: WireId,
+        *,
+        mode: Literal[
+            "corrected_frenet", "frenet", "fixed", "fixed_binormal"
+        ] = "corrected_frenet",
+        binormal: Vec3 | None = None,
+        aux_spine: WireId | None = None,
+        aux_contact: Literal["none", "contact", "contact_on_border"] = "none",
+        transition: Literal["transformed", "round", "right"] = "transformed",
+        scale_law: Sequence[tuple[float, float]] | None = None,
+        make_solid: bool = True,
+    ) -> ShapeId:
+        if (
+            not isinstance(profile, int)
+            or mode != "corrected_frenet"
+            or binormal is not None
+            or aux_spine is not None
+            or aux_contact != "none"
+            or transition != "transformed"
+            or scale_law is not None
+            or not make_solid
+        ):
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "sweep",
+                "Advanced sweep options are not supported by ManifoldKernel",
+            )
+        if profile in self._wires:
+            p_loop, base = self._loop(profile)
+            section = CrossSection([p_loop])
+        else:
+            section, base = self._faces[profile]
         loops = section.to_polygons()
         p = np.vstack(loops)
         points, plane, closed = self._wires[path]
