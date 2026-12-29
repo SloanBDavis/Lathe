@@ -293,6 +293,9 @@ class MeshOptions:
     force_face_deflection: bool = False
 
 
+ExportMeshOptions = MeshOptions | Mapping[str, MeshOptions]
+
+
 @dataclass(frozen=True)
 class ImportedPartInfo:
     name: str
@@ -735,13 +738,13 @@ class Kernel(Protocol):
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         materials: Mapping[str, tuple[str, float]] | None = None,
-        schema: StepSchema = "AP242DIS",
+        schema: StepSchema | None = None,
     ) -> None: ...
     def export_iges(
         self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str
     ) -> None: ...
     def import_iges(self, path: str) -> dict[str, ShapeId]: ...
-    def export_brep(self, shape: ShapeId, path: str) -> None: ...
+    def export_brep(self, shape: ShapeId | list[ShapeId], path: str) -> None: ...
     def import_brep(self, path: str) -> ShapeId: ...
     def export_stl(
         self,
@@ -749,7 +752,7 @@ class Kernel(Protocol):
         path: str,
         *,
         ascii_mode: bool = False,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None: ...
     def import_stl(self, path: str) -> ShapeId: ...
     def export_gltf(
@@ -760,7 +763,7 @@ class Kernel(Protocol):
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         binary: bool = True,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None: ...
     def project_hlr(
         self,

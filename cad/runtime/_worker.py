@@ -211,38 +211,6 @@ def _meshes(kernel, parts, config):
     return result
 
 
-_EXPORT_EXTENSIONS: dict[str, str] = {
-    ".step": "step",
-    ".stp": "step",
-    ".iges": "iges",
-    ".igs": "iges",
-    ".brep": "brep",
-    ".brp": "brep",
-    ".stl": "stl",
-    ".obj": "obj",
-    ".glb": "glb",
-    ".gltf": "gltf",
-}
-_VALID_EXPORT_FORMATS = frozenset(_EXPORT_EXTENSIONS.values())
-
-
-def _resolve_export_format(fmt: str, output_path: Path) -> str:
-    normalized = str(fmt or "auto").strip().lower()
-    if normalized == "auto":
-        suffix = output_path.suffix.lower()
-        resolved = _EXPORT_EXTENSIONS.get(suffix)
-        if resolved is None:
-            raise ValueError(
-                f"Cannot infer export format from extension {suffix!r}; pass --format explicitly"
-            )
-        return resolved
-    if normalized not in _VALID_EXPORT_FORMATS:
-        raise ValueError(
-            f"Unsupported export format {fmt!r}; expected one of {sorted(_VALID_EXPORT_FORMATS)}"
-        )
-    return normalized
-
-
 def _export_obj(meshes, output_path: Path) -> None:
     import trimesh
 
@@ -379,8 +347,8 @@ def _execute(ctx, config, report):
             return _export(kernel, parts, assembly=assembly, **args)
         if action == "export_format":
             out_path = Path(args["output"])
-            fmt = _resolve_export_format(args.get("fmt", "auto"), out_path)
-            schema = args.get("schema", "AP242DIS")
+            fmt = args["fmt"]
+            schema = args.get("schema")
             ascii_mode = bool(args.get("ascii_mode", False))
             lin = args.get("linear_deflection")
             ang = args.get("angular_deflection")
@@ -396,10 +364,9 @@ def _execute(ctx, config, report):
                     else float(config["angular"]),
                     relative=rel,
                 )
-            elif len(parts) == 1:
-                mesh_opts = next(iter(parts.values())).mesh_options
             else:
                 mesh_opts = None
+            defaults = MeshOptions(config["linear"], config["angular"])
 
             out_path.parent.mkdir(parents=True, exist_ok=True)
             if fmt == "step":
@@ -407,21 +374,23 @@ def _execute(ctx, config, report):
             elif fmt == "iges":
                 assembly.export_iges(out_path)
             elif fmt == "brep":
-                if len(parts) == 1:
-                    kernel.export_brep(
-                        next(iter(parts.values())).shape_id, str(out_path)
-                    )
-                else:
-                    shape_ids = [p.shape_id for p in parts.values()]
-                    combined = kernel.boolean("union", shape_ids[0], shape_ids[1:])
-                    kernel.export_brep(combined, str(out_path))
+                shape_ids = [p.shape_id for p in parts.values()]
+                kernel.export_brep(
+                    shape_ids[0] if len(shape_ids) == 1 else shape_ids, str(out_path)
+                )
             elif fmt == "stl":
                 assembly.export_stl(
-                    out_path, ascii_mode=ascii_mode, mesh_options=mesh_opts
+                    out_path,
+                    ascii_mode=ascii_mode,
+                    mesh_options=mesh_opts,
+                    default_mesh_options=defaults,
                 )
             elif fmt in ("glb", "gltf"):
                 assembly.export_gltf(
-                    out_path, binary=(fmt == "glb"), mesh_options=mesh_opts
+                    out_path,
+                    binary=(fmt == "glb"),
+                    mesh_options=mesh_opts,
+                    default_mesh_options=defaults,
                 )
             elif fmt == "obj":
                 mesh_cfg = dict(config)

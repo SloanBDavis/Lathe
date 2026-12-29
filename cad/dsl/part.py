@@ -963,7 +963,7 @@ class Part:
         return replace(self, mesh_options=opts)
 
     def export_step(
-        self, path: str | Path, *, schema: StepSchema = "AP242DIS"
+        self, path: str | Path, *, schema: StepSchema | None = None
     ) -> None:
         part_name = self.name or "part"
         colors = {part_name: self.color} if self.color is not None else None

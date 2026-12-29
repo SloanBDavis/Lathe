@@ -36,6 +36,7 @@ from .protocol import (
     DistanceResult,
     EdgeId,
     EntityDescriptor,
+    ExportMeshOptions,
     FaceId,
     FilletShape,
     FillingContinuity,
@@ -655,7 +656,7 @@ class _NativeAdapter:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         materials: Mapping[str, tuple[str, float]] | None = None,
-        schema: StepSchema = "AP242DIS",
+        schema: StepSchema | None = None,
     ) -> None:
         kwargs: dict[str, object] = {}
         if colors is not None:
@@ -664,7 +665,7 @@ class _NativeAdapter:
             kwargs["groups"] = groups
         if materials is not None:
             kwargs["materials"] = materials
-        if schema != "AP242DIS":
+        if schema is not None:
             kwargs["schema"] = schema
         return self._call("export_step", parts, path, **kwargs)
 
@@ -676,7 +677,7 @@ class _NativeAdapter:
     def import_iges(self, path: str) -> dict[str, ShapeId]:
         return self._call("import_iges", path)
 
-    def export_brep(self, shape: ShapeId, path: str) -> None:
+    def export_brep(self, shape: ShapeId | list[ShapeId], path: str) -> None:
         return self._call("export_brep", shape, path)
 
     def import_brep(self, path: str) -> ShapeId:
@@ -688,7 +689,7 @@ class _NativeAdapter:
         path: str,
         *,
         ascii_mode: bool = False,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
         return self._call(
             "export_stl",
@@ -709,7 +710,7 @@ class _NativeAdapter:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         binary: bool = True,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
         return self._call(
             "export_gltf",

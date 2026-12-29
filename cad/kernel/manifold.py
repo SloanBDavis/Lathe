@@ -30,6 +30,7 @@ from .protocol import (
     EdgeId,
     Ellipse2D,
     EntityDescriptor,
+    ExportMeshOptions,
     FaceId,
     FilletShape,
     FillingContinuity,
@@ -57,6 +58,24 @@ from .protocol import (
     WireId,
     compute_entity_signature,
 )
+
+
+def _validate_mesh_options(opts: MeshOptions) -> None:
+    for val_name, val in (
+        ("linear_deflection", opts.linear_deflection),
+        ("angular_deflection", opts.angular_deflection),
+        ("min_size", opts.min_size),
+        ("interior_deflection", opts.interior_deflection),
+    ):
+        if val is None and val_name in ("min_size", "interior_deflection"):
+            continue
+        if (
+            isinstance(val, bool)
+            or not isinstance(val, (int, float))
+            or not math.isfinite(val)
+            or val <= 0.0
+        ):
+            raise ValueError(f"Expected finite positive float for {val_name}")
 
 
 def _operation(fn):
@@ -1304,21 +1323,7 @@ class ManifoldKernel:
                 angular_deflection=angular_deflection,
             )
         )
-        for val_name, val in (
-            ("linear_deflection", opts.linear_deflection),
-            ("angular_deflection", opts.angular_deflection),
-            ("min_size", opts.min_size),
-            ("interior_deflection", opts.interior_deflection),
-        ):
-            if val is None:
-                continue
-            if (
-                isinstance(val, bool)
-                or not isinstance(val, (int, float))
-                or not math.isfinite(val)
-                or val <= 0.0
-            ):
-                raise ValueError(f"Expected finite positive float for {val_name}")
+        _validate_mesh_options(opts)
         mesh, entities, groups, lines = self._clusters(shape)
         # Duplicate across creases but smooth within a logical face.
         positions, normals, indices = [], [], []
@@ -1806,11 +1811,15 @@ class ManifoldKernel:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         materials: Mapping[str, tuple[str, float]] | None = None,
-        schema: StepSchema = "AP242DIS",
+        schema: StepSchema | None = None,
     ) -> None:
         del colors, groups, materials
-        if schema not in ("AP242DIS", "AP214CD", "AP203"):
-            raise ValueError(f"Unsupported STEP schema {schema!r}")
+        if schema not in (None, "AP214CD"):
+            raise KernelError(
+                "UNSUPPORTED_OP",
+                "export_step",
+                f"Manifold supports only AP214CD, requested {schema!r}",
+            )
         if not parts:
             raise ValueError("No STEP parts")
         dest = Path(path)
@@ -1850,7 +1859,7 @@ class ManifoldKernel:
             "IGES import is not supported by ManifoldKernel",
         )
 
-    def export_brep(self, shape: ShapeId, path: str) -> None:
+    def export_brep(self, shape: ShapeId | list[ShapeId], path: str) -> None:
         raise KernelError(
             "UNSUPPORTED_OP",
             "export_brep",
@@ -1871,9 +1880,14 @@ class ManifoldKernel:
         path: str,
         *,
         ascii_mode: bool = False,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
-        del mesh_options
+        if mesh_options is not None:
+            if isinstance(mesh_options, Mapping):
+                for name in parts:
+                    _validate_mesh_options(mesh_options[name])
+            else:
+                _validate_mesh_options(mesh_options)
         if not parts:
             raise ValueError("No STL parts")
         meshes = [
@@ -1890,7 +1904,7 @@ class ManifoldKernel:
         src = Path(path)
         if not src.is_file():
             raise ValueError(f"Missing STL file {path}")
-        loaded = trimesh.load(str(src), force="mesh")
+        loaded = trimesh.load(str(src), file_type="stl", force="mesh")
         if not isinstance(loaded, trimesh.Trimesh) or len(loaded.faces) == 0:
             raise ValueError("STL file contains no triangles")
         return self._store(_body(loaded.vertices, loaded.faces))
@@ -1903,7 +1917,7 @@ class ManifoldKernel:
         colors: Mapping[str, tuple[float, float, float]] | None = None,
         groups: Mapping[str, str] | None = None,
         binary: bool = True,
-        mesh_options: MeshOptions | None = None,
+        mesh_options: ExportMeshOptions | None = None,
     ) -> None:
         raise KernelError(
             "UNSUPPORTED_OP",

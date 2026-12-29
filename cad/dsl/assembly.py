@@ -377,7 +377,7 @@ class Assembly:
         return self.nodes[name_a].placed.min_distance(self.nodes[name_b].placed)
 
     def export_step(
-        self, path: str | Path, *, schema: StepSchema = "AP242DIS"
+        self, path: str | Path, *, schema: StepSchema | None = None
     ) -> None:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         colors = {k: n.color for k, n in self.nodes.items() if n.color is not None}
@@ -400,19 +400,31 @@ class Assembly:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         current_context().kernel.export_iges(parts, str(path))
 
+    def _export_mesh_options(
+        self, override: MeshOptions | None, default: MeshOptions | None
+    ) -> MeshOptions | dict[str, MeshOptions]:
+        if override is not None:
+            return override
+        fallback = default or MeshOptions()
+        return {
+            name: node.part.mesh_options or fallback
+            for name, node in self.nodes.items()
+        }
+
     def export_stl(
         self,
         path: str | Path,
         *,
         ascii_mode: bool = False,
         mesh_options: MeshOptions | None = None,
+        default_mesh_options: MeshOptions | None = None,
     ) -> None:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         current_context().kernel.export_stl(
             parts,
             str(path),
             ascii_mode=ascii_mode,
-            mesh_options=mesh_options,
+            mesh_options=self._export_mesh_options(mesh_options, default_mesh_options),
         )
 
     def export_gltf(
@@ -421,6 +433,7 @@ class Assembly:
         *,
         binary: bool = True,
         mesh_options: MeshOptions | None = None,
+        default_mesh_options: MeshOptions | None = None,
     ) -> None:
         parts = {k: (n.part.shape_id, self._world[k]) for k, n in self.nodes.items()}
         colors = {k: n.color for k, n in self.nodes.items() if n.color is not None}
@@ -431,7 +444,7 @@ class Assembly:
             colors=colors or None,
             groups=groups or None,
             binary=binary,
-            mesh_options=mesh_options,
+            mesh_options=self._export_mesh_options(mesh_options, default_mesh_options),
         )
 
     def project_hlr(

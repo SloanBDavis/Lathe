@@ -9,6 +9,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
+from cad._export_paths import check_output_path as _check_output_path
+
 
 def _parse_param_value(raw: str) -> Any:
     """Parse a CLI --param value as JSON (numbers, bools, lists) or fallback string."""
@@ -75,29 +77,6 @@ def _parse_tiers(raw: str | None) -> list[int] | None:
         except ValueError as exc:
             raise ValueError(f"Invalid tier {part!r}: expected integer") from exc
     return tiers
-
-
-def _check_output_path(source: Path, output: Path) -> None:
-    """Reject output paths that resolve to or alias an input source path."""
-    source_resolved = source.resolve()
-    output_resolved = output.resolve()
-    if output_resolved == source_resolved:
-        raise ValueError(
-            f"Output path {output} collides with source path {source}"
-        )
-    try:
-        is_same = output_resolved.samefile(source_resolved)
-    except FileNotFoundError:
-        is_same = False
-    except OSError as exc:
-        raise ValueError(
-            f"Cannot verify output path {output} against source path {source}: {exc}"
-        ) from exc
-    if is_same:
-        raise ValueError(
-            f"Output path {output} collides with source path {source} "
-            "(hard link or file alias)"
-        )
 
 
 def _format_build_summary(report: Any) -> str:
@@ -387,7 +366,6 @@ def _cmd_export_step(args: argparse.Namespace) -> int:
 def _cmd_export(args: argparse.Namespace) -> int:
     model_raw = Path(args.model)
     output_raw = Path(args.output)
-    _check_output_path(model_raw, output_raw)
 
     from cad.runtime.sandbox import BuildOptions, export_model
 
@@ -398,7 +376,7 @@ def _cmd_export(args: argparse.Namespace) -> int:
     )
     result = export_model(
         model_raw.resolve(),
-        output_raw.resolve(),
+        output_raw,
         fmt=args.format,
         schema=args.schema,
         ascii_mode=args.ascii,
@@ -847,8 +825,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_export_multi.add_argument(
         "--schema",
         choices=("AP242DIS", "AP214CD", "AP203"),
-        default="AP242DIS",
-        help="STEP application protocol schema. Default: AP242DIS.",
+        default=None,
+        help="STEP schema (OCCT defaults to AP242DIS, Manifold supports AP214CD).",
     )
     p_export_multi.add_argument(
         "--ascii",
