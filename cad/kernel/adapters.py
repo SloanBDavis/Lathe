@@ -180,8 +180,10 @@ class _NativeAdapter:
     ) -> list[EntityDescriptor]:
         return self._call("entities", shape, kind)
 
-    def validate(self, shape: ShapeId) -> ValidationResult:
-        return self._call("validate", shape)
+    def validate(
+        self, shape: ShapeId, allow_multi_solid: bool = False
+    ) -> ValidationResult:
+        return self._call("validate", shape, allow_multi_solid)
 
     def bounding_box(self, shape: ShapeId) -> BBox:
         return self._call("bounding_box", shape)

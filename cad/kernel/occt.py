@@ -12,6 +12,7 @@ from typing import Literal
 import numpy as np
 import OCP
 from OCP.Bnd import Bnd_Box
+from OCP.BOPAlgo import BOPAlgo_ArgumentAnalyzer
 from OCP.BRep import BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
@@ -153,13 +154,14 @@ def _frame(plane):
 
 
 def _transform(matrix):
-    m = np.asarray(matrix).reshape(4, 4)
+    m = np.asarray(matrix, dtype=float).reshape(4, 4)
     r = m[:3, :3]
     _require(
         np.isfinite(m).all()
         and np.allclose(m[3], (0, 0, 0, 1))
-        and np.allclose(r.T @ r, np.eye(3)),
-        "Expected a rigid transform",
+        and np.allclose(r.T @ r, np.eye(3), atol=1e-5)
+        and np.isclose(np.linalg.det(r), 1.0, atol=1e-5),
+        "Expected a proper rigid transform (det=+1)",
     )
     tr = gp_Trsf()
     tr.SetValues(*matrix[:12])
@@ -254,6 +256,7 @@ class OcctKernel:
         self._faces = {}
         self._edges = {}
         self._wires = {}
+        self._wire_planes: dict[WireId, Plane] = {}
         self._vertices = {}
         # TopTools_ShapeMapHasher compares by IsSame, ignoring orientation.
         self._reverse = ShapeMap()
@@ -266,6 +269,7 @@ class OcctKernel:
             self._faces,
             self._edges,
             self._wires,
+            self._wire_planes,
             self._vertices,
             self._ids,
         ):
@@ -345,7 +349,9 @@ class OcctKernel:
         for curve in curves:
             wire.Add(_curve_edge(curve, frame))
             _require(wire.IsDone(), "Disconnected wire")
-        return self._register(self._wires, wire.Wire())
+        handle = self._register(self._wires, wire.Wire())
+        self._wire_planes[handle] = plane
+        return handle
 
     @_operation()
     def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
@@ -356,17 +362,32 @@ class OcctKernel:
             _require(builder.IsDone(), "Nonplanar profile")
             return builder
 
-        builder = planar(outer)
-        normal = _normal(builder.Face())
+        plane = self._wire_planes.get(outer)
+        if plane is not None:
+            frame = _frame(plane)
+            pln = gp_Pln(frame)
+            outer_wire = self._wires[outer]
+            tmp_face = planar(outer).Face()
+            if _normal(tmp_face).Dot(frame.Direction()) < 0:
+                outer_wire = TopoDS.Wire(outer_wire.Reversed())
+            builder = BRepBuilderAPI_MakeFace(pln, outer_wire, True)
+            _require(builder.IsDone(), "Nonplanar profile")
+            normal = frame.Direction()
+        else:
+            builder = planar(outer)
+            normal = _normal(builder.Face())
+
         for hole in holes:
-            inner = planar(hole).Face()
-            wire = BRepTools.OuterWire_s(inner)
-            if normal.Dot(_normal(inner)) > 0:
-                wire.Reverse()
-            builder.Add(wire)
+            inner_face = planar(hole).Face()
+            inner_wire = BRepTools.OuterWire_s(inner_face)
+            if normal.Dot(_normal(inner_face)) > 0:
+                inner_wire = TopoDS.Wire(inner_wire.Reversed())
+            builder.Add(inner_wire)
         face = builder.Face()
         _require(
-            BRepCheck_Analyzer(face).IsValid() and _props(face, "face").Mass() > 0,
+            BRepCheck_Analyzer(face).IsValid()
+            and _props(face, "face").Mass() > 0
+            and _normal(face).Dot(normal) > 0,
             "Invalid planar region",
         )
         return self._register(self._faces, face)
@@ -426,12 +447,17 @@ class OcctKernel:
     ) -> ShapeId:
         _positive(abs(angle_rad))
         _require(
+            abs(angle_rad) <= math.tau + 1e-9,
+            "Revolve angle must not exceed 2*pi radians",
+        )
+        _require(
             np.isfinite([axis_origin, axis_dir]).all() and any(axis_dir),
             "Expected a finite axis with nonzero direction",
         )
+        clamped = math.copysign(min(abs(angle_rad), math.tau), angle_rad)
         axis = gp_Ax1(gp_Pnt(*axis_origin), gp_Dir(*axis_dir))
         return self._store(
-            BRepPrimAPI_MakeRevol(self._faces[face], axis, angle_rad, True).Shape()
+            BRepPrimAPI_MakeRevol(self._faces[face], axis, clamped, True).Shape()
         )
 
     @_operation()
@@ -651,15 +677,20 @@ class OcctKernel:
         return [self._descriptor(item, kind) for item in self._items(shape, kind)]
 
     @_operation()
-    def validate(self, shape: ShapeId) -> ValidationResult:
+    def validate(
+        self, shape: ShapeId, allow_multi_solid: bool = False
+    ) -> ValidationResult:
         base = self._shapes[shape]
         issues = []
         solids = _subshapes(base, "solid")
         shells = _subshapes(base, "shell")
-        if not BRepCheck_Analyzer(base).IsValid():
+        brep_valid = BRepCheck_Analyzer(base).IsValid()
+        if not brep_valid:
             issues.append("BRepCheck found invalid topology or geometry")
         if not solids:
             issues.append("No solids")
+        elif not allow_multi_solid and len(solids) != 1:
+            issues.append(f"Expected 1 connected solid, found {len(solids)}")
         for solid in solids:
             if not _props(solid, "solid").Mass() > 0:
                 issues.append("Inverted or zero-volume solid")
@@ -685,6 +716,48 @@ class OcctKernel:
                     issues.append(f"Non-manifold edge with {count} face uses")
                     closed = False
                     break
+
+        global_ef = EdgeFaceMap()
+        TopExp.MapShapesAndAncestors_s(base, TopAbs_EDGE, TopAbs_FACE, global_ef)
+        for i in range(1, global_ef.Extent() + 1):
+            if BRep_Tool.Degenerated_s(TopoDS.Edge(global_ef.FindKey(i))):
+                continue
+            count = global_ef.FindFromIndex(i).Size()
+            if count != 2:
+                msg = f"Non-manifold edge with {count} face uses"
+                if msg not in issues:
+                    issues.append(msg)
+                closed = False
+                break
+
+        global_vs = EdgeFaceMap()
+        TopExp.MapShapesAndUniqueAncestors_s(
+            base, TopAbs_VERTEX, TopAbs_SHELL, global_vs
+        )
+        for i in range(1, global_vs.Extent() + 1):
+            shell_count = global_vs.FindFromIndex(i).Size()
+            if shell_count > 1:
+                issues.append(f"Non-manifold vertex shared by {shell_count} shells")
+                closed = False
+                break
+
+        if brep_valid and solids:
+            analyzer = BOPAlgo_ArgumentAnalyzer()
+            analyzer.SetShape1(base)
+            analyzer.SelfInterMode = True
+            analyzer.ArgumentTypeMode = False
+            analyzer.SmallEdgeMode = False
+            analyzer.RebuildFaceMode = False
+            analyzer.TangentMode = False
+            analyzer.MergeVertexMode = False
+            analyzer.MergeEdgeMode = False
+            analyzer.ContinuityMode = False
+            analyzer.CurveOnSurfaceMode = False
+            analyzer.StopOnFirstFaulty = True
+            analyzer.Perform()
+            if analyzer.HasFaulty():
+                issues.append("Self-intersecting geometry detected")
+
         return ValidationResult(not issues, closed, len(solids), tuple(issues))
 
     @_operation()
@@ -726,22 +799,27 @@ class OcctKernel:
         for a, b in combinations(parts, 2):
             left, right = boxes[a], boxes[b]
             if any(
-                max(x, y) - min(u, v) > clearance_tol
+                max(x, y) - min(u, v) > clearance_tol + 1e-6
                 for x, y, u, v in zip(
                     left.min_pt, right.min_pt, left.max_pt, right.max_pt
                 )
             ):
                 continue
             gap = self.min_distance(parts[a], parts[b]).distance
-            if gap > clearance_tol:
+            if gap > 1e-6 and gap >= clearance_tol - 1e-9:
                 continue
-            common = BRepAlgoAPI_Common(self._shapes[parts[a]], self._shapes[parts[b]])
-            if not common.IsDone():
-                raise KernelError(
-                    "BOOLEAN_FAILED", "interference", "Intersection failed"
+            if gap <= 1e-6:
+                common = BRepAlgoAPI_Common(
+                    self._shapes[parts[a]], self._shapes[parts[b]]
                 )
-            overlap = _props(common.Shape(), "solid").Mass()
-            if overlap > 1e-6 or gap < clearance_tol:
+                if not common.IsDone():
+                    raise KernelError(
+                        "BOOLEAN_FAILED", "interference", "Intersection failed"
+                    )
+                overlap = _props(common.Shape(), "solid").Mass()
+            else:
+                overlap = 0.0
+            if overlap > 1e-6 or (clearance_tol > 0.0 and gap < clearance_tol - 1e-9):
                 pairs.append(Interference(a, b, overlap, gap))
         return pairs
 

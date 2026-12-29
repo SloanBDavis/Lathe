@@ -90,9 +90,18 @@ def _check_primitives(k: Kernel) -> ShapeId:
 
 
 def _rectangle(
-    k: Kernel, plane: Plane, left: float, right: float, height: float
+    k: Kernel,
+    plane: Plane,
+    left: float,
+    right: float,
+    height: float,
+    *,
+    cw: bool = False,
 ) -> WireId:
-    corners = [(left, 0), (right, 0), (right, height), (left, height), (left, 0)]
+    corners = [(left, 0), (right, 0), (right, height), (left, height)]
+    if cw:
+        corners.reverse()
+    corners.append(corners[0])
     return k.make_wire([Line2D(a, b) for a, b in itertools.pairwise(corners)], plane)
 
 
@@ -105,9 +114,26 @@ def _check_profiles(k: Kernel) -> None:
         mass = _check_solid(k, part, 6 * (80 - 4 * pi))
         assert mass.center_of_mass == pytest.approx((5, 4, center_z), abs=1e-5)
 
+    # CW and CCW 2D outlines must extrude identically along +Plane.normal.
+    for plane in (Plane.xy(), Plane.xz(), Plane.yz()):
+        ccw_solid = k.extrude(k.make_face(_rectangle(k, plane, 0, 10, 6)), 4)
+        cw_solid = k.extrude(k.make_face(_rectangle(k, plane, 0, 10, 6, cw=True)), 4)
+        ccw_mass = _check_solid(k, ccw_solid, 240)
+        cw_mass = _check_solid(k, cw_solid, 240)
+        ccw_bb = k.bounding_box(ccw_solid)
+        cw_bb = k.bounding_box(cw_solid)
+        assert cw_bb.min_pt == pytest.approx(ccw_bb.min_pt, abs=1e-4)
+        assert cw_bb.max_pt == pytest.approx(ccw_bb.max_pt, abs=1e-4)
+        for mass in (ccw_mass, cw_mass):
+            offset = np.subtract(mass.center_of_mass, plane.origin)
+            assert float(np.dot(offset, plane.normal)) == pytest.approx(2.0, abs=1e-4)
+
     profile = k.make_face(_rectangle(k, Plane.xz(), 2, 5, 6))
     ring = k.revolve(profile, (0, 0, 0), (0, 0, 1), 2 * pi)
     _check_solid(k, ring, pi * (5**2 - 2**2) * 6)
+    with pytest.raises(KernelError) as exc:
+        k.revolve(profile, (0, 0, 0), (0, 0, 1), 2.5 * pi)
+    assert exc.value.code == "INVALID_INPUT"
 
 
 def _check_transforms(k: Kernel, box: ShapeId) -> None:
@@ -118,6 +144,15 @@ def _check_transforms(k: Kernel, box: ShapeId) -> None:
     assert _check_solid(k, moved, 480).center_of_mass == pytest.approx((6, 7, 4))
     reflected = k.mirror(moved, Plane.yz(1))
     assert _check_solid(k, reflected, 480).center_of_mass == pytest.approx((-4, 7, 4))
+
+    for bad_matrix in (
+        (-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # reflection (det=-1)
+        (2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1),  # uniform scale
+        (1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),  # shear
+    ):
+        with pytest.raises(KernelError) as exc:
+            k.transform(box, bad_matrix)
+        assert exc.value.code == "INVALID_INPUT"
 
 
 def _check_pairs_and_booleans(k: Kernel, box: ShapeId) -> None:
@@ -136,6 +171,39 @@ def _check_pairs_and_booleans(k: Kernel, box: ShapeId) -> None:
         if overlap:
             for op, volume in [("union", 720), ("cut", 240), ("intersect", 240)]:
                 _check_solid(k, k.boolean(op, box, [other]), volume)
+
+    # Touching boxes (gap=0, overlap=0): ignored at clearance_tol=0, reported at 0.25.
+    touching = k.transform(box, mat4_translate(10, 0, 0))
+    assert k.interference({"a": box, "b": touching}, clearance_tol=0.0) == []
+    (touch_pair,) = k.interference({"a": box, "b": touching}, clearance_tol=0.25)
+    assert touch_pair.min_distance == pytest.approx(0.0, abs=1e-6)
+    assert touch_pair.overlap_volume == pytest.approx(0.0, abs=1e-6)
+
+    # Near boxes (gap=0.25): ignored at clearance_tol=0.25, reported at 0.5.
+    near = k.transform(box, mat4_translate(10.25, 0, 0))
+    assert k.interference({"a": box, "b": near}, clearance_tol=0.25) == []
+    (near_pair,) = k.interference({"a": box, "b": near}, clearance_tol=0.5)
+    assert near_pair.min_distance == pytest.approx(0.25, abs=1e-6)
+    assert near_pair.overlap_volume == pytest.approx(0.0, abs=1e-6)
+
+    # Disjoint union fails validate() by default and passes with allow_multi_solid=True.
+    disjoint = k.boolean("union", box, [k.transform(box, mat4_translate(30, 0, 0))])
+    disjoint_report = k.validate(disjoint)
+    assert disjoint_report.valid is False
+    assert disjoint_report.solid_count == 2
+    disjoint_allowed = k.validate(disjoint, allow_multi_solid=True)
+    assert disjoint_allowed.valid is True
+    assert disjoint_allowed.solid_count == 2
+
+    # Edge-touching and vertex-touching unions are non-manifold even with allow_multi_solid.
+    for dx, dy, dz in [(10, 8, 0), (10, 8, 6)]:
+        touch_union = k.boolean(
+            "union", box, [k.transform(box, mat4_translate(dx, dy, dz))]
+        )
+        assert k.validate(touch_union).is_closed_manifold is False
+        assert (
+            k.validate(touch_union, allow_multi_solid=True).is_closed_manifold is False
+        )
 
     with pytest.raises(KernelError) as exc:
         k.boolean("union", box, [ShapeId(-1)])

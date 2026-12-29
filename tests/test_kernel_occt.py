@@ -305,3 +305,164 @@ def test_revolve_invalid_axis(k, origin, direction):
     with pytest.raises(KernelError) as exc:
         k.revolve(profile, origin, direction, pi / 2)
     assert exc.value.code == "INVALID_INPUT" and exc.value.op == "revolve"
+
+
+@pytest.mark.parametrize("distance", [9.0, -9.0])
+def test_lug_cw_vs_ccw_winding_extrudes_along_plane_normal(k, distance):
+    plane = Plane((5.0, 0.0, 0.0), (1.0, 0.0, 0.0), (0.0, 1.0, 0.0))
+    ccw = [(0.0, 0.0), (10.0, 0.0), (10.0, 6.0), (0.0, 6.0)]
+    cw = list(reversed(ccw))
+    hole = k.make_wire([Circle2D((5.0, 3.0), 1.5)], plane)
+
+    expected_min_x = 5.0 if distance > 0 else 5.0 + distance
+    expected_max_x = 5.0 + distance if distance > 0 else 5.0
+    expected_vol = abs(distance) * (60.0 - pi * 1.5**2)
+
+    for pts in (ccw, cw):
+        outer = k.make_wire(
+            [Line2D(pts[i], pts[(i + 1) % len(pts)]) for i in range(len(pts))], plane
+        )
+        face = k.make_face(outer, [hole])
+        solid = k.extrude(face, distance)
+        assert k.validate(solid).valid
+        bb = k.bounding_box(solid)
+        assert bb.min_pt[0] == pytest.approx(expected_min_x, abs=1e-5)
+        assert bb.max_pt[0] == pytest.approx(expected_max_x, abs=1e-5)
+        assert k.mass_properties(solid).volume == pytest.approx(expected_vol, rel=1e-4)
+
+
+def test_3d_brep_face_extrusion_uses_outward_normal(k):
+    box = k.make_box(20, 20, 10, Plane.xy())
+    bottom = min(k.entities(box, "face"), key=lambda f: f.centroid[2])
+    assert bottom.normal_or_axis == pytest.approx((0, 0, -1))
+    bot_ext = k.extrude(bottom.id, 2.0)
+    assert k.validate(bot_ext).valid
+    bot_bb = k.bounding_box(bot_ext)
+    assert (bot_bb.min_pt[2], bot_bb.max_pt[2]) == pytest.approx((-2.0, 0.0), abs=1e-5)
+
+    left = min(k.entities(box, "face"), key=lambda f: f.centroid[0])
+    assert left.normal_or_axis == pytest.approx((-1, 0, 0))
+    left_ext = k.extrude(left.id, 2.0)
+    assert k.validate(left_ext).valid
+    left_bb = k.bounding_box(left_ext)
+    assert (left_bb.min_pt[0], left_bb.max_pt[0]) == pytest.approx(
+        (-2.0, 0.0), abs=1e-5
+    )
+
+    cutter = k.transform(k.make_box(10, 10, 10, Plane.xy(5)), mat4_translate(5, 5, 0))
+    pocket = k.boolean("cut", box, [cutter])
+    floor = next(
+        f
+        for f in k.entities(pocket, "face")
+        if f.centroid == pytest.approx((10, 10, 5))
+    )
+    floor_ext = k.extrude(floor.id, 2.0)
+    assert k.validate(floor_ext).valid
+    floor_bb = k.bounding_box(floor_ext)
+    assert (floor_bb.min_pt[2], floor_bb.max_pt[2]) == pytest.approx(
+        (5.0, 7.0), abs=1e-5
+    )
+
+
+def test_validate_multi_solid_disjoint_and_split_bar(k):
+    b1 = k.make_box(10, 10, 10, Plane.xy())
+    b2 = k.transform(k.make_box(10, 10, 10, Plane.xy()), mat4_translate(30, 0, 0))
+    disjoint = k.boolean("union", b1, [b2])
+    rep = k.validate(disjoint)
+    assert not rep.valid and rep.solid_count == 2
+    assert any("Expected 1 connected solid, found 2" in issue for issue in rep.issues)
+    rep_opt_in = k.validate(disjoint, allow_multi_solid=True)
+    assert rep_opt_in.valid and rep_opt_in.is_closed_manifold
+    assert rep_opt_in.solid_count == 2
+
+    bar = k.make_box(30, 10, 10, Plane.xy())
+    cutter = k.transform(
+        k.make_box(4, 20, 20, Plane.xy(-5)), mat4_translate(13, -5, 0)
+    )
+    split = k.boolean("cut", bar, [cutter])
+    split_rep = k.validate(split)
+    assert not split_rep.valid and split_rep.solid_count == 2
+    assert k.validate(split, allow_multi_solid=True).valid
+
+
+@pytest.mark.parametrize(
+    "offset,expected_issue",
+    [
+        ((10, 10, 0), "Non-manifold edge"),
+        ((10, 10, 10), "Non-manifold vertex"),
+    ],
+)
+def test_validate_non_manifold_edge_and_vertex_touch(k, offset, expected_issue):
+    b1 = k.make_box(10, 10, 10, Plane.xy())
+    b2 = k.transform(b1, mat4_translate(*offset))
+    union = k.boolean("union", b1, [b2])
+    for allow_multi in (False, True):
+        rep = k.validate(union, allow_multi_solid=allow_multi)
+        assert not rep.valid and not rep.is_closed_manifold
+        assert any(expected_issue in issue for issue in rep.issues)
+
+
+def test_validate_self_intersecting_sweep(k):
+    bad_sweep = k.sweep(
+        k.make_face(k.make_wire([Circle2D((0, 0), 10.0)], Plane.xz())),
+        k.make_wire([Arc2D((0, 0), (3, 3), (6, 0))], Plane.xy()),
+    )
+    rep = k.validate(bad_sweep)
+    assert not rep.valid
+    assert any("Self-intersecting" in issue for issue in rep.issues)
+
+    good_sweep = k.sweep(
+        k.make_face(k.make_wire([Circle2D((0, 0), 1.0)], Plane.xz())),
+        k.make_wire([Arc2D((0, 0), (5, 5), (10, 0))], Plane.xy()),
+    )
+    assert k.validate(good_sweep).valid
+
+
+@pytest.mark.parametrize(
+    "matrix",
+    [
+        (-1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+        (1, 0, 0, 0, 0, -1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+        (2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1),
+        (1, 0.5, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1),
+    ],
+)
+def test_transform_rejects_non_rigid_and_reflection(k, matrix):
+    box = k.make_box(10, 10, 10, Plane.xy())
+    with pytest.raises(KernelError) as exc:
+        k.transform(box, matrix)
+    assert exc.value.code == "INVALID_INPUT" and exc.value.op == "transform"
+
+
+@pytest.mark.parametrize("angle_rad", [2.5 * pi, -2.5 * pi])
+def test_revolve_rejects_angle_over_two_pi(k, angle_rad):
+    profile = k.make_face(k.make_wire([Circle2D((4, 0), 1)], Plane.xz()))
+    with pytest.raises(KernelError) as exc:
+        k.revolve(profile, (0, 0, 0), (0, 0, 1), angle_rad)
+    assert exc.value.code == "INVALID_INPUT" and exc.value.op == "revolve"
+
+
+def test_interference_boundary_and_skips_boolean_when_separated(k, monkeypatch):
+    import cad.kernel.occt as occt_mod
+
+    b1 = k.make_box(10, 10, 10, Plane.xy())
+    touching = k.transform(b1, mat4_translate(10, 0, 0))
+    assert k.interference({"a": b1, "b": touching}, clearance_tol=0.0) == []
+    (pair,) = k.interference({"a": b1, "b": touching}, clearance_tol=0.25)
+    assert pair.min_distance == pytest.approx(0.0, abs=1e-6)
+    assert pair.overlap_volume == pytest.approx(0.0, abs=1e-6)
+
+    near = k.transform(b1, mat4_translate(10.25, 0, 0))
+    calls = []
+    real_common = occt_mod.BRepAlgoAPI_Common
+
+    def spy_common(*args, **kwargs):
+        calls.append(args)
+        return real_common(*args, **kwargs)
+
+    monkeypatch.setattr(occt_mod, "BRepAlgoAPI_Common", spy_common)
+    assert k.interference({"a": b1, "b": near}, clearance_tol=0.25) == []
+    (near_pair,) = k.interference({"a": b1, "b": near}, clearance_tol=0.5)
+    assert near_pair.min_distance == pytest.approx(0.25, abs=1e-6)
+    assert near_pair.overlap_volume == pytest.approx(0.0, abs=1e-6)
+    assert calls == []
