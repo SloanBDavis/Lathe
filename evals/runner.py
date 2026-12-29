@@ -85,16 +85,43 @@ except BaseException as exc:
 
 _VISUAL_RUBRIC_SUBPROCESS_CODE = """\
 import json
+import os
 import sys
 from pathlib import Path
 
-from cad.agent.llm import HeuristicVisualCritic
+from cad.agent.llm import HeuristicVisualCritic, OpenAICompatibleClient
 
 payload = json.loads(sys.stdin.read())
 output_path = Path(sys.argv[1])
 
+
+class _DisabledFallbackCritic:
+    def critique_contact_sheet(self, **_kwargs):
+        raise RuntimeError(
+            "Heuristic visual critic fallback is disabled for independent rubric grading."
+        )
+
+
 try:
-    critic = HeuristicVisualCritic()
+    use_golden_oracle = bool(payload.get("use_golden_oracle", False))
+    if use_golden_oracle:
+        critic = HeuristicVisualCritic()
+    else:
+        api_key = (
+            os.environ.get("CAD_LLM_API_KEY", "").strip()
+            or os.environ.get("OPENAI_API_KEY", "").strip()
+        )
+        if not api_key:
+            raise RuntimeError(
+                "Independent visual rubric judge unavailable: missing API credentials "
+                "(set CAD_LLM_API_KEY or OPENAI_API_KEY)."
+            )
+        critic = OpenAICompatibleClient(
+            api_key=api_key,
+            timeout_s=float(payload.get("timeout_s", 30.0)),
+            fallback_critic=_DisabledFallbackCritic(),
+        )
+
     critique = critic.critique_contact_sheet(
         brief=payload["brief"],
         image_path=Path(payload["image_path"]),
@@ -294,6 +321,7 @@ def _run_visual_rubric_subprocess(
     contact_sheet_path: Path,
     report: BuildReport,
     rubric_checks: list[dict[str, Any]],
+    use_golden_oracle: bool = False,
     timeout_s: float = 30.0,
 ) -> tuple[bool, float, str | None]:
     """Run independent visual rubric verification on contact_sheet.png in a subprocess."""
@@ -302,6 +330,8 @@ def _run_visual_rubric_subprocess(
         "image_path": str(contact_sheet_path.resolve()),
         "report_summary": _summarize_report_for_visual(report),
         "rubric": rubric_checks,
+        "use_golden_oracle": bool(use_golden_oracle),
+        "timeout_s": float(timeout_s),
     }
     with TemporaryDirectory() as tmp:
         out_file = Path(tmp) / "visual_result.json"
@@ -320,17 +350,41 @@ def _run_visual_rubric_subprocess(
             return False, 0.0, f"visual rubric check timed out after {timeout_s:g}s"
 
         if not out_file.is_file():
-            return False, 0.0, f"visual rubric subprocess failed (exit {proc.returncode})"
+            stderr_tail = (proc.stderr or "").strip().splitlines()[-3:]
+            detail = " | ".join(stderr_tail) if stderr_tail else f"exit {proc.returncode}"
+            return False, 0.0, f"visual rubric subprocess failed ({detail})"
 
         try:
             data = json.loads(out_file.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             return False, 0.0, f"Failed to parse visual rubric result: {exc}"
 
+        if not data.get("ok"):
+            err = str(
+                data.get("summary")
+                or data.get("error")
+                or "Visual rubric grading failed"
+            )
+            return False, 0.0, err
+
         passed = bool(data.get("passed", False))
-        score = float(data.get("score", 1.0 if passed else 0.0))
-        err = None if passed else str(data.get("summary") or "Visual rubric failed")
-        return passed, score, err
+        raw_score = _finite_float(data.get("score"))
+        if raw_score is None:
+            score = 1.0 if passed else 0.0
+        else:
+            score = max(0.0, min(1.0, raw_score))
+        if not passed and score >= 1.0:
+            score = 0.0
+        if passed:
+            return True, score, None
+
+        summary = str(data.get("summary") or "Visual rubric failed")
+        defects = [str(d) for d in (data.get("defects") or []) if str(d).strip()]
+        if defects and not any(d in summary for d in defects):
+            err = f"{summary} ({'; '.join(defects)})"
+        else:
+            err = summary
+        return False, score, err
 
 
 def discover_cases(
@@ -779,6 +833,7 @@ def _evaluate_agent_case(
                 contact_sheet_path=contact_sheet_path,
                 report=report,
                 rubric_checks=rubric_checks,
+                use_golden_oracle=use_golden_oracle,
             )
             last_critique = (
                 agent_result.iterations[-1].visual_critique
