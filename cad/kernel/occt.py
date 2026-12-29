@@ -1,0 +1,855 @@
+"""Native Open CASCADE backend. Coordinates are in mm, angles in radians."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Mapping, Sequence
+from functools import wraps
+from itertools import combinations, pairwise
+from pathlib import Path
+from typing import Literal
+
+import numpy as np
+import OCP
+from OCP.Bnd import Bnd_Box
+from OCP.BRep import BRep_Tool
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common, BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_MakeEdge,
+    BRepBuilderAPI_MakeFace,
+    BRepBuilderAPI_MakeWire,
+    BRepBuilderAPI_Transform,
+)
+from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
+from OCP.BRepGProp import BRepGProp
+from OCP.BRepLib import BRepLib_ToolTriangulatedShape
+from OCP.BRepMesh import BRepMesh_IncrementalMesh
+from OCP.BRepOffsetAPI import (
+    BRepOffsetAPI_DraftAngle,
+    BRepOffsetAPI_MakePipe,
+    BRepOffsetAPI_MakeThickSolid,
+    BRepOffsetAPI_ThruSections,
+)
+from OCP.BRepPrimAPI import (
+    BRepPrimAPI_MakeBox,
+    BRepPrimAPI_MakeCone,
+    BRepPrimAPI_MakeCylinder,
+    BRepPrimAPI_MakePrism,
+    BRepPrimAPI_MakeRevol,
+    BRepPrimAPI_MakeSphere,
+)
+from OCP.BRepTools import BRepTools
+from OCP.collections import Array1_gp_Pnt, List_TopoDS_Shape, Sequence_TDF_Label
+from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
+from OCP.GC import GC_MakeArcOfCircle
+from OCP.GCPnts import GCPnts_TangentialDeflection
+from OCP.GeomAPI import GeomAPI_PointsToBSpline
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Circ, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf, gp_Vec
+from OCP.GProp import GProp_GProps
+from OCP.IFSelect import IFSelect_RetDone
+from OCP.STEPCAFControl import STEPCAFControl_Reader, STEPCAFControl_Writer
+from OCP.STEPControl import STEPControl_Reader
+from OCP.TCollection import TCollection_ExtendedString
+from OCP.TDataStd import TDataStd_Name
+from OCP.TDF import TDF_Label
+from OCP.TDocStd import TDocStd_Document
+from OCP.TopAbs import (
+    TopAbs_EDGE,
+    TopAbs_FACE,
+    TopAbs_REVERSED,
+    TopAbs_SHELL,
+    TopAbs_SOLID,
+    TopAbs_VERTEX,
+)
+from OCP.TopExp import TopExp
+from OCP.TopLoc import TopLoc_Location
+from OCP.TopoDS import TopoDS
+from OCP.XCAFDoc import XCAFDoc_DocumentTool, XCAFDoc_ShapeTool
+
+from .protocol import (
+    Arc2D,
+    BBox,
+    Circle2D,
+    Curve2D,
+    DistanceResult,
+    EdgeId,
+    EntityDescriptor,
+    FaceId,
+    Interference,
+    KernelCapabilities,
+    KernelError,
+    KernelErrorCode,
+    Line2D,
+    MassProperties,
+    Mat4,
+    Plane,
+    ShapeId,
+    Spline2D,
+    Tessellation,
+    ValidationResult,
+    Vec3,
+    WireId,
+    compute_entity_signature,
+)
+
+_TYPES = {
+    "face": (TopAbs_FACE, TopoDS.Face),
+    "edge": (TopAbs_EDGE, TopoDS.Edge),
+    "solid": (TopAbs_SOLID, TopoDS.Solid),
+    "vertex": (TopAbs_VERTEX, TopoDS.Vertex),
+    "shell": (TopAbs_SHELL, TopoDS.Shell),
+}
+
+
+def _operation(code: KernelErrorCode = "INVALID_INPUT"):
+    """Keep native exceptions and arena lookup errors behind the kernel boundary."""
+
+    def decorate(fn):
+        @wraps(fn)
+        def call(*args, **kwargs):
+            try:
+                return fn(*args, **kwargs)
+            except KernelError:
+                raise
+            except KeyError as exc:
+                raise KernelError(
+                    code, fn.__name__, f"Unknown handle or option {exc}"
+                ) from exc
+            except Exception as exc:
+                raise KernelError(
+                    code, fn.__name__, str(exc) or type(exc).__name__
+                ) from exc
+
+        return call
+
+    return decorate
+
+
+def _require(condition, message):
+    if not condition:
+        raise ValueError(message)
+
+
+def _positive(*values):
+    _require(
+        all(math.isfinite(x) and x > 0 for x in values),
+        "Expected finite positive dimensions",
+    )
+
+
+def _frame(plane):
+    _require(
+        np.isfinite([plane.origin, plane.normal, plane.x_dir]).all(), "Invalid plane"
+    )
+    return gp_Ax3(gp_Pnt(*plane.origin), gp_Dir(*plane.normal), gp_Dir(*plane.x_dir))
+
+
+def _transform(matrix):
+    m = np.asarray(matrix).reshape(4, 4)
+    r = m[:3, :3]
+    _require(
+        np.isfinite(m).all()
+        and np.allclose(m[3], (0, 0, 0, 1))
+        and np.allclose(r.T @ r, np.eye(3)),
+        "Expected a rigid transform",
+    )
+    tr = gp_Trsf()
+    tr.SetValues(*matrix[:12])
+    return tr
+
+
+def _subshapes(shape, kind):
+    typ, cast = _TYPES[kind]
+    items = ShapeMap()
+    TopExp.MapShapes_s(shape, typ, items)
+    return [cast(items.FindKey(i)) for i in range(1, items.Extent() + 1)]
+
+
+def _shape_list(shapes):
+    result = List_TopoDS_Shape()
+    for shape in shapes:
+        result.Append(shape)
+    return result
+
+
+def _bbox(shape):
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
+    return BBox(box.CornerMin().Coord(), box.CornerMax().Coord())
+
+
+def _props(shape, kind):
+    props = GProp_GProps()
+    {
+        "solid": BRepGProp.VolumeProperties_s,
+        "face": BRepGProp.SurfaceProperties_s,
+        "edge": BRepGProp.LinearProperties_s,
+    }[kind](shape, props)
+    return props
+
+
+def _normal(face):
+    surface = BRepAdaptor_Surface(face)
+    _require(surface.GetType().name == "GeomAbs_Plane", "Planar face required")
+    axes = surface.Plane().Position()
+    normal = axes.Direction()
+    if axes.Direct() == (face.Orientation() == TopAbs_REVERSED):
+        normal.Reverse()
+    return normal
+
+
+def _curve_edge(curve, frame):
+    def point(xy):
+        _require(all(map(math.isfinite, xy)), "Nonfinite point")
+        x, y = xy
+        return frame.Location().Translated(
+            gp_Vec(frame.XDirection()) * x + gp_Vec(frame.YDirection()) * y
+        )
+
+    if isinstance(curve, Line2D):
+        edge = BRepBuilderAPI_MakeEdge(point(curve.start), point(curve.end))
+    elif isinstance(curve, Arc2D):
+        arc = GC_MakeArcOfCircle(point(curve.start), point(curve.mid), point(curve.end))
+        _require(arc.IsDone(), "Degenerate arc")
+        edge = BRepBuilderAPI_MakeEdge(arc.Value())
+    elif isinstance(curve, Circle2D):
+        _positive(curve.radius)
+        axes = frame.Ax2()
+        axes.SetLocation(point(curve.center))
+        edge = BRepBuilderAPI_MakeEdge(gp_Circ(axes, curve.radius))
+    elif isinstance(curve, Spline2D):
+        pts = list(curve.points)
+        _require(len(pts) >= 2, "Spline requires at least two points")
+        if curve.closed:
+            _require(len(set(pts)) >= 3, "Closed spline needs three distinct points")
+        if curve.closed and pts[-1] != pts[0]:
+            pts.append(pts[0])
+        _require(all(a != b for a, b in pairwise(pts)), "Repeated spline point")
+        arr = Array1_gp_Pnt(1, len(pts))
+        for i, p in enumerate(pts, 1):
+            arr.SetValue(i, point(p))
+        fit = GeomAPI_PointsToBSpline(arr, Tol3D=1e-8)
+        _require(fit.IsDone(), "Spline fitting failed")
+        edge = BRepBuilderAPI_MakeEdge(fit.Curve())
+    else:
+        raise TypeError("Unknown curve")
+    _require(edge.IsDone(), "Degenerate edge")
+    return edge.Edge()
+
+
+class OcctKernel:
+    def __init__(self):
+        self._next_id = 1
+        self._shapes = {}
+        self._faces = {}
+        self._edges = {}
+        self._wires = {}
+        self._vertices = {}
+        # TopTools_ShapeMapHasher compares by IsSame, ignoring orientation.
+        self._reverse = ShapeMap()
+        self._ids = {}
+        self._history = None
+
+    def close(self) -> None:
+        for arena in (
+            self._shapes,
+            self._faces,
+            self._edges,
+            self._wires,
+            self._vertices,
+            self._ids,
+        ):
+            arena.clear()
+        self._reverse.Clear()
+        self._history = None
+
+    def capabilities(self) -> KernelCapabilities:
+        return KernelCapabilities(
+            "occt",
+            OCP.__version__,
+            variable_fillet=True,
+            draft=True,
+            loft_with_guides=False,
+            op_history=True,
+            step_assembly_io=True,
+            usd_brep_native=False,
+        )
+
+    def _register(self, arena, shape):
+        _require(not shape.IsNull(), "Null shape")
+        key = self._reverse.Add(shape)
+        if key not in self._ids:
+            self._ids[key] = self._next_id
+            self._next_id += 1
+        handle = self._ids[key]
+        arena.setdefault(handle, shape)
+        return handle
+
+    def _store(self, shape, history=None):
+        handle = self._register(self._shapes, shape)
+        self._history = history
+        return handle
+
+    def last_face_history(self) -> Mapping[FaceId, tuple[FaceId, ...]] | None:
+        return self._history.copy() if self._history is not None else None
+
+    def _feature(self, builder, sources, *, boundary_history=False, result=None):
+        _require(builder.IsDone(), "Operation did not complete")
+        if result is None:
+            result = builder.Shape()
+        faces = _subshapes(result, "face")
+        _require(faces, "Empty result")
+        output = {self._register(self._faces, f): set() for f in faces}
+
+        def record(item, source):
+            if item.ShapeType() == TopAbs_FACE:
+                dest = self._ids.get(self._reverse.FindIndex(item))
+                if dest in output:
+                    output[dest].add(source)
+
+        for shape in sources:
+            for face in _subshapes(shape, "face"):
+                source = self._register(self._faces, face)
+                record(face, source)
+                for items in (builder.Modified(face), builder.Generated(face)):
+                    for item in items:
+                        record(item, source)
+                if boundary_history:
+                    # Blends originate on edges and corner patches on vertices.
+                    for kind in ("edge", "vertex"):
+                        for boundary in _subshapes(face, kind):
+                            for item in builder.Generated(boundary):
+                                record(item, source)
+        return self._store(
+            result, {k: tuple(sorted(v)) for k, v in output.items() if v}
+        )
+
+    @_operation()
+    def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId:
+        frame = _frame(plane)
+        wire = BRepBuilderAPI_MakeWire()
+        _require(curves, "Empty wire")
+        for curve in curves:
+            wire.Add(_curve_edge(curve, frame))
+            _require(wire.IsDone(), "Disconnected wire")
+        return self._register(self._wires, wire.Wire())
+
+    @_operation()
+    def make_face(self, outer: WireId, holes: Sequence[WireId] = ()) -> FaceId:
+        def planar(handle):
+            wire = self._wires[handle]
+            _require(BRep_Tool.IsClosed_s(wire), "Open profile")
+            builder = BRepBuilderAPI_MakeFace(wire, True)
+            _require(builder.IsDone(), "Nonplanar profile")
+            return builder
+
+        builder = planar(outer)
+        normal = _normal(builder.Face())
+        for hole in holes:
+            inner = planar(hole).Face()
+            wire = BRepTools.OuterWire_s(inner)
+            if normal.Dot(_normal(inner)) > 0:
+                wire.Reverse()
+            builder.Add(wire)
+        face = builder.Face()
+        _require(
+            BRepCheck_Analyzer(face).IsValid() and _props(face, "face").Mass() > 0,
+            "Invalid planar region",
+        )
+        return self._register(self._faces, face)
+
+    @_operation()
+    def make_box(self, dx: float, dy: float, dz: float, plane: Plane) -> ShapeId:
+        """Span [0, dx] x [0, dy] x [0, dz] in the plane's local frame."""
+        _positive(dx, dy, dz)
+        return self._store(BRepPrimAPI_MakeBox(_frame(plane).Ax2(), dx, dy, dz).Shape())
+
+    @_operation()
+    def make_cylinder(self, radius: float, height: float, plane: Plane) -> ShapeId:
+        _positive(radius, height)
+        return self._store(
+            BRepPrimAPI_MakeCylinder(_frame(plane).Ax2(), radius, height).Shape()
+        )
+
+    @_operation()
+    def make_cone(self, r1: float, r2: float, height: float, plane: Plane) -> ShapeId:
+        _positive(height)
+        _require(
+            0 <= r1 < math.inf and 0 <= r2 < math.inf and r1 != r2, "Invalid cone radii"
+        )
+        return self._store(
+            BRepPrimAPI_MakeCone(_frame(plane).Ax2(), r1, r2, height).Shape()
+        )
+
+    @_operation()
+    def make_sphere(self, radius: float, center: Vec3) -> ShapeId:
+        _positive(radius)
+        _require(all(map(math.isfinite, center)), "Invalid center")
+        return self._store(BRepPrimAPI_MakeSphere(gp_Pnt(*center), radius).Shape())
+
+    @_operation()
+    def extrude(
+        self, face: FaceId, distance: float, symmetric: bool = False
+    ) -> ShapeId:
+        _positive(abs(distance))
+        profile = self._faces[face]
+        vector = gp_Vec(_normal(profile)) * distance
+        if symmetric:
+            tr = gp_Trsf()
+            tr.SetTranslation(vector * (-0.5))
+            profile = profile.Moved(TopLoc_Location(tr))
+        result = BRepPrimAPI_MakePrism(profile, vector, True).Shape()
+        return self._store(
+            result,
+            {
+                self._register(self._faces, f): (face,)
+                for f in _subshapes(result, "face")
+            },
+        )
+
+    @_operation()
+    def revolve(
+        self, face: FaceId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
+    ) -> ShapeId:
+        _positive(abs(angle_rad))
+        axis = gp_Ax1(gp_Pnt(*axis_origin), gp_Dir(*axis_dir))
+        return self._store(
+            BRepPrimAPI_MakeRevol(self._faces[face], axis, angle_rad, True).Shape()
+        )
+
+    @_operation()
+    def sweep(self, profile: FaceId, path: WireId) -> ShapeId:
+        pipe = BRepOffsetAPI_MakePipe(self._wires[path], self._faces[profile])
+        _require(pipe.IsDone() and _subshapes(pipe.Shape(), "solid"), "Sweep failed")
+        return self._store(pipe.Shape())
+
+    @_operation()
+    def loft(self, profiles: Sequence[WireId | FaceId], ruled: bool = False) -> ShapeId:
+        _require(len(profiles) >= 2, "Loft requires two or more profiles")
+        loft = BRepOffsetAPI_ThruSections(True, ruled)
+        loft.SetMutableInput(False)
+        for p in profiles:
+            wire = (
+                self._wires[p]
+                if p in self._wires
+                else BRepTools.OuterWire_s(self._faces[p])
+            )
+            _require(BRep_Tool.IsClosed_s(wire), "Open loft profile")
+            loft.AddWire(wire)
+        loft.Build()
+        _require(loft.IsDone(), "Loft failed")
+        return self._store(loft.Shape())
+
+    @_operation("BOOLEAN_FAILED")
+    def boolean(
+        self,
+        op: Literal["union", "cut", "intersect"],
+        target: ShapeId,
+        tools: Sequence[ShapeId],
+    ) -> ShapeId:
+        _require(tools, "No boolean tools")
+        base = self._shapes[target]
+        cutters = [self._shapes[t] for t in tools]
+        builder = {
+            "union": BRepAlgoAPI_Fuse,
+            "cut": BRepAlgoAPI_Cut,
+            "intersect": BRepAlgoAPI_Common,
+        }[op]()
+        builder.SetNonDestructive(True)
+        builder.SetArguments(_shape_list([base]))
+        builder.SetTools(_shape_list(cutters))
+        builder.Build()
+        return self._feature(builder, [base, *cutters])
+
+    def _selection(self, shape, kind, handles):
+        _require(handles, f"Empty {kind} selection")
+        choices = {
+            self._reverse.FindIndex(item): item for item in _subshapes(shape, kind)
+        }
+        by_id = {self._ids[key]: item for key, item in choices.items() if key}
+        return [by_id[h] for h in dict.fromkeys(handles)]
+
+    @_operation("FILLET_FAILED")
+    def fillet(self, shape: ShapeId, edges: Sequence[EdgeId], radius: float) -> ShapeId:
+        _positive(radius)
+        base = self._shapes[shape]
+        builder = BRepFilletAPI_MakeFillet(base)
+        for edge in self._selection(base, "edge", edges):
+            builder.Add(radius, edge)
+        builder.Build()
+        return self._feature(builder, [base], boundary_history=True)
+
+    @_operation("FILLET_FAILED")
+    def chamfer(
+        self,
+        shape: ShapeId,
+        edges: Sequence[EdgeId],
+        d1: float,
+        d2: float | None = None,
+    ) -> ShapeId:
+        _positive(d1, d1 if d2 is None else d2)
+        base = self._shapes[shape]
+        builder = BRepFilletAPI_MakeChamfer(base)
+        for edge in self._selection(base, "edge", edges):
+            if d2 is None:
+                builder.Add(d1, edge)
+            else:
+                face = next(
+                    f
+                    for f in _subshapes(base, "face")
+                    if any(e.IsSame(edge) for e in _subshapes(f, "edge"))
+                )
+                builder.Add(d1, d2, edge, face)
+        builder.Build()
+        return self._feature(builder, [base], boundary_history=True)
+
+    @_operation("SHELL_FAILED")
+    def shell(
+        self, shape: ShapeId, open_faces: Sequence[FaceId], thickness: float
+    ) -> ShapeId:
+        """Positive wall thickness offsets inward, negative outward."""
+        _positive(abs(thickness))
+        base = self._shapes[shape]
+        remove = self._selection(base, "face", open_faces) if open_faces else []
+        builder = BRepOffsetAPI_MakeThickSolid()
+        builder.MakeThickSolidByJoin(base, _shape_list(remove), -thickness, 1e-5)
+        _require(builder.IsDone(), "Offset failed")
+        result = builder.Shape()
+        if not remove:
+            # Without openings OCCT produces just the offset solid.
+            outer, inner = (base, result) if thickness > 0 else (result, base)
+            cut = BRepAlgoAPI_Cut(outer, inner)
+            _require(cut.IsDone(), "Cavity cut failed")
+            result = cut.Shape()
+        _require(BRepCheck_Analyzer(result).IsValid(), "Invalid shell geometry")
+        if thickness > 0:
+            _require(
+                0 < _props(result, "solid").Mass() < _props(base, "solid").Mass(),
+                "Offset did not create an inward cavity",
+            )
+        return self._feature(builder, [base], boundary_history=True, result=result)
+
+    @_operation()
+    def draft(
+        self,
+        shape: ShapeId,
+        faces: Sequence[FaceId],
+        pull_dir: Vec3,
+        angle_rad: float,
+        neutral_plane: Plane,
+    ) -> ShapeId:
+        base = self._shapes[shape]
+        builder = BRepOffsetAPI_DraftAngle(base)
+        plane = gp_Pln(_frame(neutral_plane))
+        _require(math.isfinite(angle_rad), "Invalid angle")
+        for face in self._selection(base, "face", faces):
+            builder.Add(face, gp_Dir(*pull_dir), angle_rad, plane)
+            _require(builder.AddDone(), "Failed to add draft face")
+        builder.Build()
+        return self._feature(builder, [base])
+
+    @_operation()
+    def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:
+        base = self._shapes[shape]
+        return self._feature(
+            BRepBuilderAPI_Transform(base, _transform(matrix), True), [base]
+        )
+
+    @_operation()
+    def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId:
+        base = self._shapes[shape]
+        tr = gp_Trsf()
+        tr.SetMirror(_frame(plane).Ax2())
+        return self._feature(BRepBuilderAPI_Transform(base, tr, True), [base])
+
+    def _descriptor(self, item, kind):
+        arena = {
+            "face": self._faces,
+            "edge": self._edges,
+            "solid": self._shapes,
+            "vertex": self._vertices,
+        }[kind]
+        handle = self._register(arena, item)
+        axis = radius = None
+        geom = "solid"
+        if kind == "vertex":
+            geom = "point"
+            center = BRep_Tool.Pnt_s(item).Coord()
+            measure = 0.0
+        else:
+            props = _props(item, kind)
+            center = props.CentreOfMass().Coord()
+            measure = props.Mass()
+        if kind == "face":
+            surface = BRepAdaptor_Surface(item)
+            geom = surface.GetType().name.removeprefix("GeomAbs_").lower()
+            if geom == "plane":
+                axis = _normal(item).Coord()
+            elif geom in ("cylinder", "cone", "sphere", "torus"):
+                analytic = getattr(surface, geom.capitalize())()
+                axis = analytic.Position().Direction().Coord()
+                if geom == "cone":
+                    radius = analytic.RefRadius()
+                elif geom == "torus":
+                    radius = analytic.MajorRadius()
+                else:
+                    radius = analytic.Radius()
+            else:
+                geom = "nurbs"
+        elif kind == "edge":
+            curve = BRepAdaptor_Curve(item)
+            geom = curve.GetType().name.removeprefix("GeomAbs_").lower()
+            if geom == "line":
+                axis = curve.Line().Direction().Coord()
+            elif geom == "circle":
+                axis = curve.Circle().Axis().Direction().Coord()
+                radius = curve.Circle().Radius()
+            elif geom == "ellipse":
+                axis = curve.Ellipse().Axis().Direction().Coord()
+            else:
+                geom = "bspline"
+        sig = compute_entity_signature(kind, geom, center, measure, axis, radius)
+        return EntityDescriptor(
+            handle, kind, geom, _bbox(item), center, measure, axis, radius, sig
+        )
+
+    def _items(self, shape, kind):
+        items = _subshapes(self._shapes[shape], kind)
+        if kind == "edge":
+            # Singularities at poles have no 3D curve or selectable segment.
+            items = [e for e in items if not BRep_Tool.Degenerated_s(e)]
+        return items
+
+    @_operation()
+    def entities(
+        self, shape: ShapeId, kind: Literal["solid", "face", "edge", "vertex"]
+    ) -> list[EntityDescriptor]:
+        return [self._descriptor(item, kind) for item in self._items(shape, kind)]
+
+    @_operation()
+    def validate(self, shape: ShapeId) -> ValidationResult:
+        base = self._shapes[shape]
+        issues = []
+        solids = len(_subshapes(base, "solid"))
+        shells = _subshapes(base, "shell")
+        if not BRepCheck_Analyzer(base).IsValid():
+            issues.append("BRepCheck found invalid topology or geometry")
+        if not solids:
+            issues.append("No solids")
+        closed = bool(shells) and all(BRep_Tool.IsClosed_s(s) for s in shells)
+        if not closed:
+            issues.append("Missing or open shell")
+        return ValidationResult(not issues, closed, solids, tuple(issues))
+
+    @_operation()
+    def bounding_box(self, shape: ShapeId) -> BBox:
+        return _bbox(self._shapes[shape])
+
+    @_operation()
+    def mass_properties(self, shape: ShapeId) -> MassProperties:
+        base = self._shapes[shape]
+        volume = _props(base, "solid")
+        tensor = volume.MatrixOfInertia()
+        inertia = tuple(
+            tuple(tensor.Value(i, j) for j in range(1, 4)) for i in range(1, 4)
+        )
+        return MassProperties(
+            volume.Mass(),
+            _props(base, "face").Mass(),
+            volume.CentreOfMass().Coord(),
+            inertia,
+        )
+
+    @_operation()
+    def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:
+        query = BRepExtrema_DistShapeShape(self._shapes[a], self._shapes[b])
+        _require(query.IsDone() and query.NbSolution(), "Distance query failed")
+        return DistanceResult(
+            query.Value(),
+            query.PointOnShape1(1).Coord(),
+            query.PointOnShape2(1).Coord(),
+        )
+
+    @_operation()
+    def interference(
+        self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
+    ) -> list[Interference]:
+        _require(0 <= clearance_tol < math.inf, "Invalid clearance")
+        boxes = {k: self.bounding_box(v) for k, v in parts.items()}
+        pairs = []
+        for a, b in combinations(parts, 2):
+            left, right = boxes[a], boxes[b]
+            if any(
+                max(x, y) - min(u, v) > clearance_tol
+                for x, y, u, v in zip(
+                    left.min_pt, right.min_pt, left.max_pt, right.max_pt
+                )
+            ):
+                continue
+            gap = self.min_distance(parts[a], parts[b]).distance
+            if gap > clearance_tol:
+                continue
+            common = BRepAlgoAPI_Common(self._shapes[parts[a]], self._shapes[parts[b]])
+            if not common.IsDone():
+                raise KernelError(
+                    "BOOLEAN_FAILED", "interference", "Intersection failed"
+                )
+            overlap = _props(common.Shape(), "solid").Mass()
+            if overlap > 1e-6 or gap < clearance_tol:
+                pairs.append(Interference(a, b, overlap, gap))
+        return pairs
+
+    @_operation()
+    def tessellate(
+        self,
+        shape: ShapeId,
+        linear_deflection: float = 0.05,
+        angular_deflection: float = 0.25,
+    ) -> Tessellation:
+        _positive(linear_deflection, angular_deflection)
+        mesher = BRepMesh_IncrementalMesh(
+            self._shapes[shape], linear_deflection, False, angular_deflection
+        )
+        _require(mesher.IsDone(), "Meshing failed")
+        positions, normals, indices, lines = [], [], [], []
+        face_ranges, edge_ranges = [], []
+        faces, edges = [], []
+        for face in self._items(shape, "face"):
+            faces.append(self._descriptor(face, "face"))
+            loc = TopLoc_Location()
+            mesh = BRep_Tool.Triangulation_s(face, loc)
+            _require(
+                mesh is not None and mesh.NbTriangles(), "Missing face triangulation"
+            )
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, mesh)
+            tr = loc.Transformation()
+            reverse = face.Orientation() == TopAbs_REVERSED
+            offset = len(positions) - 1
+            for i in range(1, mesh.NbNodes() + 1):
+                positions.append(mesh.Node(i).Transformed(tr).Coord())
+                normal = mesh.Normal(i).Transformed(tr)
+                if reverse:
+                    normal.Reverse()
+                normals.append(normal.Coord())
+            face_ranges.append((len(indices), mesh.NbTriangles()))
+            for i in range(1, mesh.NbTriangles() + 1):
+                a, b, c = mesh.Triangle(i).Get()
+                if reverse:
+                    b, c = c, b
+                indices.append((a + offset, b + offset, c + offset))
+        for edge in self._items(shape, "edge"):
+            edges.append(self._descriptor(edge, "edge"))
+            poly = GCPnts_TangentialDeflection(
+                BRepAdaptor_Curve(edge), angular_deflection, linear_deflection
+            )
+            _require(poly.NbPoints() >= 2, "Missing edge polyline")
+            edge_ranges.append((len(lines) // 2, poly.NbPoints() - 1))
+            previous = poly.Value(1).Coord()
+            for i in range(2, poly.NbPoints() + 1):
+                current = poly.Value(i).Coord()
+                lines.extend((previous, current))
+                previous = current
+        return Tessellation(
+            np.asarray(positions, np.float32).reshape(-1, 3),
+            np.asarray(normals, np.float32).reshape(-1, 3),
+            np.asarray(indices, np.uint32).reshape(-1, 3),
+            np.asarray(lines, np.float32).reshape(-1, 3),
+            np.asarray(face_ranges, np.uint32).reshape(-1, 2),
+            np.asarray(edge_ranges, np.uint32).reshape(-1, 2),
+            tuple(faces),
+            tuple(edges),
+        )
+
+    @_operation("IO_ERROR")
+    def export_step(self, parts: Mapping[str, tuple[ShapeId, Mat4]], path: str) -> None:
+        _require(parts, "No STEP parts")
+        dest = Path(path)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
+        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+        for name, (handle, matrix) in parts.items():
+            placed = BRepBuilderAPI_Transform(
+                self._shapes[handle], _transform(matrix), True
+            ).Shape()
+            label = tool.AddShape(placed, False)
+            TDataStd_Name.Set_s(label, TCollection_ExtendedString(name, True))
+        writer = STEPCAFControl_Writer()
+        writer.SetNameMode(True)
+        _require(writer.Transfer(doc), "STEP transfer failed")
+        _require(writer.Write(str(dest)) == IFSelect_RetDone, "STEP write failed")
+
+    @staticmethod
+    def _read_xcaf(path):
+        reader = STEPCAFControl_Reader()
+        reader.SetNameMode(True)
+        doc = TDocStd_Document(TCollection_ExtendedString("BinXCAF"))
+        _require(
+            reader.ReadFile(path) == IFSelect_RetDone and reader.Transfer(doc),
+            "STEP transfer failed",
+        )
+        tool = XCAFDoc_DocumentTool.ShapeTool_s(doc.Main())
+        roots = Sequence_TDF_Label()
+        tool.GetFreeShapes(roots)
+
+        def visit(label, location):
+            if XCAFDoc_ShapeTool.IsReference_s(label):
+                target = TDF_Label()
+                _require(
+                    XCAFDoc_ShapeTool.GetReferredShape_s(label, target),
+                    "Invalid STEP reference",
+                )
+                location = location.Multiplied(XCAFDoc_ShapeTool.GetLocation_s(label))
+                label = target
+            if XCAFDoc_ShapeTool.IsAssembly_s(label):
+                children = Sequence_TDF_Label()
+                XCAFDoc_ShapeTool.GetComponents_s(label, children)
+                for i in range(1, children.Length() + 1):
+                    yield from visit(children.Value(i), location)
+            else:
+                shape = XCAFDoc_ShapeTool.GetShape_s(label)
+                if not shape.IsNull():
+                    attr = TDataStd_Name()
+                    name = (
+                        attr.Get().ToExtString()
+                        if label.FindAttribute(TDataStd_Name.GetID_s(), attr)
+                        else ""
+                    )
+                    yield name, shape.Moved(location)
+
+        return [
+            part
+            for i in range(1, roots.Length() + 1)
+            for part in visit(roots.Value(i), TopLoc_Location())
+        ]
+
+    @_operation("IO_ERROR")
+    def import_step(self, path: str) -> dict[str, ShapeId]:
+        _require(Path(path).is_file(), f"Missing STEP file {path}")
+        try:
+            parts = self._read_xcaf(str(path))
+        except (ValueError, RuntimeError, OCP.Standard.Standard_Failure):
+            # Geometry-only STEP files may fail the XCAF document transfer.
+            parts = []
+        if not parts:
+            reader = STEPControl_Reader()
+            _require(
+                reader.ReadFile(str(path)) == IFSelect_RetDone
+                and reader.TransferRoots(),
+                "Cannot read STEP file",
+            )
+            parts = [("", s) for s in _subshapes(reader.OneShape(), "solid")]
+        _require(parts, "No shapes in STEP file")
+        result = {}
+        for i, (name, shape) in enumerate(parts, 1):
+            base = name or f"part_{i}"
+            key = base
+            suffix = 2
+            while key in result:
+                key = f"{base}_{suffix}"
+                suffix += 1
+            result[key] = self._store(shape)
+        return result
