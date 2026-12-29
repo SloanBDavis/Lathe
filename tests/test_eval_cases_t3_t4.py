@@ -80,6 +80,8 @@ def test_golden(name, tmp_path):
         assert "zero_interference" in names
     else:
         assert "revision_locality" in names
+    if "step" in name:
+        assert "step_import" in names
 
 
 def test_selected_face(tmp_path):
@@ -98,3 +100,61 @@ def test_selected_face(tmp_path):
     )
     assert face.id == selection.entity_id and face.provenance == selection.provenance
     assert face.centroid == pytest.approx(selection.centroid)
+
+
+@pytest.mark.parametrize(
+    ("case_name", "old_line", "replacement"),
+    [
+        (
+            "t4_step_shaft_keyway",
+            '        shaft = Part.import_step("fixture.step")["shaft"]',
+            (
+                "        if False:\n"
+                '            shaft = Part.import_step("fixture.step")["shaft"]\n'
+                "        shaft = Part.cylinder(15, 80).union(\n"
+                "            Part.cylinder(10, 30).translate(0, 0, 80)\n"
+                "        )"
+            ),
+        ),
+        (
+            "t4_step_shaft_keyway",
+            '        shaft = Part.import_step("fixture.step")["shaft"]',
+            (
+                '        _ = Part.import_step("fixture.step")["shaft"]\n'
+                "        shaft = Part.cylinder(15, 80).union(\n"
+                "            Part.cylinder(10, 30).translate(0, 0, 80)\n"
+                "        )"
+            ),
+        ),
+        (
+            "t4_radial_engine_step",
+            '        for name, part in Part.import_step("fixture.step").items():',
+            (
+                '        for name, part in Part.import_step("fixture.step").items():\n'
+                '            if name == "prop_shaft":\n'
+                "                part = Part.cylinder(7, 82).translate(0, 0, -28)"
+            ),
+        ),
+    ],
+    ids=["dead_branch_shaft", "discarded_import_shaft", "rebuilt_engine_part"],
+)
+def test_step_import_requires_fixture(tmp_path, case_name, old_line, replacement):
+    case = ROOT / case_name
+    source = (case / "golden_model.py").read_text()
+    assert old_line in source
+    model = tmp_path / "golden_model.py"
+    model.write_text(source.replace(old_line, replacement, 1))
+    fixture = tmp_path / "fixture.step"
+    runpy.run_path(str(case / "fixture.py"))["ensure_fixture_step"](fixture)
+    fixture_bytes = fixture.read_bytes()
+
+    report = build_model(model, BuildOptions(kernel="occt", render_views=False))
+    assert report.ok, report.errors
+
+    result = runpy.run_path(str(case / "checks.py"))["run_checks"](model, report)
+    step_gates = [g for g in result["gates"] if g["name"] == "step_import"]
+    assert len(step_gates) == 1
+    assert step_gates[0]["passed"] is False
+    assert all(g["passed"] for g in result["gates"] if g["name"] != "step_import")
+    assert result["passed"] is False
+    assert fixture.read_bytes() == fixture_bytes

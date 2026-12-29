@@ -2,15 +2,20 @@
 
 import ast
 import difflib
+from contextlib import closing
 from math import isclose
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import yaml
 
+from cad.kernel import get_kernel
+from cad.kernel.protocol import KernelError, mat4_translate
 from cad.runtime import BuildOptions, build_model
 from cad.runtime.models import PickMap
 from cad.runtime.sandbox import export_model_step
+
+PROBE_Z_OFFSET = 5.0
 
 
 def close(a, b):
@@ -64,6 +69,58 @@ def clear(report):
 def changed_lines(before, after):
     diff = difflib.unified_diff(before.splitlines(), after.splitlines(), n=0)
     return sum(line.startswith(("+", "-")) for line in list(diff)[2:])
+
+
+def _shifted_bounds(body, dz):
+    box = body.bbox
+    return (
+        box.min_pt[0],
+        box.min_pt[1],
+        box.min_pt[2] + dz,
+        box.max_pt[0],
+        box.max_pt[1],
+        box.max_pt[2] + dz,
+    )
+
+
+def _probe_step_fixture(
+    model_path, source, report, options, count, dz=PROBE_Z_OFFSET
+):
+    fixture = model_path.with_name("fixture.step")
+    if not fixture.is_file():
+        return False, f"missing fixture {fixture.name}"
+    try:
+        with TemporaryDirectory() as tmp:
+            probe_dir = Path(tmp)
+            probe_fixture = probe_dir / fixture.name
+            with closing(get_kernel("occt")) as kernel:
+                shapes = kernel.import_step(str(fixture))
+                shift = mat4_translate(0.0, 0.0, dz)
+                kernel.export_step(
+                    {name: (shape, shift) for name, shape in shapes.items()},
+                    str(probe_fixture),
+                )
+            probe_model = probe_dir / model_path.name
+            probe_model.write_text(source, encoding="utf-8")
+            probe = build_model(probe_model, options)
+    except (KernelError, OSError, RuntimeError, ValueError) as exc:
+        return False, f"fixture probe failed: {exc}"
+    if not valid(probe, count):
+        errors = [e.message for e in probe.errors]
+        return False, f"fixture probe build invalid: {errors or len(probe.bodies)}"
+    expected = bodies(report)
+    actual = bodies(probe)
+    if set(actual) != set(expected):
+        return False, f"fixture probe bodies {sorted(actual)} != {sorted(expected)}"
+    mismatched = [
+        name
+        for name, orig in expected.items()
+        if not matches(bounds([actual[name]]), _shifted_bounds(orig, dz))
+        or not isclose(actual[name].volume, orig.volume, rel_tol=0.005)
+    ]
+    if mismatched:
+        return False, f"bodies did not follow +{dz:g} mm Z fixture shift: {mismatched}"
+    return True, True
 
 
 def grade(
@@ -159,13 +216,19 @@ def grade(
                     list(unchanged),
                 )
             if "fixture_module" in spec:
-                imported = any(
+                ast_imported = any(
                     isinstance(n, ast.Call)
                     and isinstance(n.func, ast.Attribute)
                     and ast.unparse(n.func) == "Part.import_step"
                     for n in ast.walk(ast.parse(source))
                 )
-                gate("step_import", imported, imported, True)
+                if ast_imported:
+                    imported, detail = _probe_step_fixture(
+                        model_path, source, report, options, count
+                    )
+                else:
+                    imported, detail = False, "missing Part.import_step call"
+                gate("step_import", imported, detail, True)
         if extra:
             extra(gate)
         ok = features(report, {})
