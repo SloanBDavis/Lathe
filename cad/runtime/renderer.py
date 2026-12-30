@@ -1,9 +1,16 @@
 """Orthographic CAD views with shared projection and clipping for both backends."""
 
+import hashlib
+import importlib.metadata
+import importlib.util
+import json
 import logging
+import os
 import subprocess
 import sys
+import tempfile
 from collections.abc import Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import cache
 from pathlib import Path
@@ -18,8 +25,11 @@ from .models import CameraSpec, SectionPlaneSpec
 
 Bodies = Sequence[tuple[str, Tessellation, Vec3 | None]]
 _BACKGROUND = (246, 249, 252)
+_BACKGROUND_NORM = tuple(c / 255.0 for c in _BACKGROUND)
 _INK = (28, 45, 62)
 _ACCENT = (255, 106, 22)
+_LIGHT_DIR = np.array([-0.35, -0.65, 1.0], dtype=np.float64)
+_LIGHT_DIR /= np.linalg.norm(_LIGHT_DIR)
 _DIRECTIONS = {
     "iso": (1, -1, 1),
     "iso_back": (-1, 1, 1),
@@ -30,6 +40,7 @@ _DIRECTIONS = {
     "left": (-1, 0, 0),
     "right": (1, 0, 0),
 }
+_VTK_PROBE_CACHE: dict[tuple[str, str, str, str], bool] = {}
 
 
 def _unit(vector):
@@ -151,31 +162,124 @@ def _geometry(
     )
 
 
+def _prepare_scene(bodies: Bodies, *, compute_normals: bool = False):
+    """Precompute shared indexed triangle/edge buffers once across non-exploded views."""
+    pos_list = []
+    idx_list = []
+    fill_list = []
+    edge_list = []
+    stroke_list = []
+    vert_offset = 0
+    for i, (_name, mesh, color) in enumerate(bodies):
+        verts = mesh.positions
+        pos_list.append(verts)
+        idx_list.append(mesh.indices.astype(np.int64) + vert_offset)
+        vert_offset += len(verts)
+        edges = mesh.edge_positions.reshape(-1, 2, 3)
+        rgb = np.array(
+            color if color is not None else PALETTE[i % len(PALETTE)], dtype=np.float64
+        )[:3]
+        fill_u8 = np.clip(rgb * 255.0, 0.0, 255.0).astype(np.uint8)
+        fill_list.append(np.broadcast_to(fill_u8, (len(mesh.indices), 3)).copy())
+        edge_list.append(edges)
+        stroke_list.append(
+            np.broadcast_to(np.array(_INK, dtype=np.uint8), (len(edges), 3)).copy()
+        )
+    all_positions = np.ascontiguousarray(np.concatenate(pos_list, axis=0), dtype=np.float32)
+    all_indices = np.ascontiguousarray(np.concatenate(idx_list, axis=0), dtype=np.int64)
+    low = all_positions.min(axis=0).astype(np.float64)
+    high = all_positions.max(axis=0).astype(np.float64)
+    center = (low + high) / 2.0
+    all_edges = np.ascontiguousarray(np.concatenate(edge_list, axis=0), dtype=np.float32)
+    all_fills = np.ascontiguousarray(np.concatenate(fill_list, axis=0), dtype=np.uint8)
+    all_strokes = np.ascontiguousarray(np.concatenate(stroke_list, axis=0), dtype=np.uint8)
+    normals = None
+    if compute_normals:
+        v0 = all_positions[all_indices[:, 0]]
+        v1 = all_positions[all_indices[:, 1]]
+        v2 = all_positions[all_indices[:, 2]]
+        normals = np.cross(v1 - v0, v2 - v0).astype(np.float64)
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+    return (
+        all_positions,
+        all_indices,
+        low,
+        high,
+        center,
+        normals,
+        all_fills,
+        all_edges,
+        all_strokes,
+    )
+
+
+def _project_prepared(scene, basis, target, width, height, zoom):
+    (
+        all_positions,
+        all_indices,
+        _low,
+        _high,
+        center,
+        normals,
+        all_fills,
+        all_edges,
+        all_strokes,
+    ) = scene
+    if normals is None:
+        v0 = all_positions[all_indices[:, 0]]
+        v1 = all_positions[all_indices[:, 1]]
+        v2 = all_positions[all_indices[:, 2]]
+        normals = np.cross(v1 - v0, v2 - v0).astype(np.float64)
+        normals /= np.maximum(np.linalg.norm(normals, axis=1, keepdims=True), 1e-15)
+    span = np.abs((all_positions - center) @ basis[:, :2]).max(axis=0)
+    light = (normals @ basis) @ _LIGHT_DIR
+    fills = (
+        (all_fills * (0.57 + 0.49 * np.maximum(0.0, light))[:, None])
+        .clip(0, 255)
+        .astype(np.uint8)
+    )
+    scale = zoom * min(np.array([width * 0.43, height * 0.36]) / np.maximum(span, 1e-9))
+    offset = np.array([width / 2.0, height / 2.0, 0.0], dtype=np.float64)
+    proj_verts = ((all_positions - target) @ basis) * scale + offset
+    tris = proj_verts[all_indices]
+    segs = ((all_edges - target) @ basis) * scale + offset
+    return tris, fills, segs, all_strokes
+
+
 def _rasterize(width, height, triangles, fills, segments, strokes):
     """Sample barycentric depths at pixel centers, then depth-test antialiased lines."""
     pixels = np.full((height, width, 3), _BACKGROUND, dtype=np.uint8)
     depth = np.full((height, width), -np.inf)
-    for triangle, color in zip(triangles, fills):
-        x0, y0 = np.maximum(0, np.floor(triangle[:, :2].min(axis=0)).astype(int))
-        x1, y1 = np.minimum(
-            (width, height), np.ceil(triangle[:, :2].max(axis=0)).astype(int)
+    if len(triangles):
+        xy = triangles[:, :, :2]
+        mins = np.maximum(0, np.floor(xy.min(axis=1)).astype(np.intp))
+        maxs = np.minimum((width, height), np.ceil(xy.max(axis=1)).astype(np.intp))
+        a_all = triangles[:, 0, :]
+        u_all = triangles[:, 1, :] - a_all
+        v_all = triangles[:, 2, :] - a_all
+        dets = u_all[:, 0] * v_all[:, 1] - u_all[:, 1] * v_all[:, 0]
+        active = np.flatnonzero(
+            (maxs[:, 0] > mins[:, 0])
+            & (maxs[:, 1] > mins[:, 1])
+            & (np.abs(dets) >= 1e-10)
         )
-        if x1 <= x0 or y1 <= y0:
-            continue
-        a, b, c = triangle
-        u, v = b - a, c - a
-        det = u[0] * v[1] - u[1] * v[0]
-        if abs(det) < 1e-10:
-            continue
-        y, x = np.ogrid[y0:y1, x0:x1]
-        x, y = x + 0.5 - a[0], y + 0.5 - a[1]
-        s = (x * v[1] - y * v[0]) / det
-        t = (y * u[0] - x * u[1]) / det
-        z = a[2] + s * u[2] + t * v[2]
-        tile = depth[y0:y1, x0:x1]
-        visible = (s >= -1e-9) & (t >= -1e-9) & (s + t <= 1 + 1e-9) & (z > tile)
-        tile[visible] = z[visible]
-        pixels[y0:y1, x0:x1][visible] = color
+        for idx in active.tolist():
+            x0, y0 = mins[idx]
+            x1, y1 = maxs[idx]
+            a = a_all[idx]
+            u = u_all[idx]
+            v = v_all[idx]
+            det = dets[idx]
+            y, x = np.ogrid[y0:y1, x0:x1]
+            x = x + 0.5 - a[0]
+            y = y + 0.5 - a[1]
+            s = (x * v[1] - y * v[0]) / det
+            t = (y * u[0] - x * u[1]) / det
+            z = a[2] + s * u[2] + t * v[2]
+            tile = depth[y0:y1, x0:x1]
+            visible = (s >= -1e-9) & (t >= -1e-9) & (s + t <= 1 + 1e-9) & (z > tile)
+            tile[visible] = z[visible]
+            pixels[y0:y1, x0:x1][visible] = fills[idx]
 
     for (a, b), color in zip(segments, strokes):
         delta = b - a
@@ -183,30 +287,79 @@ def _rasterize(width, height, triangles, fills, segments, strokes):
         if abs(delta[major]) < 1e-9:
             continue
         limit = height if major else width
-        lo, hi = sorted((a[major], b[major]))
+        lo, hi = (a[major], b[major]) if a[major] <= b[major] else (b[major], a[major])
         samples = np.arange(max(0, np.floor(lo)), min(limit, np.ceil(hi))) + 0.5
+        if not len(samples):
+            continue
         t = ((samples - a[major]) / delta[major]).clip(0, 1)
         line = a + t[:, None] * delta
         radius = 1.8 if tuple(color) == _ACCENT else 0.85
+        base_coords = np.floor(line[:, :2]).astype(np.intp)
+        minor = 1 - major
         for shift in range(-2, 3):
-            coords = np.floor(line[:, :2]).astype(int)
-            coords[:, 1 - major] += shift
+            coords = base_coords.copy()
+            coords[:, minor] += shift
             x, y = coords.T
             alpha = (
-                radius + 0.5 - np.abs(coords[:, 1 - major] + 0.5 - line[:, 1 - major])
+                radius + 0.5 - np.abs(coords[:, minor] + 0.5 - line[:, minor])
             ).clip(0, 1)
             valid = np.flatnonzero(
                 (x >= 0) & (x < width) & (y >= 0) & (y < height) & (alpha > 0)
             )
+            if not len(valid):
+                continue
             visible = valid[line[valid, 2] + 1.5 >= depth[y[valid], x[valid]]]
+            if not len(visible):
+                continue
             xx, yy = x[visible], y[visible]
             weight = alpha[visible, None]
             pixels[yy, xx] = weight * color + (1 - weight) * pixels[yy, xx]
     return Image.fromarray(pixels)
 
 
-@cache
+def _vtk_probe_key() -> tuple[str, str, str, str]:
+    try:
+        vtk_version = importlib.metadata.version("vtk")
+    except importlib.metadata.PackageNotFoundError:
+        vtk_version = ""
+    return (
+        sys.executable,
+        vtk_version,
+        os.environ.get("DISPLAY", ""),
+        os.environ.get("VTK_DEFAULT_OPENGL_WINDOW", ""),
+    )
+
+
+def _vtk_probe_cache_path(key: tuple[str, str, str, str]) -> Path:
+    digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
+    return Path(tempfile.gettempdir()) / f"lathe_vtk_probe_{digest}.json"
+
+
+def _invalidate_vtk_probe_cache() -> None:
+    key = _vtk_probe_key()
+    _VTK_PROBE_CACHE.pop(key, None)
+    try:
+        _vtk_probe_cache_path(key).unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _vtk_available():
+    key = _vtk_probe_key()
+    cached = _VTK_PROBE_CACHE.get(key)
+    if cached is not None:
+        return cached
+    cache_path = _vtk_probe_cache_path(key)
+    try:
+        if cache_path.is_file():
+            data = json.loads(cache_path.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("key") == list(key):
+                available = bool(data["available"])
+                _VTK_PROBE_CACHE[key] = available
+                return available
+    except (OSError, ValueError, KeyError):
+        pass
+
     # Some VTK builds abort the process on context creation without an X server.
     probe = """
 import vtkmodules.vtkRenderingOpenGL2
@@ -219,7 +372,7 @@ window.Render()
 raise SystemExit(0 if window.SupportsOpenGL() else 1)
 """
     try:
-        return (
+        available = (
             subprocess.run(
                 [sys.executable, "-c", probe],
                 check=False,
@@ -229,7 +382,241 @@ raise SystemExit(0 if window.SupportsOpenGL() else 1)
             == 0
         )
     except (OSError, subprocess.TimeoutExpired):
-        return False
+        available = False
+
+    _VTK_PROBE_CACHE[key] = available
+    try:
+        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
+        tmp.write_text(
+            json.dumps({"key": list(key), "available": available}),
+            encoding="utf-8",
+        )
+        tmp.replace(cache_path)
+    except OSError:
+        pass
+    return available
+
+
+class _VtkOffscreen:
+    """Lightweight direct VTK offscreen renderer avoiding pyvista/matplotlib import overhead."""
+
+    def __init__(self, width: int, height: int):
+        import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+        from vtkmodules.vtkRenderingCore import (
+            vtkLight,
+            vtkRenderer,
+            vtkRenderWindow,
+            vtkWindowToImageFilter,
+        )
+
+        self.window = vtkRenderWindow()
+        self.window.SetOffScreenRendering(True)
+        self.window.SetMultiSamples(0)
+        self.window.SetSize(width, height)
+        self.renderer = vtkRenderer()
+        self.renderer.SetBackground(*_BACKGROUND_NORM)
+        self.renderer.AutomaticLightCreationOff()
+        light = vtkLight()
+        light.SetLightTypeToCameraLight()
+        light.SetPosition(
+            float(_LIGHT_DIR[0]), float(-_LIGHT_DIR[1]), float(_LIGHT_DIR[2])
+        )
+        light.SetFocalPoint(0.0, 0.0, 0.0)
+        light.SetColor(1.0, 1.0, 1.0)
+        self.renderer.AddLight(light)
+        self.window.AddRenderer(self.renderer)
+        self.w2i = vtkWindowToImageFilter()
+        self.w2i.SetInput(self.window)
+        self.w2i.SetInputBufferTypeToRGB()
+        self.w2i.ReadFrontBufferOff()
+        self.w2i.ShouldRerenderOff()
+
+    def close(self) -> None:
+        self.window.Finalize()
+
+    def build_static_actors(self, scene):
+        """Upload indexed 3D triangles and edges once for reuse across camera views."""
+        from vtkmodules.util.numpy_support import (
+            numpy_to_vtk,
+            numpy_to_vtkIdTypeArray,
+        )
+        from vtkmodules.vtkCommonCore import vtkPoints
+        from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+        from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
+
+        (
+            all_positions,
+            all_indices,
+            _low,
+            _high,
+            _center,
+            _normals,
+            all_fills,
+            all_edges,
+            all_strokes,
+        ) = scene
+        ren = self.renderer
+        ren.RemoveAllViewProps()
+        ren.SetBackground(*_BACKGROUND_NORM)
+
+        pos_arr = np.ascontiguousarray(all_positions, dtype=np.float32)
+        idx_arr = np.ascontiguousarray(all_indices.ravel(), dtype=np.int64)
+        fill_u8 = np.ascontiguousarray(all_fills, dtype=np.uint8)
+        keepalive = [pos_arr, idx_arr, fill_u8]
+
+        tri_poly = vtkPolyData()
+        vpts = vtkPoints()
+        vpts.SetData(numpy_to_vtk(pos_arr, deep=False))
+        tri_poly.SetPoints(vpts)
+        tri_cells = vtkCellArray()
+        tri_cells.SetData(3, numpy_to_vtkIdTypeArray(idx_arr, deep=False))
+        tri_poly.SetPolys(tri_cells)
+        tri_vcolors = numpy_to_vtk(fill_u8, deep=False)
+        tri_vcolors.SetName("colors")
+        tri_poly.GetCellData().SetScalars(tri_vcolors)
+        tri_mapper = vtkPolyDataMapper()
+        tri_mapper.SetInputData(tri_poly)
+        tri_mapper.SetColorModeToDirectScalars()
+        tri_mapper.ScalarVisibilityOn()
+        tri_mapper.StaticOn()
+        tri_actor = vtkActor()
+        tri_actor.SetMapper(tri_mapper)
+        tri_prop = tri_actor.GetProperty()
+        tri_prop.LightingOn()
+        tri_prop.SetInterpolationToFlat()
+        tri_prop.SetAmbient(0.57)
+        tri_prop.SetDiffuse(0.49)
+        tri_prop.SetSpecular(0.0)
+        ren.AddActor(tri_actor)
+
+        edge_actor = None
+        e_vpts = None
+        edge_poly = None
+        e_mapper = None
+        if len(all_edges):
+            edge_pts = np.ascontiguousarray(
+                all_edges.reshape(-1, 3), dtype=np.float32
+            )
+            edge_ids = np.arange(len(edge_pts), dtype=np.int64)
+            stroke_u8 = np.ascontiguousarray(all_strokes, dtype=np.uint8)
+            keepalive.extend((edge_pts, edge_ids, stroke_u8))
+            edge_poly = vtkPolyData()
+            e_vpts = vtkPoints()
+            e_vpts.SetData(numpy_to_vtk(edge_pts, deep=False))
+            edge_poly.SetPoints(e_vpts)
+            e_cells = vtkCellArray()
+            e_cells.SetData(2, numpy_to_vtkIdTypeArray(edge_ids, deep=False))
+            edge_poly.SetLines(e_cells)
+            e_vcolors = numpy_to_vtk(stroke_u8, deep=False)
+            e_vcolors.SetName("colors")
+            edge_poly.GetCellData().SetScalars(e_vcolors)
+            e_mapper = vtkPolyDataMapper()
+            e_mapper.SetInputData(edge_poly)
+            e_mapper.SetColorModeToDirectScalars()
+            e_mapper.ScalarVisibilityOn()
+            e_mapper.StaticOn()
+            edge_actor = vtkActor()
+            edge_actor.SetMapper(e_mapper)
+            e_prop = edge_actor.GetProperty()
+            e_prop.LightingOff()
+            e_prop.SetLineWidth(2.0)
+            ren.AddActor(edge_actor)
+
+        return (
+            edge_actor,
+            keepalive,
+            vpts,
+            tri_poly,
+            tri_mapper,
+            e_vpts,
+            edge_poly,
+            e_mapper,
+        )
+
+    def update_static_positions(self, static_handles, scene) -> None:
+        """Update vertex & edge positions in-place for exploded view without rebuilding actors."""
+        from vtkmodules.util.numpy_support import numpy_to_vtk
+
+        (
+            _edge_actor,
+            keepalive,
+            vpts,
+            tri_poly,
+            tri_mapper,
+            e_vpts,
+            edge_poly,
+            e_mapper,
+        ) = static_handles
+        all_positions = np.ascontiguousarray(scene[0], dtype=np.float32)
+        keepalive[0] = all_positions
+        vpts.SetData(numpy_to_vtk(all_positions, deep=False))
+        vpts.Modified()
+        tri_poly.Modified()
+        tri_mapper.StaticOff()
+        tri_mapper.Update()
+        tri_mapper.StaticOn()
+        if e_vpts is not None and edge_poly is not None and e_mapper is not None:
+            edge_pts = np.ascontiguousarray(scene[7].reshape(-1, 3), dtype=np.float32)
+            keepalive[3] = edge_pts
+            e_vpts.SetData(numpy_to_vtk(edge_pts, deep=False))
+            e_vpts.Modified()
+            edge_poly.Modified()
+            e_mapper.StaticOff()
+            e_mapper.Update()
+            e_mapper.StaticOn()
+
+    def render_static_view(self, static_handles, scene, basis, target, width, height, zoom):
+        from vtkmodules.util.numpy_support import vtk_to_numpy
+
+        edge_actor = static_handles[0]
+        (
+            all_positions,
+            _all_indices,
+            low,
+            high,
+            center,
+            _normals,
+            _all_fills,
+            _all_edges,
+            _all_strokes,
+        ) = scene
+        span = np.abs((all_positions - center) @ basis[:, :2]).max(axis=0)
+        scale = zoom * min(
+            np.array([width * 0.43, height * 0.36]) / np.maximum(span, 1e-9)
+        )
+
+        forward = basis[:, 2]
+        view_up = -basis[:, 1]
+        diag = float(np.linalg.norm(high - low))
+        extent = max(diag, float(max(width, height)) / max(scale, 1e-9))
+        if edge_actor is not None:
+            shift = forward * (1.0 / max(scale, 1e-9))
+            edge_actor.SetPosition(float(shift[0]), float(shift[1]), float(shift[2]))
+
+        cam = self.renderer.GetActiveCamera()
+        cam.ParallelProjectionOn()
+        pos = target + forward * (extent * 2.0)
+        cam.SetPosition(float(pos[0]), float(pos[1]), float(pos[2]))
+        cam.SetFocalPoint(float(target[0]), float(target[1]), float(target[2]))
+        cam.SetViewUp(float(view_up[0]), float(view_up[1]), float(view_up[2]))
+        cam.SetParallelScale(float(height / (2.0 * scale)))
+        cam.SetClippingRange(0.01, extent * 4.0)
+
+        self.window.Render()
+        self.w2i.Modified()
+        self.w2i.Update()
+        img = self.w2i.GetOutput()
+        dims = img.GetDimensions()
+        frame = vtk_to_numpy(img.GetPointData().GetScalars()).reshape(
+            dims[1], dims[0], 3
+        )[::-1]
+        if (
+            frame[:, :, 0].min() == frame[:, :, 0].max()
+            and frame[:, :, 1].min() == frame[:, :, 1].max()
+            and frame[:, :, 2].min() == frame[:, :, 2].max()
+        ):
+            raise RuntimeError("Empty offscreen framebuffer")
+        return Image.fromarray(frame)
 
 
 @contextmanager
@@ -237,11 +624,10 @@ def _backend(width, height):
     plotter = None
     if _vtk_available():
         try:
-            import pyvista as pv
-
-            plotter = pv.Plotter(off_screen=True, window_size=(width, height))
+            plotter = _VtkOffscreen(width, height)
         except (ImportError, OSError, RuntimeError, ValueError):
-            logging.getLogger(__name__).debug("PyVista unavailable", exc_info=True)
+            _invalidate_vtk_probe_cache()
+            logging.getLogger(__name__).debug("VTK offscreen unavailable", exc_info=True)
     try:
         yield plotter
     finally:
@@ -250,101 +636,110 @@ def _backend(width, height):
 
 
 def _offscreen(plotter, width, height, triangles, fills, segments, strokes):
-    import pyvista as pv
+    from vtkmodules.util.numpy_support import (
+        numpy_to_vtk,
+        numpy_to_vtkIdTypeArray,
+        vtk_to_numpy,
+    )
+    from vtkmodules.vtkCommonCore import vtkPoints
+    from vtkmodules.vtkCommonDataModel import vtkCellArray, vtkPolyData
+    from vtkmodules.vtkRenderingCore import vtkActor, vtkPolyDataMapper
 
-    plotter.clear()
-    plotter.set_background(_BACKGROUND)
-    extent = max(width, height)
+    ren = plotter.renderer
+    ren.RemoveAllViewProps()
+    ren.SetBackground(*_BACKGROUND_NORM)
+    extent = float(max(width, height))
     for cells, colors in ((triangles, fills), (segments, strokes)):
-        if not len(cells):
+        ncells = len(cells)
+        if not ncells:
             continue
-        points = cells.reshape(-1, 3).copy()
+        points = np.ascontiguousarray(cells.reshape(-1, 3), dtype=np.float32).copy()
         points[:, 1] = height - points[:, 1]
-        extent = max(extent, np.abs(points[:, 2]).max())
+        extent = max(extent, float(np.abs(points[:, 2]).max()))
         n = cells.shape[1]
-        indices = np.arange(len(points)).reshape(-1, n)
-        if n == 3:
-            data = pv.PolyData.from_regular_faces(points, indices)
-        else:
-            points[:, 2] += 1
-            data = pv.PolyData(
-                points, lines=np.column_stack((np.full(len(cells), 2), indices)).ravel()
-            )
-        plotter.add_mesh(
-            data,
-            scalars=colors,
-            preference="cell",
-            rgb=True,
-            lighting=False,
-            line_width=2,
-            reset_camera=False,
+        if n == 2:
+            points[:, 2] += 1.0
+        poly = vtkPolyData()
+        vpts = vtkPoints()
+        vpts.SetData(numpy_to_vtk(points, deep=True))
+        poly.SetPoints(vpts)
+        cell_array = vtkCellArray()
+        cell_array.SetData(
+            n,
+            numpy_to_vtkIdTypeArray(
+                np.arange(ncells * n, dtype=np.int64), deep=True
+            ),
         )
-    plotter.camera_position = [
-        (width / 2, height / 2, extent * 2),
-        (width / 2, height / 2, 0),
-        (0, 1, 0),
-    ]
-    plotter.enable_parallel_projection()
-    plotter.camera.parallel_scale = height / 2
-    plotter.camera.clipping_range = (0.01, extent * 4)
-    plotter.render()
-    frame = plotter.screenshot(return_img=True)
-    if np.all(frame == frame[0, 0]):
+        if n == 3:
+            poly.SetPolys(cell_array)
+        else:
+            poly.SetLines(cell_array)
+        vcolors = numpy_to_vtk(
+            np.ascontiguousarray(colors, dtype=np.uint8), deep=True
+        )
+        vcolors.SetName("colors")
+        poly.GetCellData().SetScalars(vcolors)
+        mapper = vtkPolyDataMapper()
+        mapper.SetInputData(poly)
+        mapper.SetColorModeToDirectScalars()
+        mapper.ScalarVisibilityOn()
+        actor = vtkActor()
+        actor.SetMapper(mapper)
+        prop = actor.GetProperty()
+        prop.LightingOff()
+        prop.SetLineWidth(2.0)
+        ren.AddActor(actor)
+
+    cam = ren.GetActiveCamera()
+    cam.ParallelProjectionOn()
+    cam.SetPosition(width / 2.0, height / 2.0, extent * 2.0)
+    cam.SetFocalPoint(width / 2.0, height / 2.0, 0.0)
+    cam.SetViewUp(0.0, 1.0, 0.0)
+    cam.SetParallelScale(height / 2.0)
+    cam.SetClippingRange(0.01, extent * 4.0)
+
+    plotter.window.Render()
+    plotter.w2i.Modified()
+    plotter.w2i.Update()
+    img = plotter.w2i.GetOutput()
+    dims = img.GetDimensions()
+    frame = vtk_to_numpy(img.GetPointData().GetScalars()).reshape(
+        dims[1], dims[0], 3
+    )[::-1]
+    if (
+        frame[:, :, 0].min() == frame[:, :, 0].max()
+        and frame[:, :, 1].min() == frame[:, :, 1].max()
+        and frame[:, :, 2].min() == frame[:, :, 2].max()
+    ):
         raise RuntimeError("Empty offscreen framebuffer")
-    return Image.fromarray(frame[:, :, :3])
+    return Image.fromarray(frame)
+
+
+@cache
+def _font_path() -> Path:
+    for candidate in (
+        Path("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+        Path("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+    ):
+        if candidate.is_file():
+            return candidate
+    spec = importlib.util.find_spec("matplotlib")
+    if spec is not None and spec.origin:
+        mpl_font = Path(spec.origin).parent / "mpl-data/fonts/ttf/DejaVuSans.ttf"
+        if mpl_font.is_file():
+            return mpl_font
+    from matplotlib import get_data_path
+
+    return Path(get_data_path()) / "fonts/ttf/DejaVuSans.ttf"
 
 
 @cache
 def _font(size):
     # Pillow's default font lacks the multiplication sign in dimension labels.
-    from matplotlib import get_data_path
-
-    return ImageFont.truetype(
-        Path(get_data_path()) / "fonts/ttf/DejaVuSans.ttf", max(1, round(size))
-    )
+    return ImageFont.truetype(_font_path(), max(1, round(size)))
 
 
-def _view(
-    plotter,
-    bodies,
-    width,
-    height,
-    camera,
-    label,
-    plane=None,
-    highlights=(),
-    explode=False,
-    body_groups: Mapping[str, str] | None = None,
-):
-    positions = np.concatenate([mesh.positions for _, mesh, _ in bodies])
-    low, high = positions.min(axis=0), positions.max(axis=0)
-    center = (low + high) / 2
-    target = center if camera.target is None else np.array(camera.target)
-    basis = _basis(camera, target)
-    geometry = _geometry(
-        bodies,
-        basis,
-        target,
-        center,
-        plane,
-        explode,
-        set(highlights),
-        width,
-        height,
-        camera.zoom,
-        body_groups,
-    )
-    frame = None
-    if plotter is not None:
-        try:
-            frame = _offscreen(plotter, width, height, *geometry)
-        except (OSError, RuntimeError, ValueError, AttributeError):
-            logging.getLogger(__name__).debug(
-                "Offscreen rendering failed", exc_info=True
-            )
-    if frame is None:
-        frame = _rasterize(width, height, *geometry)
-
+def _annotate_frame(frame, width, height, label, basis, low, high):
     draw = ImageDraw.Draw(frame)
     size = max(9, round(min(width, height) * 0.035))
     font = _font(size)
@@ -367,10 +762,140 @@ def _view(
     return frame
 
 
+def _view(
+    plotter,
+    bodies,
+    width,
+    height,
+    camera,
+    label,
+    plane=None,
+    highlights=(),
+    explode=False,
+    body_groups: Mapping[str, str] | None = None,
+    *,
+    prepared_scene=None,
+    static_handles=None,
+):
+    if prepared_scene is not None:
+        _all_pos, _all_idx, low, high, center, *_ = prepared_scene
+    else:
+        positions = np.concatenate([mesh.positions for _, mesh, _ in bodies])
+        low, high = positions.min(axis=0), positions.max(axis=0)
+        center = (low + high) / 2
+    target = center if camera.target is None else np.array(camera.target)
+    basis = _basis(camera, target)
+
+    frame = None
+    if (
+        plotter is not None
+        and static_handles is not None
+        and prepared_scene is not None
+        and plane is None
+        and not highlights
+        and not explode
+    ):
+        try:
+            frame = plotter.render_static_view(
+                static_handles, prepared_scene, basis, target, width, height, camera.zoom
+            )
+        except (OSError, RuntimeError, ValueError, AttributeError):
+            logging.getLogger(__name__).debug(
+                "Static offscreen rendering failed", exc_info=True
+            )
+
+    if frame is None:
+        if (
+            prepared_scene is not None
+            and plane is None
+            and not highlights
+            and not explode
+        ):
+            geometry = _project_prepared(
+                prepared_scene, basis, target, width, height, camera.zoom
+            )
+        else:
+            geometry = _geometry(
+                bodies,
+                basis,
+                target,
+                center,
+                plane,
+                explode,
+                set(highlights),
+                width,
+                height,
+                camera.zoom,
+                body_groups,
+            )
+        if plotter is not None:
+            try:
+                frame = _offscreen(plotter, width, height, *geometry)
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                logging.getLogger(__name__).debug(
+                    "Offscreen rendering failed", exc_info=True
+                )
+        if frame is None:
+            frame = _rasterize(width, height, *geometry)
+
+    return _annotate_frame(frame, width, height, label, basis, low, high)
+
+
 def _save(image, output_path):
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    image.save(output_path, format="PNG")
+    image.save(output_path, format="PNG", compress_level=1)
     return output_path
+
+
+def _prepare_exploded_scene(
+    bodies: Bodies,
+    prepared,
+    body_groups: Mapping[str, str] | None = None,
+):
+    """Build an exploded scene reusing indices, normals, fills, and strokes from prepared."""
+    (
+        _all_positions,
+        all_indices,
+        _low,
+        _high,
+        center,
+        normals,
+        all_fills,
+        _all_edges,
+        all_strokes,
+    ) = prepared
+    offsets = {}
+    if body_groups is not None:
+        groups: dict[str, list[np.ndarray]] = {}
+        for name, mesh, _ in bodies:
+            groups.setdefault(body_groups.get(name, name), []).append(mesh.positions)
+        for group, positions in groups.items():
+            offsets[group] = (np.concatenate(positions).mean(axis=0) - center) * 0.35
+
+    pos_list = []
+    edge_list = []
+    for name, mesh, _color in bodies:
+        if body_groups is None:
+            offset = (mesh.positions.mean(axis=0) - center) * 0.35
+        else:
+            offset = offsets[body_groups.get(name, name)]
+        off32 = np.asarray(offset, dtype=np.float32)
+        pos_list.append(mesh.positions + off32)
+        edge_list.append(mesh.edge_positions.reshape(-1, 2, 3) + off32)
+    all_positions = np.concatenate(pos_list, axis=0)
+    low, high = all_positions.min(axis=0), all_positions.max(axis=0)
+    all_edges = np.concatenate(edge_list, axis=0)
+    return (
+        all_positions,
+        all_indices,
+        low,
+        high,
+        center,
+        normals,
+        all_fills,
+        all_edges,
+        all_strokes,
+    )
 
 
 def render_contact_sheet(
@@ -402,27 +927,90 @@ def render_contact_sheet(
         ("right", "Right"),
         ("iso", "Exploded" if assembly else "Section"),
     ]
+    prepared = _prepare_scene(bodies)
+    _all_pos, _all_idx, orig_low, orig_high, orig_center, *_ = prepared
     with _backend(w, h) as plotter:
-        for i, (preset, label) in enumerate(views):
-            plane = None
-            if i == 5 and not assembly:
-                points = bodies[0][1].positions
-                plane = SectionPlaneSpec(
-                    origin=(points.min(axis=0) + points.max(axis=0)) / 2,
-                    normal=(0, 1, 0),
+        if plotter is not None:
+            static_handles = plotter.build_static_actors(prepared)
+            for i, (preset, label) in enumerate(views):
+                if i == 5 and assembly:
+                    exploded = _prepare_exploded_scene(bodies, prepared, body_groups)
+                    plotter.update_static_positions(static_handles, exploded)
+                    basis = _basis(CameraSpec(preset=preset), orig_center)
+                    try:
+                        frame = _annotate_frame(
+                            plotter.render_static_view(
+                                static_handles, exploded, basis, orig_center, w, h, 1.0
+                            ),
+                            w,
+                            h,
+                            label,
+                            basis,
+                            orig_low,
+                            orig_high,
+                        )
+                    except (OSError, RuntimeError, ValueError, AttributeError):
+                        frame = _view(
+                            plotter,
+                            bodies,
+                            w,
+                            h,
+                            CameraSpec(preset=preset),
+                            label,
+                            None,
+                            explode=True,
+                            body_groups=body_groups,
+                            prepared_scene=prepared,
+                        )
+                else:
+                    plane = None
+                    if i == 5 and not assembly:
+                        points = bodies[0][1].positions
+                        plane = SectionPlaneSpec(
+                            origin=(points.min(axis=0) + points.max(axis=0)) / 2,
+                            normal=(0, 1, 0),
+                        )
+                    frame = _view(
+                        plotter,
+                        bodies,
+                        w,
+                        h,
+                        CameraSpec(preset=preset),
+                        label,
+                        plane,
+                        explode=False,
+                        body_groups=body_groups,
+                        prepared_scene=prepared,
+                        static_handles=static_handles if i < 5 else None,
+                    )
+                sheet.paste(frame, (i % 3 * w, header + i // 3 * h))
+        else:
+            def render_tile(item):
+                i, (preset, label) = item
+                plane = None
+                if i == 5 and not assembly:
+                    points = bodies[0][1].positions
+                    plane = SectionPlaneSpec(
+                        origin=(points.min(axis=0) + points.max(axis=0)) / 2,
+                        normal=(0, 1, 0),
+                    )
+                return i, _view(
+                    None,
+                    bodies,
+                    w,
+                    h,
+                    CameraSpec(preset=preset),
+                    label,
+                    plane,
+                    explode=i == 5 and assembly,
+                    body_groups=body_groups,
+                    prepared_scene=prepared,
                 )
-            frame = _view(
-                plotter,
-                bodies,
-                w,
-                h,
-                CameraSpec(preset=preset),
-                label,
-                plane,
-                explode=i == 5 and assembly,
-                body_groups=body_groups,
-            )
-            sheet.paste(frame, (i % 3 * w, header + i // 3 * h))
+
+            workers = min(6, os.cpu_count() or 1)
+            with ThreadPoolExecutor(max_workers=workers) as pool:
+                for i, frame in pool.map(render_tile, enumerate(views)):
+                    sheet.paste(frame, (i % 3 * w, header + i // 3 * h))
     for x in (w, 2 * w):
         draw.line((x, header, x, height), fill="#ced8e2")
     draw.line((0, header + h, width, header + h), fill="#ced8e2")

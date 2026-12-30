@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import inspect
 import math
-from collections.abc import Iterator, Mapping, Sequence
+import os
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from cad.kernel.protocol import Interference, Kernel, ShapeId, Vec3
+from cad.kernel.protocol import FaceId, Interference, Kernel, ShapeId, Vec3
+
+_DSL_DIR = os.path.dirname(os.path.abspath(__file__))
 
 if TYPE_CHECKING:
     from .assembly import Assembly
@@ -28,17 +30,46 @@ class ExpectationRecord:
     clearances: tuple[Interference, ...] = ()
 
 
+@dataclass(frozen=True)
+class _ProvOp:
+    shape_id: ShapeId
+    previous: tuple[ShapeId, ...]
+    label: str
+    history: Mapping[FaceId, tuple[FaceId, ...]] | Callable[[], Mapping[FaceId, tuple[FaceId, ...]] | None] | None
+
+
+def _shape_face_ids(kernel: Kernel, shape: ShapeId) -> list[int]:
+    fast_ids = getattr(kernel, "_face_ids", None)
+    if fast_ids is not None:
+        return fast_ids(shape)
+    return [face.id for face in kernel.entities(shape, "face")]
+
+
 @dataclass
 class ProvenanceTracker:
     labels: dict[ShapeId, dict[int, str]] = field(default_factory=dict)
     signatures: dict[ShapeId, dict[str, str]] = field(default_factory=dict)
+    _ops: dict[ShapeId, _ProvOp] = field(default_factory=dict)
+    _kernel: Kernel | None = field(default=None, repr=False)
 
-    def record(
-        self, kernel: Kernel, shape: ShapeId, previous: Sequence[ShapeId], label: str
-    ):
-        history = (
-            kernel.last_face_history() if kernel.capabilities().op_history else None
-        )
+    def _record_eager(
+        self,
+        kernel: Kernel,
+        shape: ShapeId,
+        previous: Sequence[ShapeId],
+        label: str,
+        history: Mapping[FaceId, tuple[FaceId, ...]] | None,
+    ) -> None:
+        for prev in previous:
+            if prev not in self.labels and prev in self._ops:
+                self.resolve(prev)
+            if history is None and prev not in self.signatures and prev in self.labels:
+                prev_labels = self.labels[prev]
+                self.signatures[prev] = {
+                    face.signature: prev_labels[face.id]
+                    for face in kernel.entities(prev, "face")
+                    if face.signature and face.id in prev_labels
+                }
         by_id = {i: s for p in previous for i, s in self.labels.get(p, {}).items()}
         by_signature = {
             k: s for p in previous for k, s in self.signatures.get(p, {}).items()
@@ -62,6 +93,92 @@ class ProvenanceTracker:
                 signatures[face.signature] = source
         self.labels[shape] = faces
         self.signatures[shape] = signatures
+
+    def record(
+        self, kernel: Kernel, shape: ShapeId, previous: Sequence[ShapeId], label: str
+    ) -> None:
+        self._kernel = kernel
+        if not kernel.capabilities().op_history:
+            self._record_eager(kernel, shape, previous, label, None)
+            return
+
+        lazy_getter = getattr(kernel, "_take_lazy_history", None)
+        history = (
+            lazy_getter() if lazy_getter is not None else kernel.last_face_history()
+        )
+        prev_tuple = tuple(previous)
+        # Identity rigid transforms can return the same ShapeId; keep prior provenance.
+        if shape in prev_tuple and (shape in self._ops or shape in self.labels):
+            if len(prev_tuple) == 1:
+                return
+            if shape not in self.labels:
+                self.resolve(shape)
+        if prev_tuple and history is None:
+            self._record_eager(kernel, shape, prev_tuple, label, None)
+            return
+        # Register face handles eagerly (O(F), no geometry evaluation) to preserve
+        # deterministic FaceId allocation order across builds without eager descriptors.
+        register_faces = getattr(kernel, "_face_ids", None)
+        if register_faces is not None:
+            register_faces(shape)
+        self._ops[shape] = _ProvOp(shape, prev_tuple, label, history)
+
+    def resolve(self, shape: ShapeId) -> dict[int, str]:
+        if shape in self.labels:
+            return self.labels[shape]
+        if shape not in self._ops or self._kernel is None:
+            return {}
+
+        stack: list[tuple[ShapeId, bool]] = [(shape, False)]
+        visited: set[ShapeId] = set()
+        while stack:
+            sid, ready = stack.pop()
+            if sid in self.labels:
+                continue
+            op = self._ops.get(sid)
+            if op is None:
+                continue
+            if not ready:
+                if sid in visited:
+                    continue
+                visited.add(sid)
+                stack.append((sid, True))
+                for prev in op.previous:
+                    if (
+                        prev not in self.labels
+                        and prev in self._ops
+                        and prev not in visited
+                    ):
+                        stack.append((prev, False))
+                continue
+
+            face_ids = _shape_face_ids(self._kernel, sid)
+            if not op.previous:
+                self.labels[sid] = dict.fromkeys(face_ids, op.label)
+                continue
+
+            by_id = {
+                fid: src
+                for p in op.previous
+                for fid, src in self.labels.get(p, {}).items()
+            }
+            history = op.history() if callable(op.history) else op.history
+            faces: dict[int, str] = {}
+            if history is None:
+                for fid in face_ids:
+                    faces[fid] = by_id.get(fid, op.label)
+            else:
+                for fid in face_ids:
+                    parents = history.get(fid, ())
+                    if len(parents) == 1:
+                        faces[fid] = by_id.get(parents[0], op.label)
+                    elif not parents:
+                        faces[fid] = by_id.get(fid, op.label)
+                    else:
+                        faces[fid] = op.label
+            self.labels[sid] = faces
+
+        return self.labels.get(shape, {})
 
 
 @dataclass
@@ -121,15 +238,18 @@ class BuildContext:
             for _ in range(caller_depth):
                 if frame is not None:
                     frame = frame.f_back
-            model = Path(self.model_file).name if self.model_file else None
+            model = os.path.basename(self.model_file) if self.model_file else None
             fallback = None
+            dirname = os.path.dirname
+            basename = os.path.basename
             while frame is not None:
-                path = Path(frame.f_code.co_filename)
-                if path.parent != Path(__file__).parent:
+                filename = frame.f_code.co_filename
+                if dirname(filename) != _DSL_DIR:
+                    fname = basename(filename)
                     if fallback is None:
-                        fallback = f"{model or path.name}:{frame.f_lineno}"
-                    if model is None or path.name == model:
-                        location = f"{path.name}:{frame.f_lineno}"
+                        fallback = f"{model or fname}:{frame.f_lineno}"
+                    if model is None or fname == model:
+                        location = f"{fname}:{frame.f_lineno}"
                         break
                 frame = frame.f_back
             else:
@@ -141,7 +261,7 @@ class BuildContext:
         self.provenance.record(self.kernel, shape_id, prev_shape_ids, location)
 
     def face_provenance(self, shape_id: ShapeId) -> dict[int, str]:
-        return self.provenance.labels.get(shape_id, {}).copy()
+        return self.provenance.resolve(shape_id).copy()
 
 
 _active: ContextVar[BuildContext] = ContextVar("cad_build")

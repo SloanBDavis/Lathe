@@ -228,10 +228,11 @@ class Assembly:
 
     def _apply(self, world, driven, *, changed_only=False):
         nodes = self.nodes.copy()
+        ctx = current_context()
         for key, node in nodes.items():
             if key in driven:
                 node = replace(node, transform=world[key], parent=None)
-            if not changed_only or world[key] != self._world[key]:
+            if not changed_only or key not in self._world or world[key] != self._world[key]:
                 placed = _place(
                     node.part,
                     world[key],
@@ -240,9 +241,14 @@ class Assembly:
                     node.placed.allow_multi_solid,
                 )
                 node = replace(node, placed=placed)
+            else:
+                ctx.named_parts[key] = node.placed
             nodes[key] = node
         self.nodes = nodes
         self._world = world
+
+    def world_transform(self, name: str) -> Mat4:
+        return self._world[name]
 
     def define_pose(self, name: str, values: Mapping[str, JointValue]) -> Assembly:
         self._solve(self.joints, values)
@@ -266,7 +272,12 @@ class Assembly:
         result.joints = self.joints.copy()
         result.poses = {k: v.copy() for k, v in self.poses.items()}
         result._values = values
-        result._apply(world, driven={j.child for j in self.joints.values()})
+        result._world = self._world.copy()
+        result._apply(
+            world,
+            driven={j.child for j in self.joints.values()},
+            changed_only=True,
+        )
         return result
 
     def adjacent_pairs(
