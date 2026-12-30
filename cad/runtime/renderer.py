@@ -9,9 +9,10 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from functools import cache
 from pathlib import Path
 
@@ -40,7 +41,9 @@ _DIRECTIONS = {
     "left": (-1, 0, 0),
     "right": (1, 0, 0),
 }
-_VTK_PROBE_CACHE: dict[tuple[str, str, str, str], bool] = {}
+_VTK_PROBE_CACHE: dict[tuple[str, ...], tuple[bool, float]] = {}
+_VTK_PROBE_POS_TTL_S = 86400.0
+_VTK_PROBE_NEG_TTL_S = 60.0
 
 
 def _unit(vector):
@@ -317,7 +320,7 @@ def _rasterize(width, height, triangles, fills, segments, strokes):
     return Image.fromarray(pixels)
 
 
-def _vtk_probe_key() -> tuple[str, str, str, str]:
+def _vtk_probe_key() -> tuple[str, ...]:
     try:
         vtk_version = importlib.metadata.version("vtk")
     except importlib.metadata.PackageNotFoundError:
@@ -326,13 +329,39 @@ def _vtk_probe_key() -> tuple[str, str, str, str]:
         sys.executable,
         vtk_version,
         os.environ.get("DISPLAY", ""),
+        os.environ.get("WAYLAND_DISPLAY", ""),
         os.environ.get("VTK_DEFAULT_OPENGL_WINDOW", ""),
+        os.environ.get("LIBGL_ALWAYS_SOFTWARE", ""),
+        os.environ.get("MESA_GL_VERSION_OVERRIDE", ""),
+        os.environ.get("GALLIUM_DRIVER", ""),
     )
 
 
-def _vtk_probe_cache_path(key: tuple[str, str, str, str]) -> Path:
+def _vtk_probe_cache_dir() -> Path:
+    base_env = os.environ.get("XDG_CACHE_HOME")
+    candidates = [
+        (Path(base_env) if base_env else Path.home() / ".cache") / "lathe",
+        Path(tempfile.gettempdir())
+        / f"lathe-vtk-cache-{os.getuid() if hasattr(os, 'getuid') else 'user'}",
+    ]
+    for candidate in candidates:
+        try:
+            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
+            if os.name == "posix":
+                st = candidate.stat()
+                if st.st_uid != os.getuid():
+                    continue
+                if (st.st_mode & 0o077) != 0:
+                    os.chmod(candidate, 0o700)
+            return candidate
+        except OSError:
+            continue
+    return candidates[-1]
+
+
+def _vtk_probe_cache_path(key: tuple[str, ...]) -> Path:
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
-    return Path(tempfile.gettempdir()) / f"lathe_vtk_probe_{digest}.json"
+    return _vtk_probe_cache_dir() / f"vtk_probe_{digest}.json"
 
 
 def _invalidate_vtk_probe_cache() -> None:
@@ -344,20 +373,33 @@ def _invalidate_vtk_probe_cache() -> None:
         pass
 
 
-def _vtk_available():
+def _vtk_available() -> bool:
+    if os.environ.get("CAD_FORCE_SOFTWARE_RENDER") == "1":
+        return False
     key = _vtk_probe_key()
+    now = time.time()
     cached = _VTK_PROBE_CACHE.get(key)
     if cached is not None:
-        return cached
+        avail, expires_at = cached
+        if now < expires_at:
+            return avail
+        _VTK_PROBE_CACHE.pop(key, None)
+
     cache_path = _vtk_probe_cache_path(key)
     try:
         if cache_path.is_file():
             data = json.loads(cache_path.read_text(encoding="utf-8"))
-            if isinstance(data, dict) and data.get("key") == list(key):
-                available = bool(data["available"])
-                _VTK_PROBE_CACHE[key] = available
+            if (
+                isinstance(data, dict)
+                and data.get("key") == list(key)
+                and isinstance(data.get("available"), bool)
+                and isinstance(data.get("expires_at"), (int, float))
+                and now < float(data["expires_at"])
+            ):
+                available = data["available"]
+                _VTK_PROBE_CACHE[key] = (available, float(data["expires_at"]))
                 return available
-    except (OSError, ValueError, KeyError):
+    except (OSError, ValueError, KeyError, TypeError):
         pass
 
     # Some VTK builds abort the process on context creation without an X server.
@@ -371,6 +413,7 @@ window.AddRenderer(vtkRenderer())
 window.Render()
 raise SystemExit(0 if window.SupportsOpenGL() else 1)
 """
+    transient = False
     try:
         available = (
             subprocess.run(
@@ -383,17 +426,42 @@ raise SystemExit(0 if window.SupportsOpenGL() else 1)
         )
     except (OSError, subprocess.TimeoutExpired):
         available = False
+        transient = True
 
-    _VTK_PROBE_CACHE[key] = available
+    if transient:
+        # Never persist transient timeouts or spawn errors as permanent unavailability.
+        return False
+
+    ttl = _VTK_PROBE_POS_TTL_S if available else _VTK_PROBE_NEG_TTL_S
+    expires_at = time.time() + ttl
+    _VTK_PROBE_CACHE[key] = (available, expires_at)
+    tmp_path: Path | None = None
     try:
-        tmp = cache_path.with_suffix(f".{os.getpid()}.tmp")
-        tmp.write_text(
-            json.dumps({"key": list(key), "available": available}),
+        cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            dir=cache_path.parent,
+            prefix=f".{cache_path.name}.",
+            suffix=".tmp",
+            delete=False,
             encoding="utf-8",
-        )
-        tmp.replace(cache_path)
+        ) as handle:
+            tmp_path = Path(handle.name)
+            json.dump(
+                {
+                    "key": list(key),
+                    "available": available,
+                    "expires_at": expires_at,
+                },
+                handle,
+            )
+            handle.flush()
+        os.replace(tmp_path, cache_path)
+        tmp_path = None
     except OSError:
-        pass
+        if tmp_path is not None:
+            with suppress(OSError):
+                tmp_path.unlink(missing_ok=True)
     return available
 
 
@@ -409,30 +477,38 @@ class _VtkOffscreen:
             vtkWindowToImageFilter,
         )
 
+        self.window = None
         self.window = vtkRenderWindow()
-        self.window.SetOffScreenRendering(True)
-        self.window.SetMultiSamples(0)
-        self.window.SetSize(width, height)
-        self.renderer = vtkRenderer()
-        self.renderer.SetBackground(*_BACKGROUND_NORM)
-        self.renderer.AutomaticLightCreationOff()
-        light = vtkLight()
-        light.SetLightTypeToCameraLight()
-        light.SetPosition(
-            float(_LIGHT_DIR[0]), float(-_LIGHT_DIR[1]), float(_LIGHT_DIR[2])
-        )
-        light.SetFocalPoint(0.0, 0.0, 0.0)
-        light.SetColor(1.0, 1.0, 1.0)
-        self.renderer.AddLight(light)
-        self.window.AddRenderer(self.renderer)
-        self.w2i = vtkWindowToImageFilter()
-        self.w2i.SetInput(self.window)
-        self.w2i.SetInputBufferTypeToRGB()
-        self.w2i.ReadFrontBufferOff()
-        self.w2i.ShouldRerenderOff()
+        try:
+            self.window.SetOffScreenRendering(True)
+            self.window.SetMultiSamples(0)
+            self.window.SetSize(width, height)
+            self.renderer = vtkRenderer()
+            self.renderer.SetBackground(*_BACKGROUND_NORM)
+            self.renderer.AutomaticLightCreationOff()
+            light = vtkLight()
+            light.SetLightTypeToCameraLight()
+            light.SetPosition(
+                float(_LIGHT_DIR[0]), float(-_LIGHT_DIR[1]), float(_LIGHT_DIR[2])
+            )
+            light.SetFocalPoint(0.0, 0.0, 0.0)
+            light.SetColor(1.0, 1.0, 1.0)
+            self.renderer.AddLight(light)
+            self.window.AddRenderer(self.renderer)
+            self.w2i = vtkWindowToImageFilter()
+            self.w2i.SetInput(self.window)
+            self.w2i.SetInputBufferTypeToRGB()
+            self.w2i.ReadFrontBufferOff()
+            self.w2i.ShouldRerenderOff()
+        except BaseException:
+            self.close()
+            raise
 
     def close(self) -> None:
-        self.window.Finalize()
+        win = self.window
+        self.window = None
+        if win is not None:
+            win.Finalize()
 
     def build_static_actors(self, scene):
         """Upload indexed 3D triangles and edges once for reuse across camera views."""
@@ -625,14 +701,20 @@ def _backend(width, height):
     if _vtk_available():
         try:
             plotter = _VtkOffscreen(width, height)
-        except (ImportError, OSError, RuntimeError, ValueError):
+        except (ImportError, OSError, RuntimeError, ValueError, AttributeError):
             _invalidate_vtk_probe_cache()
             logging.getLogger(__name__).debug("VTK offscreen unavailable", exc_info=True)
     try:
         yield plotter
     finally:
         if plotter is not None:
-            plotter.close()
+            try:
+                plotter.close()
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                _invalidate_vtk_probe_cache()
+                logging.getLogger(__name__).debug(
+                    "VTK offscreen teardown failed", exc_info=True
+                )
 
 
 def _offscreen(plotter, width, height, triangles, fills, segments, strokes):
@@ -800,9 +882,13 @@ def _view(
                 static_handles, prepared_scene, basis, target, width, height, camera.zoom
             )
         except (OSError, RuntimeError, ValueError, AttributeError):
+            _invalidate_vtk_probe_cache()
             logging.getLogger(__name__).debug(
                 "Static offscreen rendering failed", exc_info=True
             )
+            # Do not fall through to dynamic _offscreen with the same plotter when
+            # static handles are active, because _offscreen clears all view props.
+            plotter = None
 
     if frame is None:
         if (
@@ -832,6 +918,7 @@ def _view(
             try:
                 frame = _offscreen(plotter, width, height, *geometry)
             except (OSError, RuntimeError, ValueError, AttributeError):
+                _invalidate_vtk_probe_cache()
                 logging.getLogger(__name__).debug(
                     "Offscreen rendering failed", exc_info=True
                 )
@@ -930,28 +1017,49 @@ def render_contact_sheet(
     prepared = _prepare_scene(bodies)
     _all_pos, _all_idx, orig_low, orig_high, orig_center, *_ = prepared
     with _backend(w, h) as plotter:
-        if plotter is not None:
-            static_handles = plotter.build_static_actors(prepared)
+        static_handles = None
+        vtk_active = plotter is not None
+        if vtk_active:
+            try:
+                static_handles = plotter.build_static_actors(prepared)
+            except (OSError, RuntimeError, ValueError, AttributeError):
+                _invalidate_vtk_probe_cache()
+                logging.getLogger(__name__).debug(
+                    "VTK static actor setup failed", exc_info=True
+                )
+                vtk_active = False
+                static_handles = None
+
+        if vtk_active:
             for i, (preset, label) in enumerate(views):
+                frame = None
                 if i == 5 and assembly:
-                    exploded = _prepare_exploded_scene(bodies, prepared, body_groups)
-                    plotter.update_static_positions(static_handles, exploded)
-                    basis = _basis(CameraSpec(preset=preset), orig_center)
-                    try:
-                        frame = _annotate_frame(
-                            plotter.render_static_view(
-                                static_handles, exploded, basis, orig_center, w, h, 1.0
-                            ),
-                            w,
-                            h,
-                            label,
-                            basis,
-                            orig_low,
-                            orig_high,
-                        )
-                    except (OSError, RuntimeError, ValueError, AttributeError):
+                    if vtk_active and static_handles is not None:
+                        exploded = _prepare_exploded_scene(bodies, prepared, body_groups)
+                        basis = _basis(CameraSpec(preset=preset), orig_center)
+                        try:
+                            plotter.update_static_positions(static_handles, exploded)
+                            frame = _annotate_frame(
+                                plotter.render_static_view(
+                                    static_handles, exploded, basis, orig_center, w, h, 1.0
+                                ),
+                                w,
+                                h,
+                                label,
+                                basis,
+                                orig_low,
+                                orig_high,
+                            )
+                        except (OSError, RuntimeError, ValueError, AttributeError):
+                            _invalidate_vtk_probe_cache()
+                            logging.getLogger(__name__).debug(
+                                "VTK exploded render failed", exc_info=True
+                            )
+                            vtk_active = False
+                            static_handles = None
+                    if frame is None:
                         frame = _view(
-                            plotter,
+                            None,
                             bodies,
                             w,
                             h,
@@ -970,19 +1078,42 @@ def render_contact_sheet(
                             origin=(points.min(axis=0) + points.max(axis=0)) / 2,
                             normal=(0, 1, 0),
                         )
-                    frame = _view(
-                        plotter,
-                        bodies,
-                        w,
-                        h,
-                        CameraSpec(preset=preset),
-                        label,
-                        plane,
-                        explode=False,
-                        body_groups=body_groups,
-                        prepared_scene=prepared,
-                        static_handles=static_handles if i < 5 else None,
-                    )
+                    if vtk_active and i < 5 and static_handles is not None:
+                        basis = _basis(CameraSpec(preset=preset), orig_center)
+                        try:
+                            frame = _annotate_frame(
+                                plotter.render_static_view(
+                                    static_handles, prepared, basis, orig_center, w, h, 1.0
+                                ),
+                                w,
+                                h,
+                                label,
+                                basis,
+                                orig_low,
+                                orig_high,
+                            )
+                        except (OSError, RuntimeError, ValueError, AttributeError):
+                            _invalidate_vtk_probe_cache()
+                            logging.getLogger(__name__).debug(
+                                "VTK static tile render failed; switching remaining tiles to software",
+                                exc_info=True,
+                            )
+                            vtk_active = False
+                            static_handles = None
+                    if frame is None:
+                        frame = _view(
+                            plotter if (vtk_active and i == 5) else None,
+                            bodies,
+                            w,
+                            h,
+                            CameraSpec(preset=preset),
+                            label,
+                            plane,
+                            explode=False,
+                            body_groups=body_groups,
+                            prepared_scene=prepared,
+                            static_handles=None,
+                        )
                 sheet.paste(frame, (i % 3 * w, header + i // 3 * h))
         else:
             def render_tile(item):

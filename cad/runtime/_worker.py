@@ -236,22 +236,14 @@ def _verify(
 
     if not report.errors:
         report.stage_reached = 2
-        premesh = getattr(kernel, "_premesh_batch", None)
-        if premesh is not None and mesh_config is not None:
-            batch = []
-            for name, part in parts.items():
-                proto = (
-                    assembly.nodes[name].part
-                    if assembly is not None and name in assembly.nodes
-                    else part
-                )
-                batch.append((proto.shape_id, _effective_mesh_options(proto, mesh_config)))
-            premesh(batch)
     entity_cache = _populate_bodies(kernel, parts, shapes, checks, report)
     if report.errors:
         return entity_cache
     _finalize_stage2(ctx, parts, shapes, report)
     return entity_cache
+
+
+_MAX_PROTO_ABS_COORD = 1e11
 
 
 def _transform_tessellation(
@@ -262,32 +254,38 @@ def _transform_tessellation(
 ) -> Tessellation:
     if matrix == mat4_identity():
         return Tessellation(
-            proto.positions,
-            proto.normals,
+            np.asarray(proto.positions, dtype=np.float32),
+            np.asarray(proto.normals, dtype=np.float32),
             proto.indices,
-            proto.edge_positions,
+            np.asarray(proto.edge_positions, dtype=np.float32),
             proto.face_tri_ranges,
             proto.edge_seg_ranges,
             placed_faces,
             placed_edges,
         )
-    m = np.asarray(matrix, dtype=np.float32).reshape(4, 4)
+    # Apply rigid placement in float64 before narrowing to float32 so large
+    # offsetting coordinates cannot collapse before placement.
+    m = np.asarray(matrix, dtype=np.float64).reshape(4, 4)
     rot_t = np.ascontiguousarray(m[:3, :3].T)
     trans = m[:3, 3]
     positions = (
-        proto.positions @ rot_t + trans
+        (np.asarray(proto.positions, dtype=np.float64) @ rot_t + trans).astype(
+            np.float32
+        )
         if len(proto.positions)
-        else proto.positions
+        else np.empty((0, 3), dtype=np.float32)
     )
     normals = (
-        proto.normals @ rot_t
+        (np.asarray(proto.normals, dtype=np.float64) @ rot_t).astype(np.float32)
         if len(proto.normals)
-        else proto.normals
+        else np.empty((0, 3), dtype=np.float32)
     )
     edge_positions = (
-        proto.edge_positions @ rot_t + trans
+        (np.asarray(proto.edge_positions, dtype=np.float64) @ rot_t + trans).astype(
+            np.float32
+        )
         if len(proto.edge_positions)
-        else proto.edge_positions
+        else np.empty((0, 3), dtype=np.float32)
     )
     return Tessellation(
         positions,
@@ -316,21 +314,27 @@ def _effective_mesh_options(part: Part, config) -> MeshOptions:
 
 
 def _tessellate_shape(
-    kernel, shape_id, part: Part, config, *, geometry_only: bool = False
+    kernel,
+    shape_id,
+    part: Part,
+    config,
+    *,
+    geometry_only: bool = False,
+    double_coords: bool = False,
 ) -> Tessellation:
     default_linear = config["linear"]
     default_angular = config["angular"]
     default_relative = bool(config.get("relative", False))
     override_mesh = bool(config.get("override_mesh", False))
-    fn = (
-        getattr(kernel, "_tessellate_geometry", kernel.tessellate)
-        if geometry_only
-        else kernel.tessellate
-    )
+    if geometry_only:
+        fn = getattr(kernel, "_tessellate_geometry", None)
+        if fn is not None:
+            opts = _effective_mesh_options(part, config)
+            return fn(shape_id, options=opts, double_coords=double_coords)
     if part.mesh_options is not None and not override_mesh:
-        return fn(shape_id, options=part.mesh_options)
+        return kernel.tessellate(shape_id, options=part.mesh_options)
     if default_relative:
-        return fn(
+        return kernel.tessellate(
             shape_id,
             options=MeshOptions(
                 linear_deflection=default_linear,
@@ -338,7 +342,24 @@ def _tessellate_shape(
                 relative=True,
             ),
         )
-    return fn(shape_id, default_linear, default_angular)
+    return kernel.tessellate(shape_id, default_linear, default_angular)
+
+
+def _coords_safe_for_proto_transform(proto_mesh: Tessellation, matrix: Mat4) -> bool:
+    if (
+        max(abs(matrix[3]), abs(matrix[7]), abs(matrix[11]))
+        > _MAX_PROTO_ABS_COORD
+    ):
+        return False
+    if (
+        len(proto_mesh.positions)
+        and float(np.max(np.abs(proto_mesh.positions))) > _MAX_PROTO_ABS_COORD
+    ):
+        return False
+    return not (
+        len(proto_mesh.edge_positions)
+        and float(np.max(np.abs(proto_mesh.edge_positions))) > _MAX_PROTO_ABS_COORD
+    )
 
 
 def _meshes(kernel, parts, config, *, assembly: Assembly | None = None, entity_cache=None):
@@ -346,37 +367,56 @@ def _meshes(kernel, parts, config, *, assembly: Assembly | None = None, entity_c
     use_prototypes = (
         assembly is not None and kernel.capabilities().name == "occt"
     )
+    rigid_matrix_fn = getattr(kernel, "_rigid_placement_matrix", None)
+    premesh = getattr(kernel, "_premesh_batch", None)
+    if premesh is not None:
+        batch = []
+        for name, part in parts.items():
+            if use_prototypes and name in assembly.nodes and rigid_matrix_fn is not None:
+                node = assembly.nodes[name]
+                if rigid_matrix_fn(node.part.shape_id, part.shape_id) is not None:
+                    batch.append(
+                        (node.part.shape_id, _effective_mesh_options(node.part, config))
+                    )
+                    continue
+            batch.append((part.shape_id, _effective_mesh_options(part, config)))
+        premesh(batch)
+
     proto_meshes: dict[tuple[int, MeshOptions], Tessellation] = {}
     for name, part in parts.items():
         mesh = None
-        if use_prototypes and name in assembly.nodes:
+        if use_prototypes and name in assembly.nodes and rigid_matrix_fn is not None:
             node = assembly.nodes[name]
-            eff_opts = _effective_mesh_options(node.part, config)
-            proto_key = (node.part.shape_id, eff_opts)
-            proto_mesh = proto_meshes.get(proto_key)
-            if proto_mesh is None:
-                proto_mesh = _tessellate_shape(
-                    kernel,
-                    node.part.shape_id,
-                    node.part,
-                    config,
-                    geometry_only=True,
-                )
-                proto_meshes[proto_key] = proto_mesh
-            if entity_cache is not None and name in entity_cache:
-                placed_faces, placed_edges = entity_cache[name]
-            else:
-                placed_faces = tuple(kernel.entities(part.shape_id, "face"))
-                placed_edges = tuple(kernel.entities(part.shape_id, "edge"))
-            if len(placed_faces) == len(proto_mesh.face_tri_ranges) and len(
-                placed_edges
-            ) == len(proto_mesh.edge_seg_ranges):
-                mesh = _transform_tessellation(
-                    proto_mesh,
-                    assembly.world_transform(name),
-                    placed_faces,
-                    placed_edges,
-                )
+            canonical_matrix = rigid_matrix_fn(node.part.shape_id, part.shape_id)
+            if canonical_matrix is not None:
+                eff_opts = _effective_mesh_options(node.part, config)
+                proto_key = (node.part.shape_id, eff_opts)
+                proto_mesh = proto_meshes.get(proto_key)
+                if proto_mesh is None:
+                    proto_mesh = _tessellate_shape(
+                        kernel,
+                        node.part.shape_id,
+                        node.part,
+                        config,
+                        geometry_only=True,
+                        double_coords=True,
+                    )
+                    proto_meshes[proto_key] = proto_mesh
+                if _coords_safe_for_proto_transform(proto_mesh, canonical_matrix):
+                    if entity_cache is not None and name in entity_cache:
+                        placed_faces, placed_edges = entity_cache[name]
+                    else:
+                        placed_faces = tuple(kernel.entities(part.shape_id, "face"))
+                        placed_edges = tuple(kernel.entities(part.shape_id, "edge"))
+                    if len(placed_faces) == len(proto_mesh.face_tri_ranges) and len(
+                        placed_edges
+                    ) == len(proto_mesh.edge_seg_ranges):
+                        mesh = _transform_tessellation(
+                            proto_mesh,
+                            canonical_matrix,
+                            placed_faces,
+                            placed_edges,
+                        )
         if mesh is None:
             if entity_cache is not None and name in entity_cache and use_prototypes:
                 raw_mesh = _tessellate_shape(
@@ -457,6 +497,7 @@ def _artifacts(
                 pick_entries,
                 report.content_hash,
                 directory / "pick_map.json",
+                return_model=False,
             )
 
         with ThreadPoolExecutor(max_workers=1) as pool:
@@ -479,6 +520,7 @@ def _artifacts(
             pick_entries,
             report.content_hash,
             directory / "pick_map.json",
+            return_model=False,
         )
         report.artifacts.update(glb="model.glb", pick_map="pick_map.json")
 
@@ -818,24 +860,11 @@ def _error(exc, report):
     )
 
 
-def main(*, fast_exit: bool = False):
-    # Hand the session ID to the parent before any model code runs, then
-    # disconnect the descriptor so native output cannot corrupt the ID.
-    os.write(1, f"{os.getpid()}\n".encode())
+def main():
+    # Disconnect stdout from model / native output before executing user code.
     os.dup2(2, 1)
-    standby = len(sys.argv) > 1 and sys.argv[1] == "--standby"
-    if standby:
-        # Pre-import OCCT before blocking for one isolated job.
-        import cad.kernel.occt  # noqa: F401
-
-        raw = sys.stdin.read()
-        if not raw:
-            return
-        config = json.loads(raw)
-        output = Path(config.pop("_result_path"))
-    else:
-        output = Path(sys.argv[1])
-        config = json.load(sys.stdin)
+    output = Path(sys.argv[1])
+    config = json.load(sys.stdin)
     report = BuildReport.model_validate(config["report"])
     value = None
     try:
@@ -857,8 +886,7 @@ def main(*, fast_exit: bool = False):
                     )
                     for rec in kernel.fallbacks()
                 ]
-            if not fast_exit:
-                kernel.close()
+            kernel.close()
     # A script can also raise SystemExit. Preserve its location for the caller.
     except BaseException as exc:  # noqa: BLE001
         report.errors.append(_error(exc, report))
@@ -867,11 +895,7 @@ def main(*, fast_exit: bool = False):
         f'{{"report":{report.model_dump_json()},"value":{json.dumps(value)}}}',
         encoding="utf-8",
     )
-    if fast_exit:
-        # Single-use worker: all files are flushed and closed; skip native
-        # C++ static teardown (~220 ms for OCP.so) and let the OS reclaim memory.
-        os._exit(0)
 
 
 if __name__ == "__main__":
-    main(fast_exit=True)
+    main()

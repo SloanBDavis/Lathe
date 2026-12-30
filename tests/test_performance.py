@@ -1,49 +1,206 @@
-"""Performance benchmarks and optimization parity tests (T029)."""
+"""Performance benchmarks and optimization parity tests (T029 / F024)."""
+
+from __future__ import annotations
 
 import json
 import math
+import subprocess
+import sys
+import time
 from pathlib import Path
 
+import numpy as np
 import pytest
+from OCP.Bnd import Bnd_Box
+from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
+from OCP.BRepBndLib import BRepBndLib
+from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+from OCP.BRepGProp import BRepGProp
+from OCP.GProp import GProp_GProps
+from PIL import Image
 
 from cad.dsl import Assembly, Part, build_context
-from cad.kernel.occt import OcctKernel
+from cad.kernel.occt import OcctKernel, _subshapes
 from cad.kernel.protocol import mat4_multiply, mat4_rotate_axis, mat4_translate
+from cad.runtime.renderer import _invalidate_vtk_probe_cache
 from cad.runtime.sandbox import BuildOptions, build_model, inspect_model_entities
 from examples.humanoid_hand.model import PARAMS
 from examples.humanoid_hand.model import build as build_hand
 
 HAND_MODEL = Path("examples/humanoid_hand/model.py")
 POSES = ("open", "fist", "pinch", "opposition")
+# Independent pre-T029 BRepGProp baseline total solid volume across all 82 hand bodies (mm^3).
+HAND_BASELINE_VOLUME_MM3 = 172796.691311
+
+
+def _run_fresh_parent_build(
+    *, render_views: bool, clear_probe_cache: bool = False
+) -> tuple[dict, float]:
+    """Run build_model in a brand-new Python parent process (no standby, use_cache=False)."""
+    if clear_probe_cache:
+        _invalidate_vtk_probe_cache()
+    code = f"""
+import json
+from pathlib import Path
+from cad.runtime.sandbox import BuildOptions, build_model
+
+rep = build_model(
+    Path({str(HAND_MODEL.resolve())!r}),
+    BuildOptions(use_cache=False, render_views={render_views!r}, timeout_s=30.0),
+)
+print(json.dumps({{
+    "ok": rep.ok,
+    "errors": [e.model_dump() for e in rep.errors],
+    "body_count": len(rep.bodies),
+    "build_time_ms": rep.build_time_ms,
+    "artifacts": rep.artifacts,
+}}))
+"""
+    t0 = time.monotonic()
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    external_ms = (time.monotonic() - t0) * 1000.0
+    assert proc.returncode == 0, f"Fresh parent failed:\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout.strip().splitlines()[-1]), external_ms
+
+
+def _assert_six_view_sheet_valid(sheet_path: Path) -> None:
+    assert sheet_path.is_file()
+    img = np.asarray(Image.open(sheet_path).convert("RGB"))
+    h, w, _ = img.shape
+    header = h // 16
+    tw, th = w // 3, (h - header) // 2
+    bg = np.array([246, 249, 252], dtype=np.uint8)
+    for i in range(6):
+        r, c = i // 3, i % 3
+        tile = img[
+            header + r * th + th // 6 : header + (r + 1) * th - th // 6,
+            c * tw + tw // 6 : (c + 1) * tw - tw // 6,
+        ]
+        non_bg = np.any(np.abs(tile.astype(int) - bg.astype(int)) > 8, axis=-1)
+        assert non_bg.mean() > 0.01, f"Contact sheet tile {i} appears blank"
+
+
+def _direct_solid_volume(shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.VolumeProperties_s(shape, props)
+    return float(props.Mass())
+
+
+def _direct_surface_area(shape) -> float:
+    props = GProp_GProps()
+    BRepGProp.SurfaceProperties_s(shape, props)
+    return float(props.Mass())
+
+
+def _direct_geom_bbox(shape) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
+    box = Bnd_Box()
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
+    return box.CornerMin().Coord(), box.CornerMax().Coord()
+
+
+def _read_glb_body_positions(glb_path: Path) -> list[tuple[str, np.ndarray, np.ndarray]]:
+    raw = glb_path.read_bytes()
+    json_len = int.from_bytes(raw[12:16], "little")
+    doc = json.loads(raw[20 : 20 + json_len].decode("utf-8"))
+    bin_data = raw[20 + json_len + 8 :]
+    bodies = []
+    for mesh in doc["meshes"]:
+        prim = mesh["primitives"][0]
+        p_acc = doc["accessors"][prim["attributes"]["POSITION"]]
+        p_bv = doc["bufferViews"][p_acc["bufferView"]]
+        pts = np.frombuffer(
+            bin_data[p_bv["byteOffset"] : p_bv["byteOffset"] + p_bv["byteLength"]],
+            dtype="<f4",
+        ).reshape(-1, 3)
+        i_acc = doc["accessors"][prim["indices"]]
+        i_bv = doc["bufferViews"][i_acc["bufferView"]]
+        idx = np.frombuffer(
+            bin_data[i_bv["byteOffset"] : i_bv["byteOffset"] + i_bv["byteLength"]],
+            dtype="<u4",
+        ).reshape(-1, 3)
+        bodies.append((mesh["name"], pts, idx))
+    return bodies
 
 
 def test_humanoid_hand_cold_build_with_renders():
-    report = build_model(
-        HAND_MODEL,
-        BuildOptions(use_cache=False, render_views=True, timeout_s=30.0),
+    # First-use probe cache measurement in a fresh parent (reported separately).
+    first_data, first_ext_ms = _run_fresh_parent_build(
+        render_views=True, clear_probe_cache=True
     )
-    assert report.ok is True, report.errors
-    assert len(report.bodies) == 82
-    assert "contact_sheet" in report.artifacts
-    assert Path(report.artifacts["contact_sheet"]).is_file()
-    assert report.build_time_ms <= 5000.0, (
-        f"Expected humanoid_hand cold build with renders <= 5000 ms, "
-        f"got {report.build_time_ms:.1f} ms"
+    assert first_data["ok"] is True, first_data["errors"]
+    assert first_data["body_count"] == 82
+    _assert_six_view_sheet_valid(Path(first_data["artifacts"]["contact_sheet"]))
+
+    # Cached-probe fresh-parent measurement (no standby, use_cache=False).
+    cached_data, cached_ext_ms = _run_fresh_parent_build(
+        render_views=True, clear_probe_cache=False
+    )
+    assert cached_data["ok"] is True, cached_data["errors"]
+    assert cached_data["body_count"] == 82
+    _assert_six_view_sheet_valid(Path(cached_data["artifacts"]["contact_sheet"]))
+
+    assert cached_data["build_time_ms"] <= 5000.0, (
+        f"Expected humanoid_hand cold fresh-parent build with renders <= 5000 ms: "
+        f"cached_probe build_time_ms={cached_data['build_time_ms']:.1f} ms "
+        f"(external={cached_ext_ms:.1f} ms); "
+        f"cold_probe build_time_ms={first_data['build_time_ms']:.1f} ms "
+        f"(external={first_ext_ms:.1f} ms)"
     )
 
 
-def test_humanoid_hand_geometry_and_verification_all_poses():
+def test_humanoid_hand_cold_build_no_render():
+    data, ext_ms = _run_fresh_parent_build(render_views=False)
+    assert data["ok"] is True, data["errors"]
+    assert data["body_count"] == 82
+    assert data["build_time_ms"] <= 3500.0, (
+        f"Expected humanoid_hand cold fresh-parent no-render build <= 3500 ms, "
+        f"got build_time_ms={data['build_time_ms']:.1f} ms (external={ext_ms:.1f} ms)"
+    )
+
+
+def test_humanoid_hand_geometry_verification_and_candidate_filter_all_poses():
     kernel = OcctKernel()
     try:
         with build_context(kernel) as ctx:
             base = build_hand(PARAMS.from_overrides({"pose": "open"}))
             assert all(e.passed for e in ctx.expectations), ctx.expectations
-            ref_total_volume = sum(
-                kernel.mass_properties(node.placed.shape_id).volume
-                for node in base.nodes.values()
-            )
-            assert ref_total_volume > 0.0
+            assert len(base.nodes) == 82
 
+            # Independent BRepGProp per-body & total volume baseline verification.
+            direct_vols = {}
+            for name, node in base.nodes.items():
+                raw = kernel._shapes[node.placed.shape_id]
+                d_vol = _direct_solid_volume(raw)
+                d_area = _direct_surface_area(raw)
+                mp = kernel.mass_properties(node.placed.shape_id)
+                assert mp.volume == pytest.approx(d_vol, rel=1e-6, abs=1e-6)
+                assert mp.surface_area == pytest.approx(d_area, rel=1e-6, abs=1e-6)
+                direct_vols[name] = d_vol
+
+            ref_total_volume = sum(direct_vols.values())
+            assert ref_total_volume == pytest.approx(HAND_BASELINE_VOLUME_MM3, rel=1e-5)
+
+            # Measure candidate generation separately against T029's < 1 ms target.
+            shapes = {name: node.placed.shape_id for name, node in base.nodes.items()}
+            mins = np.empty((len(shapes), 3), dtype=np.float64)
+            maxs = np.empty((len(shapes), 3), dtype=np.float64)
+            for i, sid in enumerate(shapes.values()):
+                bb = kernel._fast_shape_bbox(sid)
+                mins[i] = bb.min_pt
+                maxs[i] = bb.max_pt
+            t0 = time.monotonic()
+            cands = OcctKernel._candidate_body_pairs(mins, maxs, 0.035 + 1e-6)
+            cand_ms = (time.monotonic() - t0) * 1000.0
+            assert len(cands) > 0
+            assert cand_ms < 1.0, f"Candidate generation took {cand_ms:.3f} ms (>= 1.0 ms)"
+
+            # Verify all 4 poses: 82 valid closed single solids, zero collisions, 0.035 mm clearance.
             for pose in POSES:
                 solved = base.solve_pose(pose)
                 assert len(solved.nodes) == 82
@@ -56,7 +213,9 @@ def test_humanoid_hand_geometry_and_verification_all_poses():
                         check.issues,
                     )
                     assert check.solid_count == 1
-                    pose_volume += kernel.mass_properties(node.placed.shape_id).volume
+                    mp = kernel.mass_properties(node.placed.shape_id)
+                    assert mp.volume == pytest.approx(direct_vols[name], rel=1e-6)
+                    pose_volume += mp.volume
                 assert pose_volume == pytest.approx(ref_total_volume, rel=1e-6)
                 assert not solved.check_interferences(clearance_tol=0.035)
                 clearance = solved.check_clearance("index_socket", "index_splay_axle")
@@ -65,24 +224,10 @@ def test_humanoid_hand_geometry_and_verification_all_poses():
         kernel.close()
 
 
-def test_humanoid_hand_cold_build_no_render():
-    report = build_model(
-        HAND_MODEL,
-        BuildOptions(use_cache=False, render_views=False, timeout_s=30.0),
-    )
-    assert report.ok is True, report.errors
-    assert len(report.bodies) == 82
-    assert report.build_time_ms <= 3500.0, (
-        f"Expected humanoid_hand no-render build <= 3500 ms, "
-        f"got {report.build_time_ms:.1f} ms"
-    )
-
-
-def test_lazy_provenance_and_pick_map_parity(tmp_path):
+def test_lazy_provenance_and_pick_map_parity(tmp_path: Path):
     part_model = tmp_path / "multi_op_part.py"
     part_model.write_text(
-        """
-from cad.dsl import Part
+        """from cad.dsl import Part
 
 def build():
     base = Part.box(40, 30, 12, centered=(True, True, True))
@@ -92,40 +237,56 @@ def build():
         encoding="utf-8",
     )
 
-    asm_model = tmp_path / "multi_instance_asm.py"
+    asm_model = tmp_path / "multi_instance_posed_asm.py"
     asm_model.write_text(
-        """
-from cad.dsl import Assembly, Part
+        """from cad.dsl import Assembly, Param, Params, Part
 
-def build():
+class P(Params):
+    pose = Param("rest", description="Assembly pose")
+
+PARAMS = P
+
+def build(params):
     proto = Part.box(20, 12, 8, centered=(True, True, True)).cut(
         Part.cylinder(3, 14).translate(0, 0, -7)
     )
     proto = proto.fillet(proto.edges().parallel_to((0, 0, 1)), 1.0)
     asm = Assembly("instanced")
     asm.add("base_inst", proto)
-    asm.add_instance(
-        "shifted_inst",
-        proto,
-        translate=(35.0, 0.0, 0.0),
+    asm.add_instance("shifted_inst", proto, translate=(35.0, 0.0, 0.0))
+    asm.add_instance("arm", proto, translate=(0.0, 35.0, 5.0), rotate=((0.0, 0.0, 1.0), 60.0))
+    asm.add_revolute_joint(
+        "hinge", "base_inst", "arm", origin=(0.0, 20.0, 0.0), axis=(0.0, 0.0, 1.0)
     )
-    asm.add_instance(
-        "rotated_inst",
-        proto,
-        translate=(0.0, 35.0, 5.0),
-        rotate=((0.0, 0.0, 1.0), 60.0),
-    )
-    return asm
+    asm.define_pose("rest", {"hinge": 0.0})
+    asm.define_pose("bent", {"hinge": 0.6})
+    return asm.solve_pose(params.pose)
 """,
         encoding="utf-8",
     )
 
-    opts = BuildOptions(use_cache=False, render_views=False, timeout_s=30.0)
-    for model_path in (part_model, asm_model):
+    for model_path, overrides in (
+        (part_model, None),
+        (asm_model, {"pose": "rest"}),
+        (asm_model, {"pose": "bent"}),
+    ):
+        opts = BuildOptions(
+            use_cache=False,
+            render_views=False,
+            params_override=overrides,
+            timeout_s=30.0,
+            cache_root=tmp_path / ".cache",
+        )
         report = build_model(model_path, opts)
         assert report.ok is True, report.errors
         pick_map = json.loads(Path(report.artifacts["pick_map"]).read_text("utf-8"))
-        for body in pick_map["bodies"]:
+        glb_bodies = _read_glb_body_positions(Path(report.artifacts["glb"]))
+        assert len(pick_map["bodies"]) == len(glb_bodies)
+
+        for body, (glb_name, glb_pts, glb_idx) in zip(
+            pick_map["bodies"], glb_bodies, strict=True
+        ):
+            assert body["name"] == glb_name
             inspected_faces = inspect_model_entities(
                 model_path, body["name"], "face", opts
             )
@@ -134,19 +295,69 @@ def build():
             )
             assert len(body["faces"]) == len(inspected_faces) > 0
             assert len(body["edges"]) == len(inspected_edges) > 0
-            for pm_face, ins_face in zip(body["faces"], inspected_faces, strict=True):
+
+            # Verify expected source labels are distinct across box / cut / fillet lines.
+            prov_set = {f["provenance"] for f in body["faces"]}
+            assert len(prov_set) >= 3, prov_set
+
+            for (tri_start, tri_count), pm_face, ins_face in zip(
+                body["face_tri_ranges"], body["faces"], inspected_faces, strict=True
+            ):
                 assert pm_face["id"] == ins_face["id"]
+                assert pm_face["kind"] == ins_face["kind"]
+                assert pm_face["geom_type"] == ins_face["geom_type"]
                 assert pm_face["provenance"] == ins_face["provenance"]
                 assert pm_face["provenance"] is not None
                 assert pm_face["signature"] == ins_face["signature"]
-                assert pm_face["centroid"] == pytest.approx(ins_face["centroid"])
-            for pm_edge, ins_edge in zip(body["edges"], inspected_edges, strict=True):
+                assert pm_face["centroid"] == pytest.approx(ins_face["centroid"], abs=1e-5)
+                assert pm_face["area_or_length"] == pytest.approx(
+                    ins_face["area_or_length"], rel=1e-5, abs=1e-5
+                )
+                if ins_face["normal_or_axis"] is not None:
+                    assert pm_face["normal_or_axis"] == pytest.approx(
+                        ins_face["normal_or_axis"], abs=1e-5
+                    )
+                if ins_face["radius"] is not None:
+                    assert pm_face["radius"] == pytest.approx(ins_face["radius"], rel=1e-5)
+                assert pm_face["bbox"]["min_pt"] == pytest.approx(
+                    ins_face["bbox"]["min_pt"], abs=1e-5
+                )
+                assert pm_face["bbox"]["max_pt"] == pytest.approx(
+                    ins_face["bbox"]["max_pt"], abs=1e-5
+                )
+                # Physical highlight triangle alignment with face bbox.
+                face_tris = glb_idx[tri_start : tri_start + tri_count]
+                face_verts = glb_pts[face_tris.ravel()]
+                bb_lo = np.asarray(pm_face["bbox"]["min_pt"])
+                bb_hi = np.asarray(pm_face["bbox"]["max_pt"])
+                assert np.all(face_verts.min(axis=0) >= bb_lo - 0.1)
+                assert np.all(face_verts.max(axis=0) <= bb_hi + 0.1)
+
+            edge_pts = np.asarray(body["edge_positions"], dtype=np.float64).reshape(-1, 2, 3)
+            for (seg_start, seg_count), pm_edge, ins_edge in zip(
+                body["edge_seg_ranges"], body["edges"], inspected_edges, strict=True
+            ):
                 assert pm_edge["id"] == ins_edge["id"]
+                assert pm_edge["geom_type"] == ins_edge["geom_type"]
                 assert pm_edge["signature"] == ins_edge["signature"]
-                assert pm_edge["centroid"] == pytest.approx(ins_edge["centroid"])
+                assert pm_edge["centroid"] == pytest.approx(ins_edge["centroid"], abs=1e-5)
+                assert pm_edge["area_or_length"] == pytest.approx(
+                    ins_edge["area_or_length"], rel=1e-5, abs=1e-5
+                )
+                assert pm_edge["bbox"]["min_pt"] == pytest.approx(
+                    ins_edge["bbox"]["min_pt"], abs=1e-5
+                )
+                assert pm_edge["bbox"]["max_pt"] == pytest.approx(
+                    ins_edge["bbox"]["max_pt"], abs=1e-5
+                )
+                seg_verts = edge_pts[seg_start : seg_start + seg_count].reshape(-1, 3)
+                bb_lo = np.asarray(pm_edge["bbox"]["min_pt"])
+                bb_hi = np.asarray(pm_edge["bbox"]["max_pt"])
+                assert np.all(seg_verts.min(axis=0) >= bb_lo - 0.1)
+                assert np.all(seg_verts.max(axis=0) <= bb_hi + 0.1)
 
 
-def test_per_part_mesh_quality_isolation_on_shared_prototype(tmp_path):
+def test_per_part_mesh_quality_isolation_on_shared_prototype(tmp_path: Path):
     model = tmp_path / "mesh_quality_isolation.py"
     model.write_text(
         """
@@ -155,17 +366,27 @@ from cad.kernel.protocol import mat4_translate
 
 def build():
     cyl = Part.cylinder(10.0, 20.0)
+    cut_cyl = cyl.cut(Part.box(4.0, 4.0, 5.0).translate(0.0, 0.0, 16.0))
     fine = cyl.with_mesh_quality(linear_deflection=0.01)
     coarse = cyl.with_mesh_quality(linear_deflection=0.5)
+    coarse_cut = cut_cyl.with_mesh_quality(linear_deflection=0.5)
     asm = Assembly("mesh_iso")
     asm.add("fine_cyl", fine, mat4_translate(0.0, 0.0, 0.0))
     asm.add("coarse_cyl", coarse, mat4_translate(40.0, 0.0, 0.0))
+    asm.add("coarse_cut", coarse_cut, mat4_translate(80.0, 0.0, 0.0))
+    asm.add("fine_cyl_after", fine, mat4_translate(120.0, 0.0, 0.0))
     return asm
 """,
         encoding="utf-8",
     )
     report = build_model(
-        model, BuildOptions(use_cache=False, render_views=False, timeout_s=30.0)
+        model,
+        BuildOptions(
+            use_cache=False,
+            render_views=False,
+            timeout_s=30.0,
+            cache_root=tmp_path / ".cache",
+        ),
     )
     assert report.ok is True, report.errors
     pick_map = json.loads(Path(report.artifacts["pick_map"]).read_text("utf-8"))
@@ -173,6 +394,7 @@ def build():
         b["name"]: sum(count for _start, count in b["face_tri_ranges"])
         for b in pick_map["bodies"]
     }
+    assert tri_counts["fine_cyl"] == tri_counts["fine_cyl_after"]
     assert tri_counts["fine_cyl"] > tri_counts["coarse_cyl"] * 1.5, tri_counts
     assert tri_counts["fine_cyl"] - tri_counts["coarse_cyl"] >= 100, tri_counts
 
@@ -183,22 +405,16 @@ def test_broad_phase_interference_parity():
         with build_context(kernel):
             unit = Part.box(10.0, 10.0, 10.0)
             asm = Assembly("grid30")
-            # 6 x 5 grid = 30 bodies spaced 25 mm apart (15 mm nominal gap).
             for r in range(5):
                 for c in range(6):
                     name = f"b_{r}_{c}"
                     x = c * 25.0
                     y = r * 25.0
                     z = 0.0
-                    # Two deliberate colliding pairs:
-                    # (b_0_1 overlaps b_0_0 by 2 mm along X)
-                    # (b_2_3 overlaps b_2_2 by 1.5 mm along X, rotated slightly)
                     if (r, c) == (0, 1):
                         x = 8.0
                     elif (r, c) == (2, 3):
                         x = 2 * 25.0 + 8.5
-                    # Two deliberate tight-clearance pairs (gap = 0.02 mm < 0.05 mm):
-                    # (b_1_1 near b_1_0) and (b_4_4 near b_4_3)
                     elif (r, c) == (1, 1):
                         x = 10.02
                     elif (r, c) == (4, 4):
@@ -215,33 +431,42 @@ def test_broad_phase_interference_parity():
             assert len(shapes) == 30
             tol = 0.05
             fast_results = kernel.interference(shapes, clearance_tol=tol)
-            fast_by_pair = {
-                frozenset((p.part_a, p.part_b)): p for p in fast_results
-            }
 
-            # Ground-truth O(N^2) pairwise min_distance check.
+            # Independent ground-truth O(N^2) pairwise whole-solid BRepExtrema + BRepAlgoAPI_Common.
             names = list(shapes)
-            expected_by_pair = {}
+            expected = []
             for i in range(len(names)):
                 for j in range(i + 1, len(names)):
                     na, nb = names[i], names[j]
-                    gap = kernel.min_distance(shapes[na], shapes[nb]).distance
-                    if gap < tol - 1e-9:
+                    sa = kernel._shapes[shapes[na]]
+                    sb = kernel._shapes[shapes[nb]]
+                    solids_a = _subshapes(sa, "solid")
+                    solids_b = _subshapes(sb, "solid")
+                    gap = math.inf
+                    for s1 in solids_a:
+                        for s2 in solids_b:
+                            q = BRepExtrema_DistShapeShape(s1, s2)
+                            assert q.IsDone() and q.NbSolution()
+                            gap = min(gap, float(q.Value()))
+                    if gap <= 1e-6 or gap < tol - 1e-9:
                         if gap <= 1e-6:
-                            common = kernel.boolean(
-                                "intersect", shapes[na], [shapes[nb]]
-                            )
-                            overlap = kernel.mass_properties(common).volume
+                            common = BRepAlgoAPI_Common(sa, sb)
+                            assert common.IsDone()
+                            overlap = _direct_solid_volume(common.Shape())
                         else:
                             overlap = 0.0
                         if overlap > 1e-6 or gap < tol - 1e-9:
-                            expected_by_pair[frozenset((na, nb))] = (overlap, gap)
+                            expected.append((na, nb, overlap, gap))
 
-            assert len(expected_by_pair) == 4
-            assert set(fast_by_pair) == set(expected_by_pair)
-            for pair, (exp_vol, exp_gap) in expected_by_pair.items():
-                got = fast_by_pair[pair]
-                assert got.overlap_volume == pytest.approx(exp_vol, rel=1e-4, abs=1e-5)
-                assert got.min_distance == pytest.approx(exp_gap, abs=1e-5)
+            # Exact ordered match, no duplicates, tight numerical tolerances.
+            assert len(expected) == 4
+            assert len(fast_results) == len(expected)
+            assert len({(p.part_a, p.part_b) for p in fast_results}) == len(fast_results)
+            for got, (exp_a, exp_b, exp_vol, exp_gap) in zip(
+                fast_results, expected, strict=True
+            ):
+                assert (got.part_a, got.part_b) == (exp_a, exp_b)
+                assert got.overlap_volume == pytest.approx(exp_vol, rel=1e-5, abs=1e-6)
+                assert got.min_distance == pytest.approx(exp_gap, abs=1e-6)
     finally:
         kernel.close()

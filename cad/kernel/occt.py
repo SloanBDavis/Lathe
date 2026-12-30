@@ -13,7 +13,7 @@ import OCP
 from OCP.Bnd import Bnd_Box
 from OCP.BOPAlgo import BOPAlgo_ArgumentAnalyzer
 from OCP.BRep import BRep_Builder, BRep_Tool
-from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
+from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Curve2d, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import BRepAlgoAPI_Common
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
@@ -33,6 +33,7 @@ from OCP.BRepPrimAPI import (
     BRepPrimAPI_MakeSphere,
 )
 from OCP.BRepTools import BRepTools, BRepTools_WireExplorer
+from OCP.BRepTopAdaptor import BRepTopAdaptor_FClass2d
 from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
 )
@@ -40,15 +41,19 @@ from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as S
 from OCP.collections import List_TopoDS_Shape
 from OCP.Extrema import Extrema_ExtAlgo_Tree, Extrema_ExtFlag_MIN
 from OCP.GeomAbs import GeomAbs_Circle, GeomAbs_Line
-from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Trsf
+from OCP.gp import gp_Ax1, gp_Ax3, gp_Dir, gp_Pln, gp_Pnt, gp_Pnt2d, gp_Trsf
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
+    TopAbs_FORWARD,
     TopAbs_IN,
+    TopAbs_ON,
+    TopAbs_OUT,
     TopAbs_REVERSED,
     TopAbs_SHELL,
     TopAbs_SOLID,
+    TopAbs_UNKNOWN,
     TopAbs_VERTEX,
     TopAbs_WIRE,
 )
@@ -56,15 +61,7 @@ from OCP.TopExp import TopExp, TopExp_Explorer
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Compound
 
-from . import (
-    _occt_bop,
-    _occt_curves,
-    _occt_features,
-    _occt_hlr,
-    _occt_interop,
-    _occt_queries,
-    _occt_surfaces,
-)
+from . import _occt_bop, _occt_features, _occt_interop
 from .protocol import (
     BBox,
     CoonsStyle,
@@ -318,20 +315,61 @@ def _shape_list(shapes):
     return result
 
 
-def _bbox(shape, *, use_triangulation: bool = False):
+def _bbox(shape):
+    """Exact geometry-only enclosing bounding box (never uses display triangulation)."""
     box = Bnd_Box()
-    BRepBndLib.AddOptimal_s(shape, box, use_triangulation, False)
+    BRepBndLib.AddOptimal_s(shape, box, False, False)
     if box.IsVoid():
-        BRepBndLib.Add_s(shape, box)
+        BRepBndLib.Add_s(shape, box, False)
     return BBox(box.CornerMin().Coord(), box.CornerMax().Coord())
 
 
 def _fast_bbox(shape):
+    """Conservative geometry-only enclosing bounding box (independent of display meshing)."""
     box = Bnd_Box()
-    BRepBndLib.Add_s(shape, box)
+    BRepBndLib.Add_s(shape, box, False)
     if box.IsVoid():
         BRepBndLib.AddOptimal_s(shape, box, False, False)
     return BBox(box.CornerMin().Coord(), box.CornerMax().Coord())
+
+
+def _is_unit_proper_rigid(tr: gp_Trsf, tol: float = 1e-12) -> bool:
+    """Return True iff tr is an orientation-preserving, unit-scale rigid isometry."""
+    if tr.IsNegative():
+        return False
+    if abs(float(tr.ScaleFactor()) - 1.0) > tol:
+        return False
+    r00 = float(tr.Value(1, 1))
+    r01 = float(tr.Value(1, 2))
+    r02 = float(tr.Value(1, 3))
+    r10 = float(tr.Value(2, 1))
+    r11 = float(tr.Value(2, 2))
+    r12 = float(tr.Value(2, 3))
+    r20 = float(tr.Value(3, 1))
+    r21 = float(tr.Value(3, 2))
+    r22 = float(tr.Value(3, 3))
+    return (
+        abs(r00 * r00 + r10 * r10 + r20 * r20 - 1.0) <= tol
+        and abs(r01 * r01 + r11 * r11 + r21 * r21 - 1.0) <= tol
+        and abs(r02 * r02 + r12 * r12 + r22 * r22 - 1.0) <= tol
+        and abs(r00 * r01 + r10 * r11 + r20 * r21) <= tol
+        and abs(r00 * r02 + r10 * r12 + r20 * r22) <= tol
+        and abs(r01 * r02 + r11 * r12 + r21 * r22) <= tol
+    )
+
+
+def _arc_sinc_factor(du: float) -> float:
+    """Compute sin(du/2) / (du/2) accurately for 0 < du <= 2*pi without cutoff drift."""
+    half = 0.5 * du
+    if abs(du - math.tau) <= 1e-15:
+        return 0.0
+    if half < 1e-4:
+        h2 = half * half
+        return 1.0 - h2 / 6.0 + (h2 * h2) / 120.0
+    if du > math.pi:
+        half_rem = 0.5 * (math.tau - du)
+        return math.sin(max(0.0, half_rem)) / half
+    return math.sin(half) / half
 
 
 def _circle_arc_bbox_from_frame(
@@ -351,7 +389,7 @@ def _circle_arc_bbox_from_frame(
     u0: float,
     u1: float,
 ) -> BBox:
-    if u1 - u0 >= math.tau - 1e-7:
+    if u1 - u0 >= math.tau - 1e-14:
         hx = r * math.sqrt(max(0.0, 1.0 - dx * dx))
         hy = r * math.sqrt(max(0.0, 1.0 - dy * dy))
         hz = r * math.sqrt(max(0.0, 1.0 - dz * dz))
@@ -361,7 +399,9 @@ def _circle_arc_bbox_from_frame(
     for uc, vc in ((ux, vx), (uy, vy), (uz, vz)):
         if abs(uc) > 1e-12 or abs(vc) > 1e-12:
             base_a = math.atan2(vc, uc)
-            ang = base_a + (math.floor((u0 - base_a) * inv_pi) + 1) * math.pi
+            ang = base_a + math.floor((u0 - base_a) * inv_pi) * math.pi
+            while ang <= u0:
+                ang += math.pi
             while ang < u1:
                 angles.append(ang)
                 ang += math.pi
@@ -386,11 +426,12 @@ def _circle_edge_props(
 ) -> tuple[Vec3, float, Vec3, float, BBox, tuple[float, ...]] | None:
     """Exact closed-form centroid, length, axis, radius, AABB, and local frame for a 3D circular edge."""
     curve = BRepAdaptor_Curve(edge)
-    if curve.GetType().name != "GeomAbs_Circle":
+    if curve.GetType() != GeomAbs_Circle:
         return None
     u0 = float(curve.FirstParameter())
     u1 = float(curve.LastParameter())
-    if not (math.isfinite(u0) and math.isfinite(u1)) or u1 <= u0:
+    du = u1 - u0
+    if not (math.isfinite(u0) and math.isfinite(u1)) or du <= 0.0 or du > math.tau + 1e-12:
         return None
     circ = curve.Circle()
     r = float(circ.Radius())
@@ -399,14 +440,12 @@ def _circle_edge_props(
     dx, dy, dz = pos.Direction().Coord()
     ux, uy, uz = pos.XDirection().Coord()
     vx, vy, vz = pos.YDirection().Coord()
-    du = u1 - u0
     length = r * du
-    if du >= math.tau - 1e-7:
-        cent = (cx, cy, cz)
-    else:
-        ku = r * (math.sin(u1) - math.sin(u0)) / du
-        kv = r * (math.cos(u0) - math.cos(u1)) / du
-        cent = (cx + ku * ux + kv * vx, cy + ku * uy + kv * vy, cz + ku * uz + kv * vz)
+    um = 0.5 * (u0 + u1)
+    s_factor = _arc_sinc_factor(du)
+    ku = r * s_factor * math.cos(um)
+    kv = r * s_factor * math.sin(um)
+    cent = (cx + ku * ux + kv * vx, cy + ku * uy + kv * vy, cz + ku * uz + kv * vz)
     bbox = _circle_arc_bbox_from_frame(
         cx, cy, cz, ux, uy, uz, vx, vy, vz, dx, dy, dz, r, u0, u1
     )
@@ -419,64 +458,397 @@ def _circle_edge_bbox(edge) -> BBox | None:
     return res[4] if res is not None else None
 
 
-def _cylinder_rect_props(
-    face, cyl
-) -> tuple[Vec3, float, BBox, tuple[float, ...]] | None:
-    """Exact centroid, area, AABB, and local frame for an untrimmed [u0,u1]x[v0,v1] cylinder face."""
-    w_exp = TopExp_Explorer(face, TopAbs_WIRE)
-    if not w_exp.More():
-        return None
-    w_exp.Next()
-    if w_exp.More():
-        return None
-    ax_dir = cyl.Axis().Direction()
-    ncirc = 0
-    nline = 0
+def _edge_exact_geom_bbox(edge) -> BBox:
+    curve = BRepAdaptor_Curve(edge)
+    ctype = curve.GetType()
+    if ctype == GeomAbs_Line:
+        u0 = float(curve.FirstParameter())
+        u1 = float(curve.LastParameter())
+        if math.isfinite(u0) and math.isfinite(u1) and u1 >= u0:
+            p1 = curve.Value(u0).Coord()
+            p2 = curve.Value(u1).Coord()
+            return BBox(
+                (min(p1[0], p2[0]), min(p1[1], p2[1]), min(p1[2], p2[2])),
+                (max(p1[0], p2[0]), max(p1[1], p2[1]), max(p1[2], p2[2])),
+            )
+    elif ctype == GeomAbs_Circle:
+        bb = _circle_edge_bbox(edge)
+        if bb is not None:
+            return bb
+    return _bbox(edge)
+
+
+def _face_boundary_geom_bbox(face) -> tuple[list[float], list[float]] | None:
+    lo = [math.inf, math.inf, math.inf]
+    hi = [-math.inf, -math.inf, -math.inf]
+    any_geom = False
+    for edge in _subshapes(face, "edge"):
+        if BRep_Tool.Degenerated_s(edge):
+            continue
+        any_geom = True
+        bb = _edge_exact_geom_bbox(edge)
+        for k in range(3):
+            lo[k] = min(lo[k], bb.min_pt[k])
+            hi[k] = max(hi[k], bb.max_pt[k])
+    for vertex in _subshapes(face, "vertex"):
+        any_geom = True
+        px, py, pz = BRep_Tool.Pnt_s(vertex).Coord()
+        lo[0] = min(lo[0], px)
+        hi[0] = max(hi[0], px)
+        lo[1] = min(lo[1], py)
+        hi[1] = max(hi[1], py)
+        lo[2] = min(lo[2], pz)
+        hi[2] = max(hi[2], pz)
+    return (lo, hi) if any_geom else None
+
+
+def _plane_face_exact_bbox(
+    face,
+) -> tuple[BBox, tuple[tuple[Vec3, ...], tuple[tuple[float, ...], ...]] | None]:
+    """Exact geometry-only AABB for a planar face (and analytic boundary primitives when lines/circles)."""
+    pts: list[Vec3] = []
+    circles: list[tuple[float, ...]] = []
+    all_analytic = True
+    min_x = min_y = min_z = math.inf
+    max_x = max_y = max_z = -math.inf
     for edge in _subshapes(face, "edge"):
         if BRep_Tool.Degenerated_s(edge):
             continue
         curve = BRepAdaptor_Curve(edge)
         ctype = curve.GetType()
+        if ctype == GeomAbs_Line:
+            u0 = float(curve.FirstParameter())
+            u1 = float(curve.LastParameter())
+            if not (math.isfinite(u0) and math.isfinite(u1)) or u1 < u0:
+                all_analytic = False
+                break
+            p1 = curve.Value(u0).Coord()
+            p2 = curve.Value(u1).Coord()
+            pts.append(p1)
+            pts.append(p2)
+            min_x = min(min_x, p1[0], p2[0])
+            max_x = max(max_x, p1[0], p2[0])
+            min_y = min(min_y, p1[1], p2[1])
+            max_y = max(max_y, p1[1], p2[1])
+            min_z = min(min_z, p1[2], p2[2])
+            max_z = max(max_z, p1[2], p2[2])
+        elif ctype == GeomAbs_Circle:
+            cprops = _circle_edge_props(edge)
+            if cprops is None:
+                all_analytic = False
+                break
+            _cent, _len, caxis, _r, cbb, cframe = cprops
+            circles.append((*cframe, caxis[0], caxis[1], caxis[2]))
+            min_x = min(min_x, cbb.min_pt[0])
+            max_x = max(max_x, cbb.max_pt[0])
+            min_y = min(min_y, cbb.min_pt[1])
+            max_y = max(max_y, cbb.max_pt[1])
+            min_z = min(min_z, cbb.min_pt[2])
+            max_z = max(max_z, cbb.max_pt[2])
+        else:
+            all_analytic = False
+            break
+    if all_analytic and (pts or circles):
+        for vertex in _subshapes(face, "vertex"):
+            vp = BRep_Tool.Pnt_s(vertex).Coord()
+            pts.append(vp)
+            min_x = min(min_x, vp[0])
+            max_x = max(max_x, vp[0])
+            min_y = min(min_y, vp[1])
+            max_y = max(max_y, vp[1])
+            min_z = min(min_z, vp[2])
+            max_z = max(max_z, vp[2])
+        return BBox((min_x, min_y, min_z), (max_x, max_y, max_z)), (
+            tuple(pts),
+            tuple(circles),
+        )
+    return _bbox(face), None
+
+
+def _sphere_face_exact_bbox(face, sph) -> BBox:
+    """Exact analytic geometry-only AABB for any trimmed/rotated sphere face."""
+    eb = _face_boundary_geom_bbox(face)
+    if eb is None:
+        return _bbox(face)
+    lo, hi = eb
+    pos = sph.Position()
+    cx, cy, cz = pos.Location().Coord()
+    ux, uy, uz = pos.XDirection().Coord()
+    vx, vy, vz = pos.YDirection().Coord()
+    dx, dy, dz = pos.Direction().Coord()
+    r = float(sph.Radius())
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+    if not (math.isfinite(u0) and math.isfinite(u1) and math.isfinite(v0) and math.isfinite(v1)):
+        return _bbox(face)
+    fclass = None
+    U = (ux, uy, uz)
+    V = (vx, vy, vz)
+    D = (dx, dy, dz)
+    for axis in range(3):
+        for sign in (-1.0, 1.0):
+            pt = [cx, cy, cz]
+            pt[axis] += r * sign
+            if (sign < 0.0 and pt[axis] >= lo[axis] - 1e-12) or (
+                sign > 0.0 and pt[axis] <= hi[axis] + 1e-12
+            ):
+                continue
+            lx = U[axis] * sign
+            ly = V[axis] * sign
+            lz = D[axis] * sign
+            v_cand = math.asin(max(-1.0, min(1.0, lz)))
+            if v_cand < v0 - 1e-7 or v_cand > v1 + 1e-7:
+                continue
+            if abs(v_cand) >= 0.5 * math.pi - 1e-9:
+                # Near parametric pole: fall back to exact geometry-only AddOptimal.
+                return _bbox(face)
+            u_raw = math.atan2(ly, lx)
+            u_c = u_raw + math.floor((u0 - u_raw) / math.tau) * math.tau
+            while u_c < u0 - 1e-7:
+                u_c += math.tau
+            while u_c <= u1 + 1e-7:
+                if fclass is None:
+                    fclass = BRepTopAdaptor_FClass2d(face, 1e-7)
+                st = fclass.Perform(gp_Pnt2d(u_c, v_cand))
+                if st in (TopAbs_IN, TopAbs_ON):
+                    for k in range(3):
+                        lo[k] = min(lo[k], pt[k])
+                        hi[k] = max(hi[k], pt[k])
+                    break
+                if st != TopAbs_OUT:
+                    return _bbox(face)
+                u_c += math.tau
+    return BBox((lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2]))
+
+
+def _torus_face_exact_bbox(face, tor) -> BBox:
+    """Exact analytic geometry-only AABB for any trimmed/rotated torus face."""
+    R = float(tor.MajorRadius())
+    r = float(tor.MinorRadius())
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+    if not (
+        math.isfinite(u0)
+        and math.isfinite(u1)
+        and math.isfinite(v0)
+        and math.isfinite(v1)
+    ):
+        return _bbox(face)
+    # Stationary-point formula requires R + r*cos(v) > 0 everywhere on [v0, v1].
+    if R <= r + 1e-9:
+        min_cos_v = min(math.cos(v0), math.cos(v1))
+        # Check if any odd multiple of pi lies inside [v0, v1].
+        k_pi = math.ceil((v0 - math.pi) / math.tau)
+        if v0 <= math.pi + k_pi * math.tau <= v1:
+            min_cos_v = -1.0
+        if R + r * min_cos_v <= 1e-9:
+            return _bbox(face)
+    eb = _face_boundary_geom_bbox(face)
+    if eb is None:
+        return _bbox(face)
+    lo, hi = eb
+    pos = tor.Position()
+    cx, cy, cz = pos.Location().Coord()
+    ux, uy, uz = pos.XDirection().Coord()
+    vx, vy, vz = pos.YDirection().Coord()
+    dx, dy, dz = pos.Direction().Coord()
+    fclass = None
+    U = (ux, uy, uz)
+    V = (vx, vy, vz)
+    D = (dx, dy, dz)
+    C = (cx, cy, cz)
+    for k in range(3):
+        a, b, c = U[k], V[k], D[k]
+        s = math.hypot(a, b)
+        if s < 1e-12:
+            # Torus axis is aligned with coordinate axis k: height C[k] + r*c*sin(v)
+            # is independent of u. Check if v = +/- pi/2 is interior to the face.
+            um = 0.5 * (u0 + u1)
+            for v_ext in (-0.5 * math.pi, 0.5 * math.pi):
+                v_c = v_ext + math.floor((v0 - v_ext) / math.tau) * math.tau
+                while v_c < v0 - 1e-7:
+                    v_c += math.tau
+                if v_c <= v1 + 1e-7:
+                    val = C[k] + r * c * math.sin(v_ext)
+                    if val < lo[k] - 1e-12 or val > hi[k] + 1e-12:
+                        if fclass is None:
+                            fclass = BRepTopAdaptor_FClass2d(face, 1e-7)
+                        st = fclass.Perform(gp_Pnt2d(um, v_c))
+                        if st in (TopAbs_IN, TopAbs_ON):
+                            lo[k] = min(lo[k], val)
+                            hi[k] = max(hi[k], val)
+                        else:
+                            # Could be a notched torus where u_mid misses the ring;
+                            # fall back to exact geometry-only AddOptimal.
+                            return _bbox(face)
+            continue
+        u_base = math.atan2(b, a)
+        for u_s, s_signed in ((u_base, s), (u_base + math.pi, -s)):
+            u_c = u_s + math.floor((u0 - u_s) / math.tau) * math.tau
+            while u_c < u0 - 1e-7:
+                u_c += math.tau
+            while u_c <= u1 + 1e-7:
+                v_base = math.atan2(c, s_signed)
+                for v_s in (v_base, v_base + math.pi):
+                    v_c = v_s + math.floor((v0 - v_s) / math.tau) * math.tau
+                    while v_c < v0 - 1e-7:
+                        v_c += math.tau
+                    while v_c <= v1 + 1e-7:
+                        cu, su = math.cos(u_c), math.sin(u_c)
+                        cv, sv = math.cos(v_c), math.sin(v_c)
+                        rad = R + r * cv
+                        pt = (
+                            cx + rad * (cu * ux + su * vx) + r * sv * dx,
+                            cy + rad * (cu * uy + su * vy) + r * sv * dy,
+                            cz + rad * (cu * uz + su * vz) + r * sv * dz,
+                        )
+                        if pt[k] < lo[k] - 1e-12 or pt[k] > hi[k] + 1e-12:
+                            if fclass is None:
+                                fclass = BRepTopAdaptor_FClass2d(face, 1e-7)
+                            st = fclass.Perform(gp_Pnt2d(u_c, v_c))
+                            if st in (TopAbs_IN, TopAbs_ON):
+                                for m in range(3):
+                                    lo[m] = min(lo[m], pt[m])
+                                    hi[m] = max(hi[m], pt[m])
+                            elif st != TopAbs_OUT:
+                                return _bbox(face)
+                        v_c += math.tau
+                u_c += math.tau
+    return BBox((lo[0], lo[1], lo[2]), (hi[0], hi[1], hi[2]))
+
+
+def _face_exact_geom_bbox(face) -> BBox:
+    """Exact geometry-only AABB for any B-Rep face (zero mesh dependence)."""
+    surface = BRepAdaptor_Surface(face)
+    gtype = surface.GetType().name
+    if gtype == "GeomAbs_Plane":
+        return _plane_face_exact_bbox(face)[0]
+    if gtype == "GeomAbs_Sphere":
+        return _sphere_face_exact_bbox(face, surface.Sphere())
+    if gtype == "GeomAbs_Torus":
+        return _torus_face_exact_bbox(face, surface.Torus())
+    if gtype == "GeomAbs_Cylinder":
+        cprops = _cylinder_rect_props(face, surface.Cylinder())
+        if cprops is not None:
+            return cprops[2]
+    return _bbox(face)
+
+
+def _cylinder_rect_props(
+    face, cyl
+) -> tuple[Vec3, float, BBox, tuple[float, ...]] | None:
+    """Exact centroid, area, AABB, and local frame for a certified UV-rectangular cylinder patch."""
+    fwd_face = TopoDS.Face(face.Oriented(TopAbs_FORWARD))
+    w_exp = TopExp_Explorer(fwd_face, TopAbs_WIRE)
+    if not w_exp.More():
+        return None
+    wire = TopoDS.Wire(w_exp.Current())
+    w_exp.Next()
+    if w_exp.More():
+        return None
+
+    u0, u1, v0, v1 = BRepTools.UVBounds_s(fwd_face)
+    if not (
+        math.isfinite(u0)
+        and math.isfinite(u1)
+        and math.isfinite(v0)
+        and math.isfinite(v1)
+    ):
+        return None
+    du = u1 - u0
+    dv = v1 - v0
+    if du <= 1e-12 or dv <= 1e-12 or du > math.tau + 1e-7:
+        return None
+
+    ax_dir = cyl.Axis().Direction()
+    r = float(cyl.Radius())
+    tol_uv = 1e-6
+    got_v0 = got_v1 = got_u0 = got_u1 = 0
+    area2 = 0.0
+    wexp = BRepTools_WireExplorer(wire, fwd_face)
+    edge_count = 0
+    while wexp.More():
+        edge = wexp.Current()
+        wexp.Next()
+        if BRep_Tool.Degenerated_s(edge):
+            return None
+        edge_count += 1
+        if edge_count > 4:
+            return None
+        pc = BRepAdaptor_Curve2d(edge, fwd_face)
+        if pc.GetType() != GeomAbs_Line:
+            return None
+        pf, pl = float(pc.FirstParameter()), float(pc.LastParameter())
+        if not (math.isfinite(pf) and math.isfinite(pl)) or pl <= pf:
+            return None
+        p_first = pc.Value(pf)
+        p_last = pc.Value(pl)
+        if edge.Orientation() == TopAbs_REVERSED:
+            p0, p1 = p_last, p_first
+        else:
+            p0, p1 = p_first, p_last
+        area2 += p0.X() * p1.Y() - p1.X() * p0.Y()
+
+        curve = BRepAdaptor_Curve(edge)
+        ctype = curve.GetType()
         if ctype == GeomAbs_Circle:
-            if abs(curve.Circle().Axis().Direction().Dot(ax_dir)) < 1.0 - 1e-7:
+            circ = curve.Circle()
+            if abs(circ.Axis().Direction().Dot(ax_dir)) < 1.0 - 1e-7:
                 return None
-            ncirc += 1
+            if abs(circ.Radius() - r) > 1e-6 * max(1.0, r):
+                return None
+            y0, y1 = p0.Y(), p1.Y()
+            if abs(y0 - y1) > tol_uv:
+                return None
+            xlo, xhi = min(p0.X(), p1.X()), max(p0.X(), p1.X())
+            if abs(xlo - u0) > tol_uv or abs(xhi - u1) > tol_uv:
+                return None
+            if abs(y0 - v0) <= tol_uv:
+                got_v0 += 1
+            elif abs(y0 - v1) <= tol_uv:
+                got_v1 += 1
+            else:
+                return None
         elif ctype == GeomAbs_Line:
             if abs(curve.Line().Direction().Dot(ax_dir)) < 1.0 - 1e-7:
                 return None
-            nline += 1
+            x0, x1 = p0.X(), p1.X()
+            if abs(x0 - x1) > tol_uv:
+                return None
+            ylo, yhi = min(p0.Y(), p1.Y()), max(p0.Y(), p1.Y())
+            if abs(ylo - v0) > tol_uv or abs(yhi - v1) > tol_uv:
+                return None
+            if abs(x0 - u0) <= tol_uv:
+                got_u0 += 1
+            elif abs(x0 - u1) <= tol_uv:
+                got_u1 += 1
+            else:
+                return None
         else:
             return None
-        if ncirc > 2 or nline > 2:
-            return None
-    if ncirc != 2:
+
+    if not (got_v0 == 1 and got_v1 == 1 and got_u0 == 1 and got_u1 == 1):
         return None
-    u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
-    du = u1 - u0
-    dv = v1 - v0
-    if du <= 0.0 or dv <= 0.0:
+
+    # Signed UV shoelace area on the forward face must equal +du * dv (rejects complements).
+    expected_uv_area = du * dv
+    if abs(0.5 * area2 - expected_uv_area) > 1e-5 * max(1.0, expected_uv_area):
         return None
-    full_turn = abs(du - math.tau) < 1e-6
-    if not ((nline <= 1 and full_turn) or (nline == 2 and du < math.tau - 1e-6)):
-        return None
-    r = float(cyl.Radius())
+
+    um = 0.5 * (u0 + u1)
+    vm = 0.5 * (v0 + v1)
     area = r * du * dv
     pos = cyl.Position()
     ox, oy, oz = pos.Location().Coord()
     dx, dy, dz = pos.Direction().Coord()
     ux, uy, uz = pos.XDirection().Coord()
     vx, vy, vz = pos.YDirection().Coord()
-    vm = 0.5 * (v0 + v1)
-    if full_turn:
-        cent = (ox + vm * dx, oy + vm * dy, oz + vm * dz)
-    else:
-        ku = r * (math.sin(u1) - math.sin(u0)) / du
-        kv = r * (math.cos(u0) - math.cos(u1)) / du
-        cent = (
-            ox + vm * dx + ku * ux + kv * vx,
-            oy + vm * dy + ku * uy + kv * vy,
-            oz + vm * dz + ku * uz + kv * vz,
-        )
+    s_factor = _arc_sinc_factor(du)
+    ku = r * s_factor * math.cos(um)
+    kv = r * s_factor * math.sin(um)
+    cent = (
+        ox + vm * dx + ku * ux + kv * vx,
+        oy + vm * dy + ku * uy + kv * vy,
+        oz + vm * dz + ku * uz + kv * vz,
+    )
     arc_bb = _circle_arc_bbox_from_frame(
         ox, oy, oz, ux, uy, uz, vx, vy, vz, dx, dy, dz, r, u0, u1
     )
@@ -504,7 +876,7 @@ def _loc_scalar_info(loc: TopLoc_Location):
     if loc.IsIdentity():
         return (True, True, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, True)
     tr = loc.Transformation()
-    if tr.IsNegative():
+    if not _is_unit_proper_rigid(tr):
         return (False, False, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, False)
     r00 = float(tr.Value(1, 1))
     r01 = float(tr.Value(1, 2))
@@ -581,27 +953,15 @@ def _transform_boxes_np(
     return nc - nh, nc + nh
 
 
-def _tri_bbox(face) -> BBox | None:
-    """Exact min/max of triangulation nodes without OCCT deflection bloat."""
-    loc = TopLoc_Location()
-    tri = BRep_Tool.Triangulation_s(face, loc)
-    if tri is None or not tri.NbNodes():
-        return None
-    box = Bnd_Box()
-    tri.MinMax(box, loc.Transformation())
-    if box.IsVoid():
-        return None
-    return BBox(box.CornerMin().Coord(), box.CornerMax().Coord())
-
-
 def _face_bboxes(faces) -> tuple[np.ndarray, np.ndarray] | None:
+    """Geometry-only conservative enclosing AABBs for faces (never uses display triangulation)."""
     count = len(faces)
     fmin = np.empty((count, 3), dtype=np.float64)
     fmax = np.empty((count, 3), dtype=np.float64)
     add_s = BRepBndLib.Add_s
     for i, face in enumerate(faces):
         box = Bnd_Box()
-        add_s(face, box)
+        add_s(face, box, False)
         if box.IsVoid():
             return None
         fmin[i] = box.CornerMin().Coord()
@@ -670,6 +1030,8 @@ def _normal(face):
 
 
 def _curve_edge(curve, frame):
+    from . import _occt_curves
+
     return _occt_curves.curve_2d_edge(curve, frame)
 
 
@@ -698,13 +1060,16 @@ class OcctKernel:
         self._mass_cache: dict[int, MassProperties] = {}
         self._surface_area_cache: dict[int, float] = {}
         self._meshed_options: dict[int, MeshOptions] = {}
+        self._mesh_sub_owners: dict[int, set[int]] = defaultdict(set)
+        self._mesh_root_subs: dict[int, frozenset[int]] = {}
+        self._shape_sub_tids_cache: dict[int, frozenset[int]] = {}
         self._validate_cache: dict[tuple[int, object, bool], ValidationResult] = {}
-        self._brep_valid_cache: dict[int, bool] = {}
-        self._self_inter_cache: dict[int, bool] = {}
+        self._brep_valid_cache: dict[tuple[int, object], bool] = {}
+        self._self_inter_cache: dict[tuple[int, object], bool] = {}
         self._proto_bbox_cache: dict[int, BBox] = {}
-        self._proto_mass_cache: dict[int, MassProperties] = {}
+        self._proto_mass_cache: dict[tuple[int, object], MassProperties] = {}
         self._proto_vol_cache: dict[
-            int, tuple[float, Vec3, tuple[tuple[float, float, float], ...]]
+            tuple[int, object], tuple[float, Vec3, tuple[tuple[float, float, float], ...]]
         ] = {}
         self._local_face_bboxes_cache: dict[
             int, tuple[list, np.ndarray, np.ndarray] | None
@@ -728,6 +1093,9 @@ class OcctKernel:
             self._mass_cache,
             self._surface_area_cache,
             self._meshed_options,
+            self._mesh_sub_owners,
+            self._mesh_root_subs,
+            self._shape_sub_tids_cache,
             self._validate_cache,
             self._brep_valid_cache,
             self._self_inter_cache,
@@ -746,6 +1114,98 @@ class OcctKernel:
 
     def _tshape_index(self, shape) -> int:
         return self._tshape_map.Add(shape.Located(TopLoc_Location()))
+
+    def _shape_mesh_sub_tids(self, raw_shape) -> frozenset[int]:
+        tidx = self._tshape_index(raw_shape)
+        cached = self._shape_sub_tids_cache.get(tidx)
+        if cached is not None:
+            return cached
+        subs: set[int] = set()
+        for typ in (TopAbs_FACE, TopAbs_EDGE):
+            smap = ShapeMap()
+            TopExp.MapShapes_s(raw_shape, typ, smap)
+            for i in range(1, smap.Extent() + 1):
+                subs.add(self._tshape_index(smap.FindKey(i)))
+        result = frozenset(subs)
+        self._shape_sub_tids_cache[tidx] = result
+        return result
+
+    def _invalidate_mesh_roots_sharing(self, sub_tids: frozenset[int]) -> None:
+        affected: set[int] = set()
+        owners = self._mesh_sub_owners
+        for st in sub_tids:
+            roots = owners.get(st)
+            if roots:
+                affected.update(roots)
+        for root_tidx in affected:
+            self._meshed_options.pop(root_tidx, None)
+            prev_subs = self._mesh_root_subs.pop(root_tidx, None)
+            if prev_subs:
+                for st in prev_subs:
+                    s_owners = owners.get(st)
+                    if s_owners is not None:
+                        s_owners.discard(root_tidx)
+                        if not s_owners:
+                            owners.pop(st, None)
+
+    def _publish_mesh_state(
+        self, root_tidx: int, sub_tids: frozenset[int], opts: MeshOptions
+    ) -> None:
+        prev_subs = self._mesh_root_subs.get(root_tidx)
+        if prev_subs is not None and prev_subs != sub_tids:
+            for st in prev_subs:
+                s_owners = self._mesh_sub_owners.get(st)
+                if s_owners is not None:
+                    s_owners.discard(root_tidx)
+                    if not s_owners:
+                        self._mesh_sub_owners.pop(st, None)
+        self._meshed_options[root_tidx] = opts
+        self._mesh_root_subs[root_tidx] = sub_tids
+        for st in sub_tids:
+            self._mesh_sub_owners[st].add(root_tidx)
+
+    def _rigid_placement_matrix(
+        self, proto_id: ShapeId, placed_id: ShapeId
+    ) -> Mat4 | None:
+        """Return canonical OCCT Mat4 from proto to placed iff unit-scale proper rigid."""
+        proto = self._shapes.get(proto_id)
+        placed = self._shapes.get(placed_id)
+        if proto is None or placed is None:
+            return None
+        if (
+            self._tshape_index(proto) != self._tshape_index(placed)
+            or proto.Orientation() != placed.Orientation()
+        ):
+            return None
+        rel = proto.Location().Inverted().Multiplied(placed.Location())
+        if rel.IsIdentity():
+            return (
+                1.0, 0.0, 0.0, 0.0,
+                0.0, 1.0, 0.0, 0.0,
+                0.0, 0.0, 1.0, 0.0,
+                0.0, 0.0, 0.0, 1.0,
+            )
+        tr = rel.Transformation()
+        if not _is_unit_proper_rigid(tr):
+            return None
+        return (
+            float(tr.Value(1, 1)),
+            float(tr.Value(1, 2)),
+            float(tr.Value(1, 3)),
+            float(tr.Value(1, 4)),
+            float(tr.Value(2, 1)),
+            float(tr.Value(2, 2)),
+            float(tr.Value(2, 3)),
+            float(tr.Value(2, 4)),
+            float(tr.Value(3, 1)),
+            float(tr.Value(3, 2)),
+            float(tr.Value(3, 3)),
+            float(tr.Value(3, 4)),
+            0.0,
+            0.0,
+            0.0,
+            1.0,
+        )
 
     def _face_ids(self, shape: ShapeId) -> list[int]:
         cached = self._shape_face_ids.get(shape)
@@ -802,24 +1262,23 @@ class OcctKernel:
         self._pending_transform_history = None
         return handle
 
+    @staticmethod
     def _build_transform_history(
-        self, base_id: ShapeId, moved_id: ShapeId
+        base_fids: list[int], moved_fids: list[int]
     ) -> dict[FaceId, tuple[FaceId, ...]]:
-        base_fids = self._face_ids(base_id)
-        moved_fids = self._face_ids(moved_id)
         return {mf: (bf,) for bf, mf in zip(base_fids, moved_fids, strict=True)}
 
     def last_face_history(self) -> Mapping[FaceId, tuple[FaceId, ...]] | None:
         if self._pending_transform_history is not None:
-            base_id, moved_id = self._pending_transform_history
-            self._history = self._build_transform_history(base_id, moved_id)
+            base_fids, moved_fids = self._pending_transform_history
+            self._history = self._build_transform_history(base_fids, moved_fids)
             self._pending_transform_history = None
         return self._history.copy() if self._history is not None else None
 
     def _take_lazy_history(self):
         if self._pending_transform_history is not None:
-            base_id, moved_id = self._pending_transform_history
-            return lambda b=base_id, m=moved_id: self._build_transform_history(b, m)
+            base_fids, moved_fids = self._pending_transform_history
+            return lambda b=base_fids, m=moved_fids: self._build_transform_history(b, m)
         return self._history.copy() if self._history is not None else None
 
     def _feature(self, builder, sources, *, boundary_history=False, result=None):
@@ -893,6 +1352,8 @@ class OcctKernel:
 
     @_operation()
     def make_wire_3d(self, curves: Sequence[Curve3D]) -> WireId:
+        from . import _occt_curves
+
         return _occt_curves.make_wire_3d(self, curves)
 
     @_operation()
@@ -906,6 +1367,8 @@ class OcctKernel:
         u_periodic: bool = False,
         v_periodic: bool = False,
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_bspline_surface(
             self,
             poles,
@@ -925,6 +1388,8 @@ class OcctKernel:
         max_degree: int = 8,
         tolerance: float = 1e-4,
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.interpolate_surface(
             self,
             points,
@@ -940,6 +1405,8 @@ class OcctKernel:
         *,
         weights: Sequence[Sequence[float]] | None = None,
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_bezier_surface(self, poles, weights=weights)
 
     @_operation()
@@ -949,6 +1416,8 @@ class OcctKernel:
         *,
         style: CoonsStyle = "coons",
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_coons_surface(self, boundary_wires, style=style)
 
     @_operation()
@@ -961,6 +1430,8 @@ class OcctKernel:
         constraint_points: Sequence[Vec3] = (),
         degree: int = 3,
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_filling_surface(
             self,
             boundary_wires,
@@ -972,18 +1443,24 @@ class OcctKernel:
 
     @_operation()
     def make_ruled_surface(self, wire_a: WireId, wire_b: WireId) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_ruled_surface(self, wire_a, wire_b)
 
     @_operation()
     def make_extruded_surface(
         self, wire: WireId, direction: Vec3, distance: float
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_extruded_surface(self, wire, direction, distance)
 
     @_operation()
     def make_revolved_surface(
         self, wire: WireId, axis_origin: Vec3, axis_dir: Vec3, angle_rad: float
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_revolved_surface(
             self, wire, axis_origin, axis_dir, angle_rad
         )
@@ -992,6 +1469,8 @@ class OcctKernel:
     def make_planar_surface(
         self, outer: WireId, holes: Sequence[WireId] = ()
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.make_planar_surface(self, outer, holes)
 
     @_operation()
@@ -1002,6 +1481,8 @@ class OcctKernel:
         tolerance: float = 1e-4,
         make_solid: bool = True,
     ) -> ShapeId:
+        from . import _occt_surfaces
+
         return _occt_surfaces.sew_shapes(
             self, shapes, tolerance=tolerance, make_solid=make_solid
         )
@@ -1082,6 +1563,8 @@ class OcctKernel:
         plane: Plane,
         angle_rad: float = math.tau,
     ) -> ShapeId:
+        from . import _occt_curves
+
         return _occt_curves.make_torus(self, major_radius, minor_radius, plane, angle_rad)
 
     @_operation()
@@ -1096,6 +1579,8 @@ class OcctKernel:
         zmax: float,
         plane: Plane,
     ) -> ShapeId:
+        from . import _occt_curves
+
         return _occt_curves.make_wedge(
             self, dx, dy, dz, xmin, zmin, xmax, zmax, plane
         )
@@ -1148,6 +1633,8 @@ class OcctKernel:
         scale_law: Sequence[tuple[float, float]] | None = None,
         make_solid: bool = True,
     ) -> ShapeId:
+        from . import _occt_curves
+
         return _occt_curves.sweep(
             self,
             profile,
@@ -1175,6 +1662,8 @@ class OcctKernel:
         end_vertex: Vec3 | None = None,
         solid: bool = True,
     ) -> ShapeId:
+        from . import _occt_curves
+
         return _occt_curves.loft(
             self,
             profiles,
@@ -1467,10 +1956,28 @@ class OcctKernel:
     def transform(self, shape: ShapeId, matrix: Mat4) -> ShapeId:
         base = self._shapes[shape]
         tr = _transform(matrix)
-        moved = base.Moved(TopLoc_Location(tr))
+        if not _is_unit_proper_rigid(tr):
+            # Tolerated near-rigid / scaled inputs use the full B-Rep copy path so
+            # downstream geometry, mass, and descriptors match direct OCCT exactly.
+            return self._feature(BRepBuilderAPI_Transform(base, tr, True), [base])
+        base_loc = base.Location()
+        if base_loc.IsIdentity():
+            moved = base.Moved(TopLoc_Location(tr))
+        else:
+            combined = tr.Multiplied(base_loc.Transformation())
+            if not _is_unit_proper_rigid(combined):
+                return self._feature(BRepBuilderAPI_Transform(base, tr, True), [base])
+            moved = base.Located(TopLoc_Location(combined))
+        # Register moved faces in original traversal order BEFORE registering the
+        # result shape so FaceId and ShapeId allocation matches _feature() exactly.
+        moved_fids = [
+            self._register(self._faces, face) for face in _subshapes(moved, "face")
+        ]
+        base_fids = self._face_ids(shape)
         handle = self._register(self._shapes, moved)
+        self._shape_face_ids[handle] = moved_fids
         self._history = None
-        self._pending_transform_history = (shape, handle)
+        self._pending_transform_history = (base_fids, moved_fids)
         return handle
 
     @_operation()
@@ -1498,11 +2005,11 @@ class OcctKernel:
             geom = curve.GetType().name.removeprefix("GeomAbs_").lower()
             if geom == "line":
                 axis = curve.Line().Direction().Coord()
-                v1 = TopExp.FirstVertex_s(unloc, True)
-                v2 = TopExp.LastVertex_s(unloc, True)
-                if not v1.IsNull() and not v2.IsNull():
-                    p1 = BRep_Tool.Pnt_s(v1).Coord()
-                    p2 = BRep_Tool.Pnt_s(v2).Coord()
+                u0 = float(curve.FirstParameter())
+                u1 = float(curve.LastParameter())
+                if math.isfinite(u0) and math.isfinite(u1) and u1 >= u0:
+                    p1 = curve.Value(u0).Coord()
+                    p2 = curve.Value(u1).Coord()
                     center = (
                         0.5 * (p1[0] + p2[0]),
                         0.5 * (p1[1] + p2[1]),
@@ -1518,7 +2025,7 @@ class OcctKernel:
                     props = _props(unloc, kind)
                     center = props.CentreOfMass().Coord()
                     measure = props.Mass()
-                    proto_bbox = _fast_bbox(unloc)
+                    proto_bbox = _bbox(unloc)
             else:
                 if geom == "circle":
                     cprops = _circle_edge_props(unloc)
@@ -1531,6 +2038,7 @@ class OcctKernel:
                         props = _props(unloc, kind)
                         center = props.CentreOfMass().Coord()
                         measure = props.Mass()
+                        proto_bbox = _bbox(unloc)
                 else:
                     if geom == "ellipse":
                         axis = curve.Ellipse().Axis().Direction().Coord()
@@ -1539,6 +2047,7 @@ class OcctKernel:
                     props = _props(unloc, kind)
                     center = props.CentreOfMass().Coord()
                     measure = props.Mass()
+                    proto_bbox = _bbox(unloc)
         else:
             surface = BRepAdaptor_Surface(unloc)
             geom = surface.GetType().name.removeprefix("GeomAbs_").lower()
@@ -1551,7 +2060,7 @@ class OcctKernel:
                 if axes.Direct() == (unloc.Orientation() == TopAbs_REVERSED):
                     normal.Reverse()
                 axis = normal.Coord()
-                proto_bbox = _fast_bbox(unloc)
+                proto_bbox, extra = _plane_face_exact_bbox(unloc)
             elif geom == "cylinder":
                 cyl = surface.Cylinder()
                 axis = cyl.Position().Direction().Coord()
@@ -1575,16 +2084,16 @@ class OcctKernel:
                     proto_bbox = _bbox(unloc)
                 elif geom == "torus":
                     radius = analytic.MajorRadius()
-                    proto_bbox = _tri_bbox(unloc) or _bbox(unloc)
+                    proto_bbox = _torus_face_exact_bbox(unloc, analytic)
                 else:
                     radius = analytic.Radius()
-                    proto_bbox = _tri_bbox(unloc) or _bbox(unloc)
+                    proto_bbox = _sphere_face_exact_bbox(unloc, analytic)
             else:
                 geom = "nurbs"
                 props = _props(unloc, kind)
                 center = props.CentreOfMass().Coord()
                 measure = props.Mass()
-                proto_bbox = _tri_bbox(unloc) or _bbox(unloc)
+                proto_bbox = _bbox(unloc)
         result = (geom, center, measure, axis, radius, proto_bbox, extra)
         self._proto_entity_cache[key] = result
         return result
@@ -1666,6 +2175,50 @@ class OcctKernel:
                             (min(q1x, q2x), min(q1y, q2y), min(q1z, q2z)),
                             (max(q1x, q2x), max(q1y, q2y), max(q1z, q2z)),
                         )
+                    elif geom == "plane" and extra is not None:
+                        pts_local, circs_local = extra
+                        min_x = min_y = min_z = math.inf
+                        max_x = max_y = max_z = -math.inf
+                        for px, py, pz in pts_local:
+                            qx = r00 * px + r01 * py + r02 * pz + t0
+                            qy = r10 * px + r11 * py + r12 * pz + t1
+                            qz = r20 * px + r21 * py + r22 * pz + t2
+                            min_x = min(min_x, qx)
+                            max_x = max(max_x, qx)
+                            min_y = min(min_y, qy)
+                            max_y = max(max_y, qy)
+                            min_z = min(min_z, qz)
+                            max_z = max(max_z, qz)
+                        for (
+                            cx0, cy0, cz0,
+                            ux0, uy0, uz0,
+                            vx0, vy0, vz0,
+                            r0, u0, u1,
+                            dx0, dy0, dz0,
+                        ) in circs_local:
+                            cx = r00 * cx0 + r01 * cy0 + r02 * cz0 + t0
+                            cy = r10 * cx0 + r11 * cy0 + r12 * cz0 + t1
+                            cz = r20 * cx0 + r21 * cy0 + r22 * cz0 + t2
+                            ux = r00 * ux0 + r01 * uy0 + r02 * uz0
+                            uy = r10 * ux0 + r11 * uy0 + r12 * uz0
+                            uz = r20 * ux0 + r21 * uy0 + r22 * uz0
+                            vx = r00 * vx0 + r01 * vy0 + r02 * vz0
+                            vy = r10 * vx0 + r11 * vy0 + r12 * vz0
+                            vz = r20 * vx0 + r21 * vy0 + r22 * vz0
+                            dx = r00 * dx0 + r01 * dy0 + r02 * dz0
+                            dy = r10 * dx0 + r11 * dy0 + r12 * dz0
+                            dz = r20 * dx0 + r21 * dy0 + r22 * dz0
+                            cbb = _circle_arc_bbox_from_frame(
+                                cx, cy, cz, ux, uy, uz, vx, vy, vz,
+                                dx, dy, dz, r0, u0, u1,
+                            )
+                            min_x = min(min_x, cbb.min_pt[0])
+                            max_x = max(max_x, cbb.max_pt[0])
+                            min_y = min(min_y, cbb.min_pt[1])
+                            max_y = max(max_y, cbb.max_pt[1])
+                            min_z = min(min_z, cbb.min_pt[2])
+                            max_z = max(max_z, cbb.max_pt[2])
+                        bbox = BBox((min_x, min_y, min_z), (max_x, max_y, max_z))
                     elif geom == "circle" and extra is not None and axis is not None:
                         cx0, cy0, cz0, ux0, uy0, uz0, vx0, vy0, vz0, r0, u0, u1 = extra
                         cx = r00 * cx0 + r01 * cy0 + r02 * cz0 + t0
@@ -1718,14 +2271,10 @@ class OcctKernel:
                             ),
                         )
                 if bbox is None:
-                    if geom in ("line", "plane"):
-                        bbox = _fast_bbox(item)
-                    elif kind == "edge" and geom == "circle":
-                        bbox = _circle_edge_bbox(item) or _bbox(item)
-                    elif kind == "face" and geom in ("sphere", "torus", "nurbs"):
-                        bbox = _tri_bbox(item) or _bbox(item)
+                    if kind == "edge":
+                        bbox = _edge_exact_geom_bbox(item)
                     else:
-                        bbox = _bbox(item)
+                        bbox = _face_exact_geom_bbox(item)
             else:
                 props = _props(item, kind)
                 center = props.CentreOfMass().Coord()
@@ -1735,39 +2284,36 @@ class OcctKernel:
                     geom = surface.GetType().name.removeprefix("GeomAbs_").lower()
                     if geom == "plane":
                         axis = _normal(item).Coord()
-                        bbox = _fast_bbox(item)
+                        bbox = _plane_face_exact_bbox(item)[0]
                     elif geom in ("cylinder", "cone", "sphere", "torus"):
                         analytic = getattr(surface, geom.capitalize())()
                         axis = analytic.Position().Direction().Coord()
                         if geom == "cone":
                             radius = analytic.RefRadius()
+                            bbox = _bbox(item)
                         elif geom == "torus":
                             radius = analytic.MajorRadius()
+                            bbox = _torus_face_exact_bbox(item, analytic)
+                        elif geom == "sphere":
+                            radius = analytic.Radius()
+                            bbox = _sphere_face_exact_bbox(item, analytic)
                         else:
                             radius = analytic.Radius()
-                        use_tri = (
-                            BRep_Tool.Triangulation_s(item, TopLoc_Location())
-                            is not None
-                        )
-                        bbox = _bbox(item, use_triangulation=use_tri)
+                            bbox = _bbox(item)
                     else:
                         geom = "nurbs"
-                        use_tri = (
-                            BRep_Tool.Triangulation_s(item, TopLoc_Location())
-                            is not None
-                        )
-                        bbox = _bbox(item, use_triangulation=use_tri)
+                        bbox = _bbox(item)
                 else:
                     curve = BRepAdaptor_Curve(item)
                     geom = curve.GetType().name.removeprefix("GeomAbs_").lower()
                     if geom == "line":
                         axis = curve.Line().Direction().Coord()
-                        bbox = _fast_bbox(item)
+                        bbox = _edge_exact_geom_bbox(item)
                     elif geom == "circle":
                         circ = curve.Circle()
                         axis = circ.Axis().Direction().Coord()
                         radius = circ.Radius()
-                        bbox = _bbox(item)
+                        bbox = _edge_exact_geom_bbox(item)
                     elif geom == "ellipse":
                         axis = curve.Ellipse().Axis().Direction().Coord()
                         bbox = _bbox(item)
@@ -1857,35 +2403,37 @@ class OcctKernel:
             items = self._items(shape, kind)
             result = [self._descriptor(item, kind) for item in items]
         if kind == "face" and result:
-            self._surface_area_cache.setdefault(
-                tidx, math.fsum(f.area_or_length for f in result)
-            )
+            root_loc = raw.Location()
+            if root_loc.IsIdentity() or _is_unit_proper_rigid(root_loc.Transformation()):
+                self._surface_area_cache.setdefault(
+                    tidx, math.fsum(f.area_or_length for f in result)
+                )
         return result
 
     def _precheck_self_intersections(self, shape_ids: Sequence[ShapeId]) -> None:
         """Batch self-intersection checks across unique valid prototypes in one parallel C++ pass."""
         from OCP.gp import gp_Vec
 
-        candidates: list[tuple[int, object]] = []
-        seen: set[int] = set()
+        candidates: list[tuple[tuple[int, object], object]] = []
+        seen: set[tuple[int, object]] = set()
         for sid in shape_ids:
             base = self._shapes[sid]
             loc = base.Location()
-            if not loc.IsIdentity() and loc.Transformation().IsNegative():
+            if not loc.IsIdentity() and not _is_unit_proper_rigid(loc.Transformation()):
                 continue
-            tidx = self._tshape_index(base)
-            if tidx in seen or tidx in self._self_inter_cache:
+            okey = (self._tshape_index(base), base.Orientation())
+            if okey in seen or okey in self._self_inter_cache:
                 continue
-            seen.add(tidx)
+            seen.add(okey)
             work = base.Located(TopLoc_Location()) if not loc.IsIdentity() else base
             if not _subshapes(work, "solid"):
                 continue
-            brep_valid = self._brep_valid_cache.get(tidx)
+            brep_valid = self._brep_valid_cache.get(okey)
             if brep_valid is None:
                 brep_valid = BRepCheck_Analyzer(work, True, True).IsValid()
-                self._brep_valid_cache[tidx] = brep_valid
+                self._brep_valid_cache[okey] = brep_valid
             if brep_valid:
-                candidates.append((tidx, work))
+                candidates.append((okey, work))
 
         if len(candidates) < 2:
             return
@@ -1894,7 +2442,7 @@ class OcctKernel:
         comp = TopoDS_Compound()
         builder.MakeCompound(comp)
         x_cursor = 0.0
-        for _tidx, work in candidates:
+        for _okey, work in candidates:
             bb = _fast_bbox(work)
             tr = gp_Trsf()
             tr.SetTranslation(
@@ -1918,20 +2466,21 @@ class OcctKernel:
         analyzer.StopOnFirstFaulty = True
         analyzer.Perform()
         if not analyzer.HasErrors() and not analyzer.HasFaulty():
-            for tidx, _work in candidates:
-                self._self_inter_cache[tidx] = False
+            for okey, _work in candidates:
+                self._self_inter_cache[okey] = False
 
     @_operation()
     def validate(
         self, shape: ShapeId, allow_multi_solid: bool = False
     ) -> ValidationResult:
         base = self._shapes[shape]
-        # Proper rigid locations (Moved) are exact Euclidean isometries, so
-        # topology, closedness, volume sign, and self-intersection depend only
+        # Unit-scale proper rigid locations (Moved) are exact Euclidean isometries,
+        # so topology, closedness, volume sign, and self-intersection depend only
         # on the underlying TShape and orientation.
         loc = base.Location()
-        can_cache = loc.IsIdentity() or not loc.Transformation().IsNegative()
+        can_cache = loc.IsIdentity() or _is_unit_proper_rigid(loc.Transformation())
         tidx = self._tshape_index(base)
+        okey = (tidx, base.Orientation())
         cache_key = (
             tidx,
             base.Orientation(),
@@ -1946,11 +2495,11 @@ class OcctKernel:
         issues = []
         solids = _subshapes(work, "solid")
         shells = _subshapes(work, "shell")
-        brep_valid = self._brep_valid_cache.get(tidx) if can_cache else None
+        brep_valid = self._brep_valid_cache.get(okey) if can_cache else None
         if brep_valid is None:
             brep_valid = BRepCheck_Analyzer(work, True, True).IsValid()
             if can_cache:
-                self._brep_valid_cache[tidx] = brep_valid
+                self._brep_valid_cache[okey] = brep_valid
         if not brep_valid:
             issues.append("BRepCheck found invalid topology or geometry")
         if not solids:
@@ -1962,13 +2511,13 @@ class OcctKernel:
             mass = vol_props.Mass()
             if not mass > 0:
                 issues.append("Inverted or zero-volume solid")
-            elif len(solids) == 1 and can_cache and tidx not in self._proto_vol_cache:
+            elif len(solids) == 1 and can_cache and okey not in self._proto_vol_cache:
                 tensor = vol_props.MatrixOfInertia()
                 inertia = tuple(
                     tuple(tensor.Value(i, j) for j in range(1, 4))
                     for i in range(1, 4)
                 )
-                self._proto_vol_cache[tidx] = (
+                self._proto_vol_cache[okey] = (
                     mass,
                     vol_props.CentreOfMass().Coord(),
                     inertia,
@@ -2031,8 +2580,9 @@ class OcctKernel:
             issues.append("Non-manifold vertex with disconnected face fan")
             closed = False
 
+        analyzer_errored = False
         if brep_valid and solids:
-            has_self_inter = self._self_inter_cache.get(tidx) if can_cache else None
+            has_self_inter = self._self_inter_cache.get(okey) if can_cache else None
             if has_self_inter is None:
                 analyzer = BOPAlgo_ArgumentAnalyzer()
                 analyzer.SetShape1(work)
@@ -2048,14 +2598,34 @@ class OcctKernel:
                 analyzer.CurveOnSurfaceMode = False
                 analyzer.StopOnFirstFaulty = True
                 analyzer.Perform()
-                has_self_inter = bool(analyzer.HasFaulty())
-                if can_cache:
-                    self._self_inter_cache[tidx] = has_self_inter
+                if analyzer.HasErrors():
+                    retry = BOPAlgo_ArgumentAnalyzer()
+                    retry.SetShape1(work)
+                    retry.SetRunParallel(False)
+                    retry.SelfInterMode = True
+                    retry.ArgumentTypeMode = False
+                    retry.SmallEdgeMode = False
+                    retry.RebuildFaceMode = False
+                    retry.TangentMode = False
+                    retry.MergeVertexMode = False
+                    retry.MergeEdgeMode = False
+                    retry.ContinuityMode = False
+                    retry.CurveOnSurfaceMode = False
+                    retry.StopOnFirstFaulty = False
+                    retry.Perform()
+                    analyzer = retry
+                if analyzer.HasErrors():
+                    analyzer_errored = True
+                    issues.append("Self-intersection check failed (analyzer error)")
+                else:
+                    has_self_inter = bool(analyzer.HasFaulty())
+                    if can_cache:
+                        self._self_inter_cache[okey] = has_self_inter
             if has_self_inter:
                 issues.append("Self-intersecting geometry detected")
 
         result = ValidationResult(not issues, closed, len(solids), tuple(issues))
-        if can_cache:
+        if can_cache and not analyzer_errored:
             self._validate_cache[cache_key] = result
         return result
 
@@ -2068,31 +2638,66 @@ class OcctKernel:
         loc = raw.Location()
         tidx = self._tshape_index(raw)
         if not loc.IsIdentity():
-            rot, trans = _trsf_rt(loc.Transformation())
-            if _is_axis_aligned_rotation(rot):
-                proto_box = self._proto_bbox_cache.get(tidx)
-                if proto_box is None:
-                    proto_box = _bbox(raw.Located(TopLoc_Location()))
-                    self._proto_bbox_cache[tidx] = proto_box
-                result = _transform_exact_bbox(proto_box, rot, trans)
+            tr = loc.Transformation()
+            if _is_unit_proper_rigid(tr):
+                rot, trans = _trsf_rt(tr)
+                if _is_axis_aligned_rotation(rot):
+                    proto_box = self._proto_bbox_cache.get(tidx)
+                    if proto_box is None:
+                        proto_box = self._exact_shape_bbox(raw.Located(TopLoc_Location()))
+                        self._proto_bbox_cache[tidx] = proto_box
+                    result = _transform_exact_bbox(proto_box, rot, trans)
+                    self._bbox_cache[shape] = result
+                    return result
+        # If every face already has an exact geometry-only descriptor cached and
+        # the shape has no free edges/vertices outside faces, their union is exact.
+        cached_fids = self._shape_face_ids.get(shape)
+        if (
+            cached_fids
+            and not TopExp_Explorer(raw, TopAbs_EDGE, TopAbs_FACE).More()
+            and not TopExp_Explorer(raw, TopAbs_VERTEX, TopAbs_EDGE).More()
+        ):
+            desc_cache = self._descriptor_cache
+            min_x = min_y = min_z = math.inf
+            max_x = max_y = max_z = -math.inf
+            all_cached = True
+            for fid in cached_fids:
+                desc = desc_cache.get(("face", fid))
+                if desc is None:
+                    all_cached = False
+                    break
+                bb = desc.bbox
+                min_x = min(min_x, bb.min_pt[0])
+                min_y = min(min_y, bb.min_pt[1])
+                min_z = min(min_z, bb.min_pt[2])
+                max_x = max(max_x, bb.max_pt[0])
+                max_y = max(max_y, bb.max_pt[1])
+                max_z = max(max_z, bb.max_pt[2])
+            if all_cached:
+                result = BBox((min_x, min_y, min_z), (max_x, max_y, max_z))
                 self._bbox_cache[shape] = result
+                if loc.IsIdentity():
+                    self._proto_bbox_cache.setdefault(tidx, result)
                 return result
-        # Exact triangulation-node inner bound (Poly_Triangulation.MinMax has
-        # zero deflection bloat, so every node lies on the true B-Rep surface).
-        # Only faces whose conservative Add_s box pokes outside this inner bound
-        # need exact AddOptimal_s(..., useTriangulation=False).
+        result = self._exact_shape_bbox(raw)
+        self._bbox_cache[shape] = result
+        if loc.IsIdentity():
+            self._proto_bbox_cache.setdefault(tidx, result)
+        return result
+
+    @staticmethod
+    def _exact_shape_bbox(raw) -> BBox:
+        """Exact geometry-only enclosing AABB (never relies on display triangulations)."""
+        has_free_edges = TopExp_Explorer(raw, TopAbs_EDGE, TopAbs_FACE).More()
+        has_free_verts = TopExp_Explorer(raw, TopAbs_VERTEX, TopAbs_EDGE).More()
+        if has_free_edges or has_free_verts:
+            return _bbox(raw)
         faces = _subshapes(raw, "face")
         if len(faces) >= 4:
+            # Build a certified inner bound purely from exact B-Rep vertices.
             inner_box = Bnd_Box()
-            if tidx in self._meshed_options:
-                for face in faces:
-                    floc = TopLoc_Location()
-                    tri = BRep_Tool.Triangulation_s(face, floc)
-                    if tri is not None and tri.NbNodes():
-                        tri.MinMax(inner_box, floc.Transformation())
-            if inner_box.IsVoid():
-                for v in _subshapes(raw, "vertex"):
-                    inner_box.Add(BRep_Tool.Pnt_s(v))
+            for v in _subshapes(raw, "vertex"):
+                inner_box.Add(BRep_Tool.Pnt_s(v))
             if not inner_box.IsVoid():
                 lo_in = np.asarray(inner_box.CornerMin().Coord(), dtype=np.float64)
                 hi_in = np.asarray(inner_box.CornerMax().Coord(), dtype=np.float64)
@@ -2105,49 +2710,18 @@ class OcctKernel:
                         | np.any(fmax > hi_in + eps, axis=1)
                     )
                     if len(extremal) < len(faces):
-                        exact_box = Bnd_Box()
-                        exact_box.Update(
-                            float(lo_in[0]),
-                            float(lo_in[1]),
-                            float(lo_in[2]),
-                            float(hi_in[0]),
-                            float(hi_in[1]),
-                            float(hi_in[2]),
-                        )
-                        mesh_opts = self._meshed_options.get(tidx)
-                        tol_skip = (
-                            mesh_opts.linear_deflection * 2.0
-                            if mesh_opts is not None
-                            else 0.0
-                        )
+                        min_x, min_y, min_z = float(lo_in[0]), float(lo_in[1]), float(lo_in[2])
+                        max_x, max_y, max_z = float(hi_in[0]), float(hi_in[1]), float(hi_in[2])
                         for idx in extremal.tolist():
-                            face = faces[idx]
-                            if (
-                                tol_skip > 0.0
-                                and BRepAdaptor_Surface(face).GetType().name
-                                in ("GeomAbs_Torus", "GeomAbs_Sphere")
-                                and bool(
-                                    np.all(fmin[idx] >= lo_in - tol_skip)
-                                    and np.all(fmax[idx] <= hi_in + tol_skip)
-                                )
-                            ):
-                                continue
-                            BRepBndLib.AddOptimal_s(
-                                face, exact_box, False, False
-                            )
-                        result = BBox(
-                            exact_box.CornerMin().Coord(),
-                            exact_box.CornerMax().Coord(),
-                        )
-                        self._bbox_cache[shape] = result
-                        if loc.IsIdentity():
-                            self._proto_bbox_cache.setdefault(tidx, result)
-                        return result
-        result = _bbox(raw)
-        self._bbox_cache[shape] = result
-        if loc.IsIdentity():
-            self._proto_bbox_cache.setdefault(tidx, result)
-        return result
+                            fbb = _face_exact_geom_bbox(faces[idx])
+                            min_x = min(min_x, fbb.min_pt[0])
+                            min_y = min(min_y, fbb.min_pt[1])
+                            min_z = min(min_z, fbb.min_pt[2])
+                            max_x = max(max_x, fbb.max_pt[0])
+                            max_y = max(max_y, fbb.max_pt[1])
+                            max_z = max(max_z, fbb.max_pt[2])
+                        return BBox((min_x, min_y, min_z), (max_x, max_y, max_z))
+        return _bbox(raw)
 
     def _fast_shape_bbox(self, shape: ShapeId) -> BBox:
         cached = self._bbox_cache.get(shape)
@@ -2168,10 +2742,11 @@ class OcctKernel:
         base = self._shapes[shape]
         loc = base.Location()
         tidx = self._tshape_index(base)
-        if not loc.IsIdentity() and not loc.Transformation().IsNegative():
-            proto_mp = self._proto_mass_cache.get(tidx)
+        okey = (tidx, base.Orientation())
+        if not loc.IsIdentity() and _is_unit_proper_rigid(loc.Transformation()):
+            proto_mp = self._proto_mass_cache.get(okey)
             if proto_mp is None:
-                vol_data = self._proto_vol_cache.get(tidx)
+                vol_data = self._proto_vol_cache.get(okey)
                 unloc = None
                 if vol_data is not None:
                     vol_mass, com0, inertia = vol_data
@@ -2197,7 +2772,7 @@ class OcctKernel:
                     com0,
                     inertia,
                 )
-                self._proto_mass_cache[tidx] = proto_mp
+                self._proto_mass_cache[okey] = proto_mp
             rot, trans = _trsf_rt(loc.Transformation())
             com = tuple((rot @ np.asarray(proto_mp.center_of_mass) + trans).tolist())
             iner = rot @ np.asarray(proto_mp.inertia_tensor) @ rot.T
@@ -2210,7 +2785,7 @@ class OcctKernel:
             self._mass_cache[shape] = result
             return result
 
-        vol_data = self._proto_vol_cache.get(tidx) if loc.IsIdentity() else None
+        vol_data = self._proto_vol_cache.get(okey) if loc.IsIdentity() else None
         if vol_data is not None:
             vol_mass, com0, inertia = vol_data
         else:
@@ -2221,10 +2796,13 @@ class OcctKernel:
             )
             vol_mass = volume.Mass()
             com0 = volume.CentreOfMass().Coord()
-        area = self._surface_area_cache.get(tidx)
-        if area is None:
+        if loc.IsIdentity():
+            area = self._surface_area_cache.get(tidx)
+            if area is None:
+                area = _props(base, "face").Mass()
+                self._surface_area_cache[tidx] = area
+        else:
             area = _props(base, "face").Mass()
-            self._surface_area_cache[tidx] = area
         result = MassProperties(
             vol_mass,
             area,
@@ -2233,14 +2811,16 @@ class OcctKernel:
         )
         self._mass_cache[shape] = result
         if loc.IsIdentity():
-            self._proto_mass_cache.setdefault(tidx, result)
+            self._proto_mass_cache.setdefault(okey, result)
         return result
 
     @_operation()
     def principal_inertia(self, shape: ShapeId) -> PrincipalInertia:
+        from . import _occt_queries
+
         base = self._shapes[shape]
         loc = base.Location()
-        if not loc.IsIdentity() and not loc.Transformation().IsNegative():
+        if not loc.IsIdentity() and _is_unit_proper_rigid(loc.Transformation()):
             rot, _trans = _trsf_rt(loc.Transformation())
             unloc = base.Located(TopLoc_Location())
             self._shapes[shape] = unloc
@@ -2259,48 +2839,66 @@ class OcctKernel:
     def classify_point(
         self, shape: ShapeId, point: Vec3, tol: float = 1e-6
     ) -> PointClassification:
+        from . import _occt_queries
+
         return _occt_queries.classify_point(self, shape, point, tol=tol)
 
     @_operation()
     def classify_points(
         self, shape: ShapeId, points: Sequence[Vec3], tol: float = 1e-6
     ) -> list[PointClassification]:
+        from . import _occt_queries
+
         return _occt_queries.classify_points(self, shape, points, tol=tol)
 
     @_operation()
     def closest_point(self, shape: ShapeId, point: Vec3) -> DistanceResult:
+        from . import _occt_queries
+
         return _occt_queries.closest_point(self, shape, point)
 
     @_operation()
     def eval_face(
         self, shape: ShapeId, face: FaceId, u_norm: float = 0.5, v_norm: float = 0.5
     ) -> SurfaceEval:
+        from . import _occt_queries
+
         return _occt_queries.eval_face(self, shape, face, u_norm=u_norm, v_norm=v_norm)
 
     @_operation()
     def eval_edge(
         self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
     ) -> CurveEval:
+        from . import _occt_queries
+
         return _occt_queries.eval_edge(self, shape, edge, t_norm=t_norm)
 
     @_operation()
     def adjacent_faces(
         self, shape: ShapeId, face: FaceId
     ) -> list[EntityDescriptor]:
+        from . import _occt_queries
+
         return _occt_queries.adjacent_faces(self, shape, face)
 
     @_operation()
     def face_edges(self, shape: ShapeId, face: FaceId) -> list[EntityDescriptor]:
+        from . import _occt_queries
+
         return _occt_queries.face_edges(self, shape, face)
 
     @_operation()
     def edge_faces(self, shape: ShapeId, edge: EdgeId) -> list[EntityDescriptor]:
+        from . import _occt_queries
+
         return _occt_queries.edge_faces(self, shape, edge)
 
     @_operation()
     def tangent_edges(
         self, shape: ShapeId, edge: EdgeId, angle_tol_rad: float = 1e-2
     ) -> list[EntityDescriptor]:
+        from . import _occt_queries
+
         return _occt_queries.tangent_edges(
             self, shape, edge, angle_tol_rad=angle_tol_rad
         )
@@ -2363,16 +2961,139 @@ class OcctKernel:
         return self._local_face_bboxes_cache[tidx]
 
     @staticmethod
-    def _contains_any_solid(outer_shape, inner_solids) -> bool:
-        classifier = BRepClass3d_SolidClassifier(outer_shape)
-        for solid in inner_solids:
-            verts = _subshapes(solid, "vertex")
-            if not verts:
+    def _sample_point_on_solid(solid) -> gp_Pnt | None:
+        vexp = TopExp_Explorer(solid, TopAbs_VERTEX)
+        if vexp.More():
+            return BRep_Tool.Pnt_s(TopoDS.Vertex(vexp.Current()))
+        fexp = TopExp_Explorer(solid, TopAbs_FACE)
+        if fexp.More():
+            face = TopoDS.Face(fexp.Current())
+            u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
+            if (
+                math.isfinite(u0)
+                and math.isfinite(u1)
+                and math.isfinite(v0)
+                and math.isfinite(v1)
+            ):
+                surf = BRepAdaptor_Surface(face)
+                return surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        return None
+
+    @classmethod
+    def _check_solid_containment(
+        cls, outer_solids, outer_boxes: list[tuple[np.ndarray, np.ndarray]], inner_solids
+    ) -> Literal["in", "out", "unknown"]:
+        """Classify a certified point of each inner solid against each outer solid.
+
+        Only skips an outer solid when the certified inner point itself lies
+        strictly outside the outer solid's certified enclosing AABB (never
+        compares two loose outer boxes against each other).
+        """
+        for inner in inner_solids:
+            pt = cls._sample_point_on_solid(inner)
+            if pt is None:
+                return "unknown"
+            px, py, pz = pt.Coord()
+            for outer, (omin, omax) in zip(outer_solids, outer_boxes, strict=True):
+                if (
+                    px < omin[0] - 1e-6
+                    or px > omax[0] + 1e-6
+                    or py < omin[1] - 1e-6
+                    or py > omax[1] + 1e-6
+                    or pz < omin[2] - 1e-6
+                    or pz > omax[2] + 1e-6
+                ):
+                    continue
+                clf = BRepClass3d_SolidClassifier(outer)
+                clf.Perform(pt, 1e-7)
+                st = clf.State()
+                if st in (TopAbs_IN, TopAbs_ON):
+                    return "in"
+                if st == TopAbs_UNKNOWN:
+                    return "unknown"
+        return "out"
+
+    @staticmethod
+    def _tiled_close_box_indices(
+        amin: np.ndarray,
+        amax: np.ndarray,
+        bmin: np.ndarray,
+        bmax: np.ndarray,
+        tol_sq: float,
+        chunk: int = 256,
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Find indices of A and B boxes within sqrt(tol_sq) using bounded scratch memory."""
+        na = len(amin)
+        nb = len(bmin)
+        if na == 0 or nb == 0:
+            return np.empty(0, dtype=np.intp), np.empty(0, dtype=np.intp)
+        hit_a = np.zeros(na, dtype=bool)
+        hit_b = np.zeros(nb, dtype=bool)
+        for i0 in range(0, na, chunk):
+            i1 = min(i0 + chunk, na)
+            alo = amin[i0:i1, None, :]
+            ahi = amax[i0:i1, None, :]
+            for j0 in range(0, nb, chunk):
+                j1 = min(j0 + chunk, nb)
+                d = np.maximum(
+                    0.0,
+                    np.maximum(alo, bmin[None, j0:j1, :])
+                    - np.minimum(ahi, bmax[None, j0:j1, :]),
+                )
+                m = (
+                    d[:, :, 0] * d[:, :, 0]
+                    + d[:, :, 1] * d[:, :, 1]
+                    + d[:, :, 2] * d[:, :, 2]
+                ) <= tol_sq
+                if m.any():
+                    hit_a[i0:i1] |= m.any(axis=1)
+                    hit_b[j0:j1] |= m.any(axis=0)
+        return np.flatnonzero(hit_a), np.flatnonzero(hit_b)
+
+    @staticmethod
+    def _candidate_body_pairs(
+        mins: np.ndarray, maxs: np.ndarray, tol_pad: float
+    ) -> list[tuple[int, int]]:
+        """Bounded-memory sweep-and-prune returning canonical (i < j) candidate pairs."""
+        n = len(mins)
+        if n < 2:
+            return []
+        tol_sq = tol_pad * tol_pad
+        # Choose axis with largest spread of box centers for minimal sweep window.
+        centers = 0.5 * (mins + maxs)
+        spread = centers.max(axis=0) - centers.min(axis=0)
+        axis = int(np.argmax(spread))
+        order = np.argsort(mins[:, axis], kind="mergesort")
+        s_mins = mins[order]
+        s_maxs = maxs[order]
+        s_axis_min = s_mins[:, axis]
+
+        pairs: list[tuple[int, int]] = []
+        chunk = 1024
+        for p in range(n - 1):
+            hi = int(np.searchsorted(s_axis_min, s_maxs[p, axis] + tol_pad, side="right"))
+            if hi <= p + 1:
                 continue
-            classifier.Perform(BRep_Tool.Pnt_s(verts[0]), 1e-7)
-            if classifier.State() == TopAbs_IN:
-                return True
-        return False
+            p_min = s_mins[p]
+            p_max = s_maxs[p]
+            orig_p = int(order[p])
+            for q0 in range(p + 1, hi, chunk):
+                q1 = min(q0 + chunk, hi)
+                d = np.maximum(
+                    0.0,
+                    np.maximum(p_min, s_mins[q0:q1]) - np.minimum(p_max, s_maxs[q0:q1]),
+                )
+                d2 = d[:, 0] * d[:, 0] + d[:, 1] * d[:, 1] + d[:, 2] * d[:, 2]
+                hits = np.flatnonzero(d2 <= tol_sq)
+                if len(hits):
+                    for offset in hits.tolist():
+                        orig_q = int(order[q0 + offset])
+                        if orig_p < orig_q:
+                            pairs.append((orig_p, orig_q))
+                        else:
+                            pairs.append((orig_q, orig_p))
+        pairs.sort()
+        return pairs
 
     def _pair_distance_under_tol(
         self,
@@ -2391,25 +3112,11 @@ class OcctKernel:
         if not solids_a or not solids_b:
             return self.min_distance(sid_a, sid_b).distance
 
-        # Strict containment without boundary intersection is only possible if
-        # an inner solid's AABB fits inside the outer solid's AABB.
-        if (
-            len(solids_a) > 1
-            or (np.all(min_a >= min_b - 1e-6) and np.all(max_a <= max_b + 1e-6))
-        ) and self._contains_any_solid(sb, solids_a):
-            return 0.0
-        if (
-            len(solids_b) > 1
-            or (np.all(min_b >= min_a - 1e-6) and np.all(max_b <= max_a + 1e-6))
-        ) and self._contains_any_solid(sa, solids_b):
-            return 0.0
-
-        # Rigidly transform cached unlocated face AABBs in both bodies' local frames
-        # (vectorized NumPy, zero extra BRepBndLib.Add_s calls) before BRepExtrema.
+        # Only use local-frame rigid transformations for unit-scale proper isometries.
         loc_a, loc_b = sa.Location(), sb.Location()
         id_a, id_b = loc_a.IsIdentity(), loc_b.IsIdentity()
-        if (not id_a and loc_a.Transformation().IsNegative()) or (
-            not id_b and loc_b.Transformation().IsNegative()
+        if (not id_a and not _is_unit_proper_rigid(loc_a.Transformation())) or (
+            not id_b and not _is_unit_proper_rigid(loc_b.Transformation())
         ):
             return self.min_distance(sid_a, sid_b).distance
 
@@ -2421,10 +3128,14 @@ class OcctKernel:
         fb, bmin, bmax = local_b
         tol_sq = tol_pad * tol_pad
 
+        a_lo = amin.min(axis=0)
+        a_hi = amax.max(axis=0)
+        b_lo = bmin.min(axis=0)
+        b_hi = bmax.max(axis=0)
+
         if id_a and id_b:
-            bmin_a, bmax_a = bmin, bmax
-            r_ab = None
-            t_ab = None
+            b_a_lo, b_a_hi = b_lo, b_hi
+            r_ba = t_ba = r_ab = t_ab = None
             rel_loc = TopLoc_Location()
         else:
             if id_a:
@@ -2440,16 +3151,13 @@ class OcctKernel:
             # B expressed in A's local frame: x_A = R_a^T (R_b x_B + t_b - t_a)
             r_ba = ra.T @ rb
             t_ba = ra.T @ (tb - ta)
-            a_lo = amin.min(axis=0)
-            a_hi = amax.max(axis=0)
-            b_lo = bmin.min(axis=0)
-            b_hi = bmax.max(axis=0)
             b_c = 0.5 * (b_lo + b_hi)
             b_h = 0.5 * (b_hi - b_lo)
             b_nc = r_ba @ b_c + t_ba
             b_nh = np.abs(r_ba) @ b_h
+            b_a_lo, b_a_hi = b_nc - b_nh, b_nc + b_nh
             s_sep1 = np.maximum(
-                0.0, np.maximum(a_lo, b_nc - b_nh) - np.minimum(a_hi, b_nc + b_nh)
+                0.0, np.maximum(a_lo, b_a_lo) - np.minimum(a_hi, b_a_hi)
             )
             if float(s_sep1 @ s_sep1) > tol_sq:
                 return None
@@ -2464,34 +3172,91 @@ class OcctKernel:
             )
             if float(s_sep2 @ s_sep2) > tol_sq:
                 return None
-            bmin_a, bmax_a = _transform_boxes_np(bmin, bmax, r_ba, t_ba)
             rel_loc = loc_b if id_a else loc_a.Inverted().Multiplied(loc_b)
 
-        d_axis = np.maximum(
-            0.0,
-            np.maximum(amin[:, None, :], bmin_a[None, :, :])
-            - np.minimum(amax[:, None, :], bmax_a[None, :, :]),
+        # Rule out strict solid containment in BOTH directions per solid before
+        # switching to boundary-only face compounds.
+        boxes_a = (
+            [(min_a, max_a)]
+            if len(solids_a) == 1
+            else [
+                (np.asarray(bb.min_pt, dtype=np.float64), np.asarray(bb.max_pt, dtype=np.float64))
+                for bb in (_fast_bbox(s) for s in solids_a)
+            ]
         )
-        mask = np.einsum("ijk,ijk->ij", d_axis, d_axis) <= tol_sq
-        if not mask.any():
+        boxes_b = (
+            [(min_b, max_b)]
+            if len(solids_b) == 1
+            else [
+                (np.asarray(bb.min_pt, dtype=np.float64), np.asarray(bb.max_pt, dtype=np.float64))
+                for bb in (_fast_bbox(s) for s in solids_b)
+            ]
+        )
+        c_ab = self._check_solid_containment(solids_b, boxes_b, solids_a)
+        if c_ab == "in":
+            return 0.0
+        if c_ab == "unknown":
+            return self.min_distance(sid_a, sid_b).distance
+        c_ba = self._check_solid_containment(solids_a, boxes_a, solids_b)
+        if c_ba == "in":
+            return 0.0
+        if c_ba == "unknown":
+            return self.min_distance(sid_a, sid_b).distance
+
+        # O(Fa + Fb) body-AABB prefilter before bounded-memory tiled face checks.
+        da_body = np.maximum(
+            0.0, np.maximum(amin, b_a_lo) - np.minimum(amax, b_a_hi)
+        )
+        ai_pre = np.flatnonzero(
+            (da_body[:, 0] ** 2 + da_body[:, 1] ** 2 + da_body[:, 2] ** 2) <= tol_sq
+        )
+        if not len(ai_pre):
             return None
 
-        ai = np.flatnonzero(mask.any(axis=1))
-        bi = np.flatnonzero(mask.any(axis=0))
+        if id_a and id_b:
+            db_body = np.maximum(
+                0.0, np.maximum(bmin, a_lo) - np.minimum(bmax, a_hi)
+            )
+            bi_pre = np.flatnonzero(
+                (db_body[:, 0] ** 2 + db_body[:, 1] ** 2 + db_body[:, 2] ** 2) <= tol_sq
+            )
+            if not len(bi_pre):
+                return None
+            bmin_sub, bmax_sub = bmin[bi_pre], bmax[bi_pre]
+        else:
+            assert r_ba is not None and t_ba is not None
+            assert r_ab is not None and t_ab is not None
+            db_body = np.maximum(
+                0.0,
+                np.maximum(bmin, a_nc - a_nh) - np.minimum(bmax, a_nc + a_nh),
+            )
+            bi_pre = np.flatnonzero(
+                (db_body[:, 0] ** 2 + db_body[:, 1] ** 2 + db_body[:, 2] ** 2) <= tol_sq
+            )
+            if not len(bi_pre):
+                return None
+            bmin_sub, bmax_sub = _transform_boxes_np(
+                bmin[bi_pre], bmax[bi_pre], r_ba, t_ba
+            )
 
-        # Second-frame vectorized check of surviving faces in B's local frame.
+        ai_rel, bi_rel = self._tiled_close_box_indices(
+            amin[ai_pre], amax[ai_pre], bmin_sub, bmax_sub, tol_sq
+        )
+        if not len(ai_rel) or not len(bi_rel):
+            return None
+        ai = ai_pre[ai_rel]
+        bi = bi_pre[bi_rel]
+
+        # Second-frame bounded-memory check of surviving faces in B's local frame.
         if r_ab is not None and not id_b:
             amin_b, amax_b = _transform_boxes_np(amin[ai], amax[ai], r_ab, t_ab)
-            d_axis2 = np.maximum(
-                0.0,
-                np.maximum(amin_b[:, None, :], bmin[bi][None, :, :])
-                - np.minimum(amax_b[:, None, :], bmax[bi][None, :, :]),
+            ai_rel2, bi_rel2 = self._tiled_close_box_indices(
+                amin_b, amax_b, bmin[bi], bmax[bi], tol_sq
             )
-            mask2 = np.einsum("ijk,ijk->ij", d_axis2, d_axis2) <= tol_sq
-            if not mask2.any():
+            if not len(ai_rel2) or not len(bi_rel2):
                 return None
-            ai = ai[np.flatnonzero(mask2.any(axis=1))]
-            bi = bi[np.flatnonzero(mask2.any(axis=0))]
+            ai = ai[ai_rel2]
+            bi = bi[bi_rel2]
 
         builder = BRep_Builder()
         ca = TopoDS_Compound()
@@ -2534,16 +3299,10 @@ class OcctKernel:
             maxs[i] = box.max_pt
 
         tol_pad = clearance_tol + 1e-6
-        pos_sep = np.maximum(
-            0.0,
-            np.maximum(mins[:, None, :], mins[None, :, :])
-            - np.minimum(maxs[:, None, :], maxs[None, :, :]),
-        )
-        dist2 = np.einsum("ijk,ijk->ij", pos_sep, pos_sep)
-        cand_i, cand_j = np.where(np.triu(dist2 <= tol_pad * tol_pad, k=1))
+        cand_pairs = self._candidate_body_pairs(mins, maxs, tol_pad)
 
         pairs = []
-        for idx_a, idx_b in zip(cand_i.tolist(), cand_j.tolist()):
+        for idx_a, idx_b in cand_pairs:
             a, b = names[idx_a], names[idx_b]
             sid_a, sid_b = shape_ids[idx_a], shape_ids[idx_b]
             gap = self._pair_distance_under_tol(
@@ -2558,10 +3317,11 @@ class OcctKernel:
             if gap is None or (gap > 1e-6 and gap >= clearance_tol - 1e-9):
                 continue
             if gap <= 1e-6:
-                common = BRepAlgoAPI_Common(
-                    self._shapes[sid_a], self._shapes[sid_b]
-                )
+                common = BRepAlgoAPI_Common()
+                common.SetArguments(_shape_list([self._shapes[sid_a]]))
+                common.SetTools(_shape_list([self._shapes[sid_b]]))
                 common.SetRunParallel(True)
+                common.SetNonDestructive(True)
                 common.Build()
                 if not common.IsDone():
                     raise KernelError(
@@ -2584,6 +3344,7 @@ class OcctKernel:
         angular_deflection: float = 0.25,
         *,
         options: MeshOptions | None = None,
+        double_coords: bool = False,
     ) -> Tessellation:
         return _occt_interop.tessellate(
             self,
@@ -2592,6 +3353,7 @@ class OcctKernel:
             angular_deflection,
             options=options,
             include_descriptors=False,
+            double_coords=double_coords,
         )
 
     @_operation()
@@ -2716,6 +3478,8 @@ class OcctKernel:
         section_plane: Plane | None = None,
         deflection: float = 0.05,
     ) -> HlrProjection:
+        from . import _occt_hlr
+
         return _occt_hlr.project_hlr(
             self,
             shapes,

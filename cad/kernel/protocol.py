@@ -816,23 +816,29 @@ def compute_entity_signature(
     precision: int = 3,
 ) -> str:
     """Hash geometric properties independently of backend handle allocation."""
-
-    def quantize(value: float) -> float:
-        return round(float(value), precision) or 0.0
-
-    properties = (
-        kind,
-        geom_type,
-        tuple(map(quantize, centroid)),
-        quantize(area_or_length),
-        None if normal_or_axis is None else tuple(map(quantize, normal_or_axis)),
-        None if radius is None else quantize(radius),
+    cx, cy, cz = centroid
+    q_cent = (
+        round(float(cx), precision) or 0.0,
+        round(float(cy), precision) or 0.0,
+        round(float(cz), precision) or 0.0,
     )
+    q_measure = round(float(area_or_length), precision) or 0.0
+    if normal_or_axis is None:
+        q_axis = None
+    else:
+        nx, ny, nz = normal_or_axis
+        q_axis = (
+            round(float(nx), precision) or 0.0,
+            round(float(ny), precision) or 0.0,
+            round(float(nz), precision) or 0.0,
+        )
+    q_radius = None if radius is None else (round(float(radius), precision) or 0.0)
+    properties = (kind, geom_type, q_cent, q_measure, q_axis, q_radius)
     return hashlib.sha256(repr(properties).encode()).hexdigest()[:16]
 
 
 def mat4_identity() -> Mat4:
-    return mat4_translate(0.0, 0.0, 0.0)
+    return (1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0)
 
 
 def mat4_translate(dx: float, dy: float, dz: float) -> Mat4:
@@ -843,26 +849,69 @@ def mat4_rotate_axis(
     axis: Vec3, angle_rad: float, origin: Vec3 = (0.0, 0.0, 0.0)
 ) -> Mat4:
     """Right-handed Rodrigues rotation about an axis through origin."""
-    x, y, z = direction = _unit(axis)
-    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    x, y, z = _unit(axis)
     c = math.cos(angle_rad)
-    rotation = (
-        c * np.eye(3)
-        + (1 - c) * np.outer(direction, direction)
-        + math.sin(angle_rad) * skew
+    s = math.sin(angle_rad)
+    t = 1.0 - c
+    r00 = c + t * x * x
+    r01 = t * x * y - s * z
+    r02 = t * x * z + s * y
+    r10 = t * y * x + s * z
+    r11 = c + t * y * y
+    r12 = t * y * z - s * x
+    r20 = t * z * x - s * y
+    r21 = t * z * y + s * x
+    r22 = c + t * z * z
+    ox, oy, oz = origin
+    tx = ox - (r00 * ox + r01 * oy + r02 * oz)
+    ty = oy - (r10 * ox + r11 * oy + r12 * oz)
+    tz = oz - (r20 * ox + r21 * oy + r22 * oz)
+    return (
+        r00, r01, r02, tx,
+        r10, r11, r12, ty,
+        r20, r21, r22, tz,
+        0.0, 0.0, 0.0, 1.0,
     )
-    matrix = np.eye(4)
-    matrix[:3, :3] = rotation
-    matrix[:3, 3] = origin - rotation @ origin
-    return tuple(matrix.ravel().tolist())
 
 
 def mat4_multiply(a: Mat4, b: Mat4) -> Mat4:
     """Compose transforms applying b first, then a."""
-    product = np.reshape(a, (4, 4)) @ np.reshape(b, (4, 4))
-    return tuple(product.ravel().tolist())
+    (
+        a00, a01, a02, a03,
+        a10, a11, a12, a13,
+        a20, a21, a22, a23,
+        a30, a31, a32, a33,
+    ) = a
+    (
+        b00, b01, b02, b03,
+        b10, b11, b12, b13,
+        b20, b21, b22, b23,
+        b30, b31, b32, b33,
+    ) = b
+    return (
+        a00 * b00 + a01 * b10 + a02 * b20 + a03 * b30,
+        a00 * b01 + a01 * b11 + a02 * b21 + a03 * b31,
+        a00 * b02 + a01 * b12 + a02 * b22 + a03 * b32,
+        a00 * b03 + a01 * b13 + a02 * b23 + a03 * b33,
+        a10 * b00 + a11 * b10 + a12 * b20 + a13 * b30,
+        a10 * b01 + a11 * b11 + a12 * b21 + a13 * b31,
+        a10 * b02 + a11 * b12 + a12 * b22 + a13 * b32,
+        a10 * b03 + a11 * b13 + a12 * b23 + a13 * b33,
+        a20 * b00 + a21 * b10 + a22 * b20 + a23 * b30,
+        a20 * b01 + a21 * b11 + a22 * b21 + a23 * b31,
+        a20 * b02 + a21 * b12 + a22 * b22 + a23 * b32,
+        a20 * b03 + a21 * b13 + a22 * b23 + a23 * b33,
+        a30 * b00 + a31 * b10 + a32 * b20 + a33 * b30,
+        a30 * b01 + a31 * b11 + a32 * b21 + a33 * b31,
+        a30 * b02 + a31 * b12 + a32 * b22 + a33 * b32,
+        a30 * b03 + a31 * b13 + a32 * b23 + a33 * b33,
+    )
 
 
 def mat4_apply_point(m: Mat4, pt: Vec3) -> Vec3:
-    x, y, z, _ = np.reshape(m, (4, 4)) @ (*pt, 1.0)
-    return float(x), float(y), float(z)
+    x, y, z = pt
+    return (
+        float(m[0] * x + m[1] * y + m[2] * z + m[3]),
+        float(m[4] * x + m[5] * y + m[6] * z + m[7]),
+        float(m[8] * x + m[9] * y + m[10] * z + m[11]),
+    )

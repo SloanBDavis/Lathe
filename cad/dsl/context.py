@@ -653,7 +653,7 @@ class BuildContext:
     def check_interferences(
         self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
     ) -> list[Interference]:
-        signature = tuple(sorted((name, int(sid)) for name, sid in parts.items()))
+        signature = tuple((name, int(sid)) for name, sid in parts.items())
         key = (signature, float(clearance_tol))
         cached = self._interference_cache.get(key)
         if cached is not None:
