@@ -8,11 +8,12 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import pydantic_core
 from pydantic import ValidationError
 
 from cad.kernel.protocol import EntityDescriptor, Tessellation, Vec3
 
-from .models import BuildReport, EntitySummary, PickMap, PickMapBody
+from .models import BuildReport, PickMap
 
 PALETTE = (
     (0.50, 0.65, 0.77),
@@ -22,18 +23,25 @@ PALETTE = (
 )
 
 
+# Bump whenever entity ID allocation, geometry semantics, or pick-map format changes
+# so pre-upgrade cached artifacts cannot collide with fresh inspection/highlights.
+ARTIFACT_CACHE_VERSION = 2
+
+
 def compute_content_hash(
     model_source: str,
     params_override: dict[str, Any] | None,
     kernel_name: str,
     extra_files: Mapping[str, bytes] | None = None,
+    *,
+    cache_version: int = ARTIFACT_CACHE_VERSION,
 ) -> str:
     files = {
         name: hashlib.sha256(data).hexdigest()
         for name, data in (extra_files or {}).items()
     }
     payload = json.dumps(
-        [model_source, params_override or {}, kernel_name, files],
+        [cache_version, model_source, params_override or {}, kernel_name, files],
         sort_keys=True,
         separators=(",", ":"),
     )
@@ -165,29 +173,50 @@ def write_pick_map(
     bodies: Sequence[tuple[str, Tessellation, Mapping[int, str]]],
     content_hash: str,
     output_path: Path,
-) -> PickMap:
-    def summary(
+    *,
+    return_model: bool = True,
+) -> PickMap | None:
+    def entity_dict(
         entity: EntityDescriptor, provenance: Mapping[int, str]
-    ) -> EntitySummary:
-        result = EntitySummary.model_validate(entity, from_attributes=True)
-        result.provenance = provenance.get(entity.id)
-        return result
+    ) -> dict[str, Any]:
+        return {
+            "id": int(entity.id),
+            "kind": entity.kind,
+            "geom_type": entity.geom_type,
+            "bbox": {
+                "min_pt": [float(v) for v in entity.bbox.min_pt],
+                "max_pt": [float(v) for v in entity.bbox.max_pt],
+            },
+            "centroid": [float(v) for v in entity.centroid],
+            "area_or_length": float(entity.area_or_length),
+            "normal_or_axis": (
+                [float(v) for v in entity.normal_or_axis]
+                if entity.normal_or_axis is not None
+                else None
+            ),
+            "radius": float(entity.radius) if entity.radius is not None else None,
+            "signature": entity.signature,
+            "provenance": provenance.get(entity.id),
+        }
 
-    result = PickMap(
-        content_hash=content_hash,
-        bodies=[
-            PickMapBody(
-                name=name,
-                mesh_index=i,
-                face_tri_ranges=mesh.face_tri_ranges.tolist(),
-                edge_seg_ranges=mesh.edge_seg_ranges.tolist(),
-                edge_positions=mesh.edge_positions.ravel().tolist(),
-                faces=[summary(face, provenance) for face in mesh.faces],
-                edges=[summary(edge, provenance) for edge in mesh.edges],
-            )
+    payload = {
+        "version": "1.0",
+        "content_hash": content_hash,
+        "bodies": [
+            {
+                "name": name,
+                "mesh_index": i,
+                "face_tri_ranges": mesh.face_tri_ranges.tolist(),
+                "edge_seg_ranges": mesh.edge_seg_ranges.tolist(),
+                "edge_positions": mesh.edge_positions.ravel().tolist(),
+                "faces": [entity_dict(face, provenance) for face in mesh.faces],
+                "edges": [entity_dict(edge, provenance) for edge in mesh.edges],
+            }
             for i, (name, mesh, provenance) in enumerate(bodies)
         ],
-    )
+    }
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    output_path.write_text(result.model_dump_json(), encoding="utf-8")
-    return result
+    output_path.write_bytes(pydantic_core.to_json(payload))
+    if not return_model:
+        return None
+    return PickMap.model_validate(payload)
