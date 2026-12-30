@@ -259,11 +259,16 @@ class EntitySet(Sequence[EntityDescriptor]):
                     ep is not None and value in getattr(ep, attr) for ep in inc_provs
                 ):
                     matched.append(entity)
-            else:
-                if strict:
-                    if all(value in getattr(ep, attr) for ep in face_info.values()):
-                        matched.append(entity)
-                elif any(value in getattr(ep, attr) for ep in face_info.values()):
+            elif entity.kind == "solid":
+                solid_faces = getattr(ctx.kernel, "_solid_face_ids", None)
+                if solid_faces is None:
+                    raise ValueError("Kernel does not support solid face incidence")
+                fids = solid_faces(shape_id, entity.id)
+                predicate = all if strict else any
+                if fids and predicate(
+                    fid in face_info and value in getattr(face_info[fid], attr)
+                    for fid in fids
+                ):
                     matched.append(entity)
         return type(self)(matched, shape_id=shape_id, prov_id=self._prov_id)
 

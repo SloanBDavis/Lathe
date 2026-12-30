@@ -6,6 +6,7 @@ import importlib.util
 import json
 import logging
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -337,38 +338,49 @@ def _vtk_probe_key() -> tuple[str, ...]:
     )
 
 
-def _vtk_probe_cache_dir() -> Path:
-    base_env = os.environ.get("XDG_CACHE_HOME")
-    candidates = [
-        (Path(base_env) if base_env else Path.home() / ".cache") / "lathe",
-        Path(tempfile.gettempdir())
-        / f"lathe-vtk-cache-{os.getuid() if hasattr(os, 'getuid') else 'user'}",
-    ]
-    for candidate in candidates:
-        try:
-            candidate.mkdir(mode=0o700, parents=True, exist_ok=True)
-            if os.name == "posix":
-                st = candidate.stat()
-                if st.st_uid != os.getuid():
-                    continue
-                if (st.st_mode & 0o077) != 0:
-                    os.chmod(candidate, 0o700)
+def _vtk_probe_cache_dir() -> Path | None:
+    """Persist only under a user-owned private directory in a trusted tree."""
+    if os.name != "posix":
+        return None
+    try:
+        base = os.environ.get("XDG_CACHE_HOME")
+        root = Path(base) if base else Path.home() / ".cache"
+        if not root.is_absolute() or ".." in root.parts:
+            return None
+        candidate = root / "lathe"
+        uid = os.getuid()
+        for directory in (*reversed(candidate.parents), candidate):
+            try:
+                info = directory.lstat()
+            except FileNotFoundError:
+                directory.mkdir(mode=0o700, exist_ok=True)
+                info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid not in (0, uid):
+                return None
+            if info.st_mode & 0o022 and not info.st_mode & stat.S_ISVTX:
+                return None
+        if info.st_uid == uid and not info.st_mode & 0o077:
             return candidate
-        except OSError:
-            continue
-    return candidates[-1]
+    except (OSError, RuntimeError):
+        pass
+    return None
 
 
-def _vtk_probe_cache_path(key: tuple[str, ...]) -> Path:
+def _vtk_probe_cache_path(key: tuple[str, ...]) -> Path | None:
+    root = _vtk_probe_cache_dir()
+    if root is None:
+        return None
     digest = hashlib.sha256(json.dumps(key).encode()).hexdigest()[:16]
-    return _vtk_probe_cache_dir() / f"vtk_probe_{digest}.json"
+    return root / f"vtk_probe_{digest}.json"
 
 
 def _invalidate_vtk_probe_cache() -> None:
     key = _vtk_probe_key()
     _VTK_PROBE_CACHE.pop(key, None)
     try:
-        _vtk_probe_cache_path(key).unlink(missing_ok=True)
+        path = _vtk_probe_cache_path(key)
+        if path is not None:
+            path.unlink(missing_ok=True)
     except OSError:
         pass
 
@@ -387,8 +399,10 @@ def _vtk_available() -> bool:
 
     cache_path = _vtk_probe_cache_path(key)
     try:
-        if cache_path.is_file():
-            data = json.loads(cache_path.read_text(encoding="utf-8"))
+        if cache_path is not None and stat.S_ISREG(cache_path.lstat().st_mode):
+            fd = os.open(cache_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "r", encoding="utf-8") as handle:
+                data = json.load(handle)
             if (
                 isinstance(data, dict)
                 and data.get("key") == list(key)
@@ -435,9 +449,10 @@ raise SystemExit(0 if window.SupportsOpenGL() else 1)
     ttl = _VTK_PROBE_POS_TTL_S if available else _VTK_PROBE_NEG_TTL_S
     expires_at = time.time() + ttl
     _VTK_PROBE_CACHE[key] = (available, expires_at)
+    if cache_path is None:
+        return available
     tmp_path: Path | None = None
     try:
-        cache_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="w",
             dir=cache_path.parent,

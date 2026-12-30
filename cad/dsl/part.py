@@ -135,6 +135,21 @@ class Part:
     mesh_options: MeshOptions | None = None
     _prov_id: int | None = field(default=None, repr=False, compare=False)
 
+    def __post_init__(self):
+        if self._prov_id is None:
+            try:
+                ctx = current_context()
+            except RuntimeError:
+                return  # Detached handles can also be used for report construction.
+            self._bind_provenance(ctx)
+
+    def _bind_provenance(self, ctx) -> int:
+        if self._prov_id is None:
+            node = ctx.provenance.bind(ctx.kernel, self.shape_id)
+            object.__setattr__(self, "_prov_id", node)
+            return node
+        return self._prov_id
+
     @classmethod
     def _new(cls, op: str, shape: ShapeId) -> Part:
         prov_id = current_context().record_op(op, shape)
@@ -157,16 +172,14 @@ class Part:
         """Attach one or more semantic tags to this part's faces for downstream selection."""
         if not tags:
             return self
-        prov_id = current_context().add_tags(
-            self.shape_id, tags, prov_id=self._prov_id
-        )
+        ctx = current_context()
+        prov_id = ctx.add_tags(self.shape_id, tags, prov_id=self._bind_provenance(ctx))
         return replace(self, _prov_id=prov_id)
 
     def with_feature(self, name: str) -> Part:
         """Attach a semantic feature name to this part's faces for downstream selection."""
-        prov_id = current_context().add_feature(
-            self.shape_id, name, prov_id=self._prov_id
-        )
+        ctx = current_context()
+        prov_id = ctx.add_feature(self.shape_id, name, prov_id=self._bind_provenance(ctx))
         return replace(self, _prov_id=prov_id)
 
     @classmethod

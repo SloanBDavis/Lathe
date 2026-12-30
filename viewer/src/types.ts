@@ -18,6 +18,8 @@ export interface EntitySummary {
   radius: number | null
   signature: string
   provenance: string | null
+  features?: string[]
+  tags?: string[]
 }
 
 export interface PickMapBody {
@@ -48,6 +50,8 @@ export interface SelectionContext {
   normal_or_axis: Vec3 | null
   hit_point: Vec3
   provenance: string | null
+  features?: string[]
+  tags?: string[]
   timestamp?: string
 }
 

@@ -25,7 +25,7 @@ PALETTE = (
 
 # Bump whenever entity ID allocation, geometry semantics, or pick-map format changes
 # so pre-upgrade cached artifacts cannot collide with fresh inspection/highlights.
-ARTIFACT_CACHE_VERSION = 2
+ARTIFACT_CACHE_VERSION = 3
 
 
 def compute_content_hash(

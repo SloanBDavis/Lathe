@@ -7,7 +7,7 @@ on a bonded drum per axis. Thin flexible liners between rigid fairleads,
 cables, adhesive, threads and forearm equipment are outside the solid BOM.
 """
 
-from functools import lru_cache
+from functools import partial
 from math import cos, pi, sin
 
 from cad.dsl import (
@@ -32,6 +32,7 @@ from cad.dsl import (
 )
 from cad.dsl import mat4_rotate_axis_deg as rot
 from cad.dsl import mat4_translate as T
+from cad.dsl.prototypes import build_prototypes
 
 FRAME = (0.18, 0.26, 0.34)
 SHELL = (0.73, 0.81, 0.85)
@@ -119,7 +120,6 @@ def build(p):
     hand = Assembly("R21")
     gap = p.joint_clearance
     r = p.pin_diameter / 2
-    palm(p, hand)
 
     # Hinge stock in the X-axis fixture. Half-round ends and straight
     # shoulders are one extrusion, so no seams through a journal.
@@ -136,36 +136,34 @@ def build(p):
             .extrude(width)
         )
 
-    tang = lug(-4.8, 7.5, 9, r + gap)
-
-    @lru_cache(None)
     def fork(w):
         # Bonded axle seats with 0.035 mm retaining compound clearance.
         a = 4.8 + gap
         return (lug(-w, w - a, -9, r + PIN_FIT), lug(a, w - a, -9, r + PIN_FIT))
 
     # Revolved V rim, free of both ears. Bond to moving tang face.
-    drum = Part.revolve(
-        Sketch(Plane.xy()).polygon(
-            [
-                (2.7 + BOND, r + gap),
-                (4.8, r + gap),
-                (4.8, 4.35),
-                (4.38, 4.35),
-                (3.92, 3.62),
-                (3.62, 3.62),
-                (3.16, 4.35),
-                (2.7 + BOND, 4.35),
-            ]
-        ),
-        (0, 0, 0),
-        X,
-    )
+    def make_drum():
+        drum = Part.revolve(
+            Sketch(Plane.xy()).polygon(
+                [
+                    (2.7 + BOND, r + gap),
+                    (4.8, r + gap),
+                    (4.8, 4.35),
+                    (4.38, 4.35),
+                    (3.92, 3.62),
+                    (3.62, 3.62),
+                    (3.16, 4.35),
+                    (2.7 + BOND, 4.35),
+                ]
+            ),
+            (0, 0, 0),
+            X,
+        )
+        return (drum,)
 
-    @lru_cache(None)
     def axle(w):
         pin = cross(r, -w - 0.32, w + 0.32)
-        return pin.chamfer(pin.edges().circular(), 0.22)
+        return (pin.chamfer(pin.edges().circular(), 0.22),)
 
     # For transverse hinges rotate the complete machining fixture by 90°.
     def fixture_angle(axis):
@@ -174,9 +172,8 @@ def build(p):
     def fixture(axis):
         return rot(Z, fixture_angle(axis))
 
-    @lru_cache(None)
     def link(L, w, in_axis, out_axis):
-        root = tang.transform(fixture(in_axis))
+        root = lug(-4.8, 7.5, 9, r + gap).transform(fixture(in_axis))
         if not out_axis:
             # Separate overmould cut from the same rounded blank.
             tip = box(2 * w - 1, 2 * w - 1, 5.7, L)
@@ -202,11 +199,11 @@ def build(p):
                     for y in (-4.48, 4.48)
                 )
             )
-        return body, None
+        return (body,)
 
-    def ray(name, parent, lengths, w):
+    def ray(name, parent):
+        lengths, axes, w = digits[name]
         thumb = name == "thumb"
-        axes = (Y, X, Y, X, X) if thumb else (Y, X, X, X)
         limits = THUMB if thumb else FINGER
         names = (
             ("cmc_carrier", "metacarpal", "mcp_carrier", "proximal", "distal")
@@ -219,9 +216,7 @@ def build(p):
         ):
             label = name + "_" + key
             child = name + "_" + segment
-            part, pad = link(
-                length, w, axis, axes[i + 1] if i + 1 < len(axes) else None
-            )
+            part, *pads = prototypes[link_key(length, w, axes, i)]
             hand.add(
                 child,
                 part.with_material(AL_6061),
@@ -231,7 +226,7 @@ def build(p):
             # The axle stays in the upstream fork. The drum turns with the tang.
             hand.add_instance(
                 label + "_axle",
-                axle(w).with_material(STEEL_304),
+                prototypes["axle", w][0].with_material(STEEL_304),
                 origin,
                 (Z, fixture_angle(axis)),
                 ALLOY,
@@ -256,29 +251,68 @@ def build(p):
                 DRUM,
                 parent=child,
             )
-            if pad:
+            if pads:
                 hand.add(
-                    name + "_pad", pad.with_material(TPU_95A), color=GRIP, parent=child
+                    name + "_pad",
+                    pads[0].with_material(TPU_95A),
+                    color=GRIP,
+                    parent=child,
                 )
             parent, origin = child, (0, 0, length)
 
-    # Socket origins coincide with the first hinge of each digit.
-    for name, (x, z, proximal, middle, distal, w) in RAYS.items():
+    def make_socket(w, z):
         mount = box(15, 16, 71 + BOND - z, -5.6)
         mount = mount.fillet(mount.edges().parallel_to(Z), 2)
         ears = [e.transform(fixture(Y)) for e in fork(w)]
         socket = mount.union(*ears).cut(drill(1.8, 69 - z, -5, 0, 2.9))
+        return (socket,)
+
+    def make_thenar():
+        bracket = box(17, 3.5 - BOND, -10, 10, 0, -8.25 + BOND / 2)
+        bracket = bracket.cut(Part.cylinder(2, 7, Plane((4, -11, 0), Y, X)))
+        bracket = bracket.rotate(Z, -172).rotate(X, -90)
+        bracket = bracket.union(*(e.transform(fixture(Y)) for e in fork(8.5)))
+        return (bracket,)
+
+    def link_key(length, w, axes, i):
+        return length, w, axes[i], axes[i + 1] if i + 1 < len(axes) else None
+
+    digits = {
+        name: ((CARRIER, proximal, middle, distal), (Y, X, X, X), w)
+        for name, (_, _, proximal, middle, distal, w) in RAYS.items()
+    }
+    digits["thumb"] = ((CARRIER, 21, CARRIER, 20, 18), (Y, X, Y, X, X), 8.5)
+
+    # Schedule the two large palm plates and drilled links first. Identical
+    # links, axles and drums need only one prototype across all five digits.
+    palm_jobs = palm_factories(p)
+    plates = {key: palm_jobs.pop(key) for key in ("chassis", "service_lid")}
+    drilled, other_links = {}, {}
+    fixtures = {"thenar": make_thenar, "drum": make_drum}
+    for name, (lengths, axes, w) in digits.items():
+        if name != "thumb":
+            fixtures[name] = partial(make_socket, w, RAYS[name][1])
+        fixtures["axle", w] = partial(axle, w)
+        for i, length in enumerate(lengths):
+            key = link_key(length, w, axes, i)
+            jobs = drilled if length != CARRIER and i + 1 < len(axes) else other_links
+            jobs[key] = partial(link, *key)
+
+    prototypes = build_prototypes(plates | drilled | other_links | palm_jobs | fixtures)
+    palm(hand, prototypes)
+    (drum,) = prototypes["drum"]
+
+    # Socket origins coincide with the first hinge of each digit.
+    for name, (x, z, *_) in RAYS.items():
+        (socket,) = prototypes[name]
         parent = name + "_socket"
         hand.add(parent, socket.with_material(AL_6061), T(x, 0, z), FRAME, group=name)
-        ray(name, parent, (CARRIER, proximal, middle, distal), w)
+        ray(name, parent)
 
     # Clock the fixed CMC socket 8 degrees toward the ulna. Its local Y
     # points up the hand and its local Z points out of the palm.
     clocking = mat4_multiply(rot(Z, 172), rot(X, 90))
-    bracket = box(17, 3.5 - BOND, -10, 10, 0, -8.25 + BOND / 2)
-    bracket = bracket.cut(Part.cylinder(2, 7, Plane((4, -11, 0), Y, X)))
-    bracket = bracket.rotate(Z, -172).rotate(X, -90)
-    bracket = bracket.union(*(e.transform(fixture(Y)) for e in fork(8.5)))
+    (bracket,) = prototypes["thenar"]
     hand.add(
         "thenar",
         bracket.with_material(AL_6061),
@@ -286,7 +320,7 @@ def build(p):
         JOINT,
         group="thumb",
     )
-    ray("thumb", "thenar", (CARRIER, 21, CARRIER, 20, 18), 8.5)
+    ray("thumb", "thenar")
 
     for pose, rows in POSES.items():
         values = {}
@@ -308,10 +342,10 @@ def build(p):
     return hand
 
 
-def palm(p, hand):
-    def add(name, part, color, material=AL_6061):
-        hand.add(name, part.with_material(material), color=color, group="palm")
+SCREWS = [(-31, 55), (31, 55), (-18, 23), (18, 23)]
 
+
+def palm_factories(p):
     W = p.palm_width / 2
 
     def plate(points, y, depth, blend):
@@ -319,34 +353,99 @@ def palm(p, hand):
         shape = shape.fillet(shape.edges().parallel_to(Y), blend)
         return shape.fillet(shape.edges().perpendicular_to(Y), 1.4)
 
-    outline = [(-25, 10), (25, 10), (W, 39), (W, 71), (-W, 71), (-W, 33)]
-    frame = plate(outline, 12, 23, 5)
-    # Dorsal service bay and integral lands for M2 screws.
-    pocket = box(65, 22, 32, 65, 0, -4)
-    pocket = pocket.fillet(pocket.edges().parallel_to(Y), 7)
-    frame = frame.cut(pocket, box(38, 21, 17, 45, 0, -4))
-    lid = plate(
-        [(-21, 14), (21, 14), (W - 2, 41), (W - 2, 69), (-W + 2, 69), (-W + 2, 36)],
-        -11 - BOND,
-        3.4,
-        4,
-    )
-
     def along_y(x, z, y, r, h):
         return Part.cylinder(r, h, Plane((x, y, z), Y, X))
 
-    screw = drill(0.98, 0, 10).union(drill(1.86, -1.85, 0))
-    screw = screw.cut(
-        Sketch(Plane.xy(-2))
-        .polygon([(0.89 * cos(i * pi / 3), 0.89 * sin(i * pi / 3)) for i in range(6)])
-        .extrude(1.3)
-    )
-    holes = []
-    bosses = []
-    for i, (x, z) in enumerate([(-31, 55), (31, 55), (-18, 23), (18, 23)]):
-        bosses.append(along_y(x, z, -11, 3.2, 19))
-        holes.append(along_y(x, z, -13, 1.02, 12))
-        lid = lid.cut(along_y(x, z, -16, 1.16, 7), along_y(x, z, -16, 2.1, 3.6 - BOND))
+    def ports():
+        return [
+            drill(2.45, -1, 21, x, y)
+            for x, y in ((-12, 0), (-6, 0), (0, 0), (6, 0), (12, 0), (0, 6))
+        ]
+
+    def make_frame():
+        outline = [(-25, 10), (25, 10), (W, 39), (W, 71), (-W, 71), (-W, 33)]
+        frame = plate(outline, 12, 23, 5)
+        # Dorsal service bay and integral lands for M2 screws.
+        pocket = box(65, 22, 32, 65, 0, -4)
+        pocket = pocket.fillet(pocket.edges().parallel_to(Y), 7)
+        frame = frame.cut(pocket, box(38, 21, 17, 45, 0, -4))
+        holes = []
+        bosses = []
+        for x, z in SCREWS:
+            bosses.append(along_y(x, z, -11, 3.2, 19))
+            holes.append(along_y(x, z, -13, 1.02, 12))
+        outlets = [drill(1.8, 61, 73, x, 2.9) for x in (-31, -10, 11, 31)]
+        frame = frame.union(*bosses).cut(
+            *holes, *ports(), *outlets, along_y(-28, 41, 5, 2.6, 10)
+        )
+        return (frame,)
+
+    def make_lid():
+        lid = plate(
+            [(-21, 14), (21, 14), (W - 2, 41), (W - 2, 69), (-W + 2, 69), (-W + 2, 36)],
+            -11 - BOND,
+            3.4,
+            4,
+        )
+
+        for x, z in SCREWS:
+            lid = lid.cut(
+                along_y(x, z, -16, 1.16, 7), along_y(x, z, -16, 2.1, 3.6 - BOND)
+            )
+        # Radiused ventilation windows over the cable distribution bay.
+        vents = [
+            Sketch(Plane.xz(-10)).slot(h, 3.6, (x, 46), 90 - x * 0.44).extrude(7)
+            for x, h in zip((-20, -10, 0, 10, 20), (17, 22, 26, 22, 17))
+        ]
+        lid = lid.cut(*vents)
+        return (lid,)
+
+    def make_screw():
+        screw = drill(0.98, 0, 10).union(drill(1.86, -1.85, 0))
+        screw = screw.cut(
+            Sketch(Plane.xy(-2))
+            .polygon(
+                [(0.89 * cos(i * pi / 3), 0.89 * sin(i * pi / 3)) for i in range(6)]
+            )
+            .extrude(1.3)
+        )
+        return (screw,)
+
+    def make_wrist():
+        collar = drill(26, 0, 5).union(drill(17, 5, 10 - BOND))
+        collar = collar.cut(
+            *ports(),
+            *(
+                drill(2, -1, 6, 21.5 * cos(i * pi / 3), 21.5 * sin(i * pi / 3))
+                for i in range(6)
+            ),
+        )
+        return (collar,)
+
+    def grip(outline):
+        return (plate(outline, 15.5, 3.5 - BOND, 4),)
+
+    factories = {
+        "chassis": make_frame,
+        "service_lid": make_lid,
+        "screw": make_screw,
+        "wrist": make_wrist,
+    }
+    # Replaceable palmar traction islands, flush bonded to the chassis.
+    for name, outline in [
+        ("heel", [(-16, 18), (19, 18), (33, 43), (30, 50), (-14, 42)]),
+        ("transverse", [(-34, 58), (-14, 48), (33, 54), (33, 65), (-34, 65)]),
+    ]:
+        factories[name + "_grip"] = partial(grip, outline)
+    return factories
+
+
+def palm(hand, prototypes):
+    def add(name, part, color, material=AL_6061):
+        hand.add(name, part.with_material(material), color=color, group="palm")
+
+    (screw,) = prototypes["screw"]
+    for i, (x, z) in enumerate(SCREWS):
         hand.add_instance(
             "cover_M2_" + str(i),
             screw.with_material(STEEL_304),
@@ -355,40 +454,10 @@ def palm(p, hand):
             ALLOY,
             group="palm",
         )
-    ports = [
-        drill(2.45, -1, 21, x, y)
-        for x, y in ((-12, 0), (-6, 0), (0, 0), (6, 0), (12, 0), (0, 6))
-    ]
-    outlets = [drill(1.8, 61, 73, x, 2.9) for x in (-31, -10, 11, 31)]
-    frame = frame.union(*bosses).cut(
-        *holes, *ports, *outlets, along_y(-28, 41, 5, 2.6, 10)
-    )
-    # Radiused ventilation windows over the cable distribution bay.
-    vents = [
-        Sketch(Plane.xz(-10)).slot(h, 3.6, (x, 46), 90 - x * 0.44).extrude(7)
-        for x, h in zip((-20, -10, 0, 10, 20), (17, 22, 26, 22, 17))
-    ]
-    lid = lid.cut(*vents)
-    # Replaceable palmar traction islands, flush bonded to the chassis.
-    for name, outline in [
-        ("heel", [(-16, 18), (19, 18), (33, 43), (30, 50), (-14, 42)]),
-        ("transverse", [(-34, 58), (-14, 48), (33, 54), (33, 65), (-34, 65)]),
-    ]:
-        add(
-            name + "_grip",
-            plate(outline, 15.5, 3.5 - BOND, 4),
-            color=GRIP,
-            material=TPU_95A,
-        )
-    add("chassis", frame, color=FRAME)
-    add("service_lid", lid, color=SHELL)
-    collar = drill(26, 0, 5).union(drill(17, 5, 10 - BOND))
-    collar = collar.cut(
-        *ports,
-        *(
-            drill(2, -1, 6, 21.5 * cos(i * pi / 3), 21.5 * sin(i * pi / 3))
-            for i in range(6)
-        ),
-    )
-    add("wrist", collar, color=JOINT)
+    for name in ("heel_grip", "transverse_grip"):
+        add(name, prototypes[name][0], GRIP, TPU_95A)
+    add("chassis", prototypes["chassis"][0], FRAME)
+    add("service_lid", prototypes["service_lid"][0], SHELL)
+    (collar,) = prototypes["wrist"]
+    add("wrist", collar, JOINT)
     expect_bbox(collar, (52, 52, 10 - BOND))

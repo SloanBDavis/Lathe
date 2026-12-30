@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -13,6 +12,7 @@ from cad.dsl import (
     Part,
     Plane,
     Sketch,
+    Surface,
     Z,
     build_context,
     feature,
@@ -509,23 +509,23 @@ def build():
         assert pm_e.features == ins_e["features"]
         assert pm_e.tags == ins_e["tags"]
 
-    # SelectionContext round-trips features/tags and stays backward-compatible when omitted.
-    sel = SelectionContext(
-        body="bracket",
-        kind="face",
-        entity_id=bore_faces[0].id,
-        face_signature=bore_faces[0].signature,
-        geom_type=bore_faces[0].geom_type,
-        provenance=bore_faces[0].provenance,
-        features=bore_faces[0].features,
-        tags=bore_faces[0].tags,
-    )
-    restored = SelectionContext.model_validate(json.loads(sel.model_dump_json()))
-    assert restored == sel
-    legacy_payload = sel.model_dump(exclude={"features", "tags"})
-    legacy_restored = SelectionContext.model_validate(legacy_payload)
-    assert legacy_restored.features == []
-    assert legacy_restored.tags == []
+    from fastapi.testclient import TestClient
+
+    from cad.server import create_app
+
+    with TestClient(create_app(model_path, kernel="occt", enable_watcher=False)) as client:
+        for entity in (bore_faces[0], junction_edges[0]):
+            payload = entity.model_dump(exclude={"id", "signature", "bbox"})
+            payload.update(body=body.name, entity_id=entity.id, face_signature=entity.signature)
+            for legacy in (False, True):
+                if legacy:
+                    del payload["features"], payload["tags"]
+                response = client.post("/api/selection", json=payload)
+                assert response.status_code == 200
+                restored = SelectionContext.model_validate(response.json()["selection"])
+                assert restored.kind == entity.kind
+                assert restored.features == ([] if legacy else entity.features)
+                assert restored.tags == ([] if legacy else entity.tags)
 
 
 def test_manifold_kernel_zero_regression():
@@ -543,16 +543,23 @@ def test_manifold_kernel_zero_regression():
             assert len(tagged.faces(feature="chassis")) == 6
             assert len(tagged.faces().tagged("painted")) == 6
 
-            cutter = Part.cylinder(3, 20).translate(10, 10, -5)
+            moved = tagged.translate(20, 0, 0).rotate(Z, 30)
+            assert len(moved.faces(tag="painted")) == 6
+            assert len(moved.edges(feature="chassis")) == 12
+            cutter = Part.cylinder(3, 20).tag("tool").translate(10, 10, -5)
             with feature("bore", tags=("machined",)):
                 drilled = stock.cut(cutter)
 
-            # Untouched outer side faces retain "base" via signature fallback;
-            # new cylindrical bore face gets "bore" + "machined".
-            assert len(drilled.faces(feature="base")) >= 4
-            assert len(drilled.faces(feature="bore").cylindrical()) == 1
-            assert len(drilled.faces().tagged("machined")) >= 1
-            assert len(drilled.edges(feature="bore")) >= 1
+            bore = drilled.faces().cylindrical().single()
+            outer = {f.id for f in drilled.faces() if f.id != bore.id}
+            assert len(outer) == 6
+            assert {f.id for f in drilled.faces(feature="base")} == outer
+            assert {f.id for f in drilled.faces(tag="structural")} == outer
+            rims = {e.id for e in drilled.edges() if e.bbox.min_pt[0] > 6 and e.bbox.max_pt[0] < 14}
+            assert len(rims) == 2 and len(drilled.edges()) == 14
+            for key in ({"feature": "bore"}, {"tag": "machined"}, {"tag": "tool"}):
+                assert drilled.faces(**key).single().id == bore.id
+                assert {e.id for e in drilled.edges(**key)} == rims
             assert len(ctx.face_provenance_info(drilled.shape_id)) == len(
                 drilled.faces()
             )
@@ -657,3 +664,50 @@ def test_nested_context_restoration_and_strict_edge_selection(ctx):
     edge_info = ctx.edge_provenance_info(part.shape_id)
     j_id = junction.single().id
     assert "base" in edge_info[j_id].features and "boss" in edge_info[j_id].features
+
+
+@pytest.mark.parametrize("reverse", [True, False])
+@pytest.mark.parametrize("source", ["thicken", "sew", "bare"])
+def test_independent_surface_branches(ctx, reverse, source):
+    if source == "thicken":
+        original = Surface.planar(Sketch().rect(10, 10)).thicken(1)
+    elif source == "sew":
+        original = Surface.sew_to_solid([
+            Surface.planar(Sketch(plane(d)).polygon([(0, 0), (10, 0), (10, 10), (0, 10)]))
+            for plane in (Plane.xy, Plane.xz, Plane.yz) for d in (0, 10)
+        ])
+    else:
+        original = Part(ctx.kernel.make_box(10, 10, 10, Plane.xy()))
+    a, b = original.tag("a"), original.tag("b")
+    tool = Part.cylinder(1, 20).translate(2, 2, -5)
+    cases = [(original, None), (a, "a"), (b, "b"), (a.cut(tool), "a"), (b.cut(tool), "b")]
+    for part, expected in cases[::-1] if reverse else cases:
+        for label in ("a", "b"):
+            assert len(part.faces(tag=label)) == (6 if label == expected else 0)
+
+
+@pytest.mark.parametrize("backend", [OcctKernel, ManifoldKernel])
+def test_solid_identity_is_local(backend):
+    kernel = backend()
+    try:
+        with build_context(kernel):
+            part = Part.box(1, 1, 1)
+            left = part.with_feature("a").tag("red")
+            right = part.translate(3, 0, 0).with_feature("b").tag("blue")
+            solids = left.union(right).solids()
+            assert len(solids) == 2
+            for strict in (False, True):
+                for name, color, x in (("a", "red", 0.5), ("b", "blue", 3.5)):
+                    hit = solids.from_feature(name, strict=strict).single()
+                    assert hit.centroid[0] == pytest.approx(x)
+                    assert solids.tagged(color, strict=strict).single().id == hit.id
+    finally:
+        kernel.close()
+
+
+def test_sheet_filters_retain_binding(ctx):
+    with feature("blank", tags=("sheet",)):
+        sheet = Surface.planar(Sketch().rect(10, 10))
+    moved = sheet.rotate(Z, 40).translate(20, 0, 0)
+    assert len(moved.faces().from_feature("blank").tagged("sheet")) == 1
+    assert len(moved.edges().tagged("sheet").from_feature("blank")) == 4

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import radians
 from typing import TYPE_CHECKING
 
@@ -64,17 +64,20 @@ class Surface:
 
     shape_id: ShapeId
     name: str = ""
+    _prov_id: int | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def _new(
         cls, op: str, shape: ShapeId, prev: Sequence[ShapeId] = ()
     ) -> Surface:
-        current_context().record_op(op, shape, prev)
-        return cls(shape)
+        node = current_context().record_op(op, shape, prev)
+        return cls(shape, _prov_id=node)
 
     def _modified(self, op: str, shape: ShapeId) -> Surface:
-        current_context().record_op(op, shape, (self.shape_id,))
-        return replace(self, shape_id=shape)
+        node = current_context().record_op(
+            op, shape, (self.shape_id,), self_prov_ids=(self._prov_id,)
+        )
+        return replace(self, shape_id=shape, _prov_id=node)
 
     @classmethod
     def bspline(
@@ -232,8 +235,10 @@ class Surface:
             tolerance=tolerance,
             allow_fallback=allow_fallback,
         )
-        current_context().record_op("thicken", shape, (self.shape_id,))
-        return Part(shape)
+        node = current_context().record_op(
+            "thicken", shape, (self.shape_id,), self_prov_ids=(self._prov_id,)
+        )
+        return Part(shape, _prov_id=node)
 
     @classmethod
     def sew_to_solid(
@@ -246,8 +251,10 @@ class Surface:
         solid_id = _kernel().sew_shapes(
             shape_ids, tolerance=tolerance, make_solid=True
         )
-        current_context().record_op("sew_to_solid", solid_id, shape_ids)
-        return Part(solid_id)
+        node = current_context().record_op(
+            "sew_to_solid", solid_id, shape_ids, self_prov_ids=[s._prov_id for s in surfaces]
+        )
+        return Part(solid_id, _prov_id=node)
 
     @classmethod
     def sew(
@@ -260,7 +267,10 @@ class Surface:
         shell_id = _kernel().sew_shapes(
             shape_ids, tolerance=tolerance, make_solid=False
         )
-        return cls._new("sew", shell_id, shape_ids)
+        node = current_context().record_op(
+            "sew", shell_id, shape_ids, self_prov_ids=[s._prov_id for s in surfaces]
+        )
+        return cls(shell_id, _prov_id=node)
 
     def area(self) -> float:
         return _kernel().mass_properties(self.shape_id).surface_area
@@ -269,10 +279,14 @@ class Surface:
         return _kernel().bounding_box(self.shape_id)
 
     def faces(self) -> FaceSelector:
-        return FaceSelector(_kernel().entities(self.shape_id, "face"))
+        return FaceSelector(
+            _kernel().entities(self.shape_id, "face"), shape_id=self.shape_id, prov_id=self._prov_id
+        )
 
     def edges(self) -> EdgeSelector:
-        return EdgeSelector(_kernel().entities(self.shape_id, "edge"))
+        return EdgeSelector(
+            _kernel().entities(self.shape_id, "edge"), shape_id=self.shape_id, prov_id=self._prov_id
+        )
 
     def min_distance(self, other: Surface | Part) -> DistanceResult:
         return _kernel().min_distance(self.shape_id, other.shape_id)

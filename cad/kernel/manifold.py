@@ -606,6 +606,8 @@ class ManifoldKernel:
         self._edges = {}
         self._regions = {}
         self._topology = {}
+        self._facet_parents = {}
+        self._solid_faces = {}
 
     def capabilities(self) -> KernelCapabilities:
         return KernelCapabilities(
@@ -627,6 +629,8 @@ class ManifoldKernel:
             self._edges,
             self._regions,
             self._topology,
+            self._facet_parents,
+            self._solid_faces,
         ):
             arena.clear()
 
@@ -639,11 +643,54 @@ class ManifoldKernel:
     def clear_fallbacks(self) -> None:
         return None
 
-    def _store(self, body):
+    def _solid_face_ids(self, shape, solid):
+        return self._solid_faces[solid]
+
+    def _labeled_mesh(self, shape, parents, points=None):
+        # Manifold preserves explicit face_id through retriangulation. Use a
+        # distinct ID per facet since a smooth cluster need not be planar.
+        mesh, entities, groups, _ = self._clusters(shape)
+        ids = np.arange(len(mesh.faces), dtype=np.uint64)
+        source = np.empty(len(ids), dtype=np.uint64)
+        for face, group in zip(entities["face"], groups, strict=True):
+            source[group] = face.id
+        run = Manifold.reserve_ids(1)
+        parents[run] = source
+        return Manifold(
+            m.Mesh64(
+                np.array(mesh.vertices if points is None else points, dtype=np.float64),
+                np.array(mesh.faces, dtype=np.uint64),
+                run_index=np.array([0, ids.size * 3], dtype=np.uint64),
+                run_original_id=np.array([run], dtype=np.uint32),
+                face_id=ids,
+            )
+        )
+
+    def _facet_history(self, shape):
+        parents = self._facet_parents.get(shape)
+        if parents is None:
+            return None
+        _, entities, groups, _ = self._clusters(shape)
+        return {
+            face.id: tuple(int(fid) for fid in np.unique(parents[group]) if fid)
+            for face, group in zip(entities["face"], groups, strict=True)
+        }
+
+    def _store(self, body, parents=None):
         if body.status() != m.Error.NoError or body.is_empty() or body.volume() <= 0:
             raise ValueError(f"Empty or invalid result ({body.status()})")
         key = ShapeId(next(self._ids))
         self._shapes[key] = body
+        if parents is not None:
+            mesh = body.to_mesh64()
+            lineage = np.zeros(len(mesh.tri_verts), dtype=np.uint64)
+            # Generated faces (e.g. half-space caps) have independent runs.
+            for i, run in enumerate(mesh.run_original_id):
+                source = parents.get(int(run))
+                if source is not None:
+                    start, stop = (int(v) // 3 for v in mesh.run_index[i:i+2])
+                    lineage[start:stop] = source[mesh.face_id[start:stop]]
+            self._facet_parents[key] = lineage
         return key
 
     @_operation
@@ -1113,9 +1160,9 @@ class ManifoldKernel:
             "cut": m.OpType.Subtract,
             "intersect": m.OpType.Intersect,
         }[op]
-        return self._store(
-            Manifold.batch_boolean([self._shapes[i] for i in (target, *tools)], mode)
-        )
+        parents = {}
+        operands = [self._labeled_mesh(i, parents) for i in (target, *tools)]
+        return self._store(Manifold.batch_boolean(operands, mode), parents)
 
     def split(
         self,
@@ -1216,16 +1263,16 @@ class ManifoldKernel:
             and np.isclose(np.linalg.det(r), 1.0, atol=1e-5)
         ):
             raise ValueError("Expected a proper rigid transform (det=+1)")
-        return self._store(self._shapes[shape].transform(m_arr[:3]))
+        parents = {}
+        return self._store(self._labeled_mesh(shape, parents).transform(m_arr[:3]), parents)
 
     @_operation
     def mirror(self, shape: ShapeId, plane: Plane) -> ShapeId:
         origin = np.asarray(plane.origin)
+        parents = {}
+        body = self._labeled_mesh(shape, parents)
         return self._store(
-            self._shapes[shape]
-            .translate(-origin)
-            .mirror(plane.normal)
-            .translate(origin)
+            body.translate(-origin).mirror(plane.normal).translate(origin), parents
         )
 
     def _describe(self, kind, geom, points, center, measure, axis=None, radius=None):
@@ -1320,6 +1367,16 @@ class ManifoldKernel:
                         component.volume(),
                     )
                 )
+                if len(part.faces) == len(mesh.faces):
+                    self._solid_faces[solids[-1].id] = [f.id for f in faces]
+                else:
+                    # A corner can be shared by disjoint components. Match a
+                    # whole triangle, independent of decomposition's reindexing.
+                    triangles = {frozenset(map(tuple, tri)) for tri in part.triangles}
+                    self._solid_faces[solids[-1].id] = [
+                        f.id for f, group in zip(faces, groups, strict=True)
+                        if frozenset(map(tuple, mesh.triangles[group[0]])) in triangles
+                    ]
         entities = {"face": faces, "edge": edges, "solid": solids, "vertex": vertices}
         self._topology[shape] = mesh, entities, groups, polylines
         return self._topology[shape]
@@ -1560,7 +1617,8 @@ class ManifoldKernel:
         )
 
     def _blend(self, shape, edges, d1, d2, rounding, ref_face: FaceId | None = None):
-        body = self._shapes[shape]
+        parents = {}
+        body = self._labeled_mesh(shape, parents)
         if not edges or min(d1, d2) <= 0:
             raise ValueError("Expected edges and positive blend distances")
         for key in edges:
@@ -1608,7 +1666,7 @@ class ManifoldKernel:
                 n = _unit(d1 * u + d2 * v)
                 corner = point - d1 * _unit(v - u * (u @ v))
                 body = body.trim_by_plane(-n, float(-n @ corner))
-        return self._store(body)
+        return self._store(body, parents)
 
     @_operation
     def chamfer(
@@ -1738,7 +1796,8 @@ class ManifoldKernel:
             interior = extended.minkowski_difference(Manifold.sphere(distance, 16))
         if interior.is_empty() or interior.volume() <= 0:
             raise ValueError("Wall thickness leaves no interior")
-        return self._store(body - interior)
+        parents = {}
+        return self._store(self._labeled_mesh(shape, parents) - interior, parents)
 
     @_operation
     def offset_3d(
@@ -1805,7 +1864,8 @@ class ManifoldKernel:
             # Intersect the offset planes while keeping the pull coordinate fixed.
             rhs = [offsets[index]] * len(normals) + [0.0]
             points[index] += np.linalg.lstsq([*normals, pull], rhs, rcond=None)[0]
-        return self._store(_body(points, mesh.faces))
+        parents = {}
+        return self._store(self._labeled_mesh(shape, parents, points), parents)
 
     @_operation
     def min_distance(self, a: ShapeId, b: ShapeId) -> DistanceResult:

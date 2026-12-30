@@ -54,5 +54,7 @@ export function buildSelectionContext(
     normal_or_axis: face.normal_or_axis,
     hit_point: hitPoint,
     provenance: face.provenance,
+    features: face.features ?? [],
+    tags: face.tags ?? [],
   }
 }

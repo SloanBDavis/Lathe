@@ -1,4 +1,5 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
+import { api } from '../api'
 import type { EntitySummary, PickMapBody } from '../types'
 import {
   buildSelectionContext,
@@ -70,6 +71,8 @@ it('sends the exact face descriptor and model-space hit with source provenance',
     normal_or_axis: [0, 0, 1],
     hit_point: [3, 4, 7],
     provenance: 'model.py:42 (flange)',
+    features: [],
+    tags: [],
   })
 })
 
@@ -84,4 +87,22 @@ it('looks up edges by segment and preserves their kind', () => {
     entity_id: 42,
     geom_type: 'circle',
   })
+})
+
+it.each([bore, body.edges[1]])('posts current and legacy $kind identity to selection', async (entity) => {
+  const fetch = vi.spyOn(globalThis, 'fetch').mockImplementation(async (url, init) => {
+    expect(url).toBe('/api/selection')
+    expect(init?.method).toBe('POST')
+    return Response.json({ ok: true, selection: JSON.parse(String(init?.body)) })
+  })
+  try {
+    for (const identity of [{ features: ['drill'], tags: ['finish'] }, {}]) {
+      const hit = buildSelectionContext(body, { ...entity, ...identity }, [0, 5, 0])
+      expect((await api.select(hit)).selection).toMatchObject({
+        kind: entity.kind, entity_id: entity.id, features: [], tags: [], ...identity,
+      })
+    }
+  } finally {
+    fetch.mockRestore()
+  }
 })
