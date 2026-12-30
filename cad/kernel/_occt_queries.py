@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections import deque
+from collections import defaultdict, deque
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
@@ -23,7 +23,8 @@ from OCP.collections import (
     IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as AncestorMap,
 )
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
-from OCP.gp import gp_Dir, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
+from OCP.GeomAbs import GeomAbs_Cylinder
+from OCP.gp import gp_Cylinder, gp_Dir, gp_Lin, gp_Pnt, gp_Pnt2d, gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.TopAbs import (
     TopAbs_EDGE,
@@ -37,7 +38,7 @@ from OCP.TopAbs import (
     TopAbs_VERTEX,
 )
 from OCP.TopExp import TopExp, TopExp_Explorer
-from OCP.TopoDS import TopoDS
+from OCP.TopoDS import TopoDS, TopoDS_Edge, TopoDS_Face
 
 from .protocol import (
     CurveEval,
@@ -334,6 +335,143 @@ def eval_face(
         min_curvature_dir=min_dir,
         max_curvature_dir=max_dir,
     )
+
+
+def _inward_cylinder(face: TopoDS_Face) -> gp_Cylinder | None:
+    surface = BRepAdaptor_Surface(face, False)
+    if surface.GetType() != GeomAbs_Cylinder:
+        return None
+    cylinder = surface.Cylinder()
+    point, du, dv = gp_Pnt(), gp_Vec(), gp_Vec()
+    # At V=0 the vector from the axis origin to the surface point is radial.
+    surface.D1(0.0, 0.0, point, du, dv)
+    normal = du.Crossed(dv)
+    if face.Orientation() == TopAbs_REVERSED:
+        normal.Reverse()
+    return cylinder if normal.Dot(gp_Vec(cylinder.Location(), point)) < 0 else None
+
+
+def _same_cylinder(a: gp_Cylinder, b: gp_Cylinder) -> bool:
+    return (
+        abs(a.Radius() - b.Radius()) <= 1e-6
+        and a.Axis().IsParallel(b.Axis(), 1e-7)
+        and gp_Lin(a.Axis()).Distance(b.Location()) <= 1e-6
+    )
+
+
+def _wraps_around_axis(
+    axis: gp_Dir,
+    patches: list[tuple[TopoDS_Face, gp_Cylinder]],
+    boundary: list[tuple[int, TopoDS_Edge]],
+) -> bool:
+    """Find a trim loop with a full turn using its exact pcurve U increments."""
+    vertices = ShapeMap()
+    neighbors: dict[int, list[tuple[int, float]]] = defaultdict(list)
+    for index, edge in boundary:
+        face, cylinder = patches[index]
+        curve = BRep_Tool.CurveOnSurface_s(edge, face, 0.0, 0.0)
+        start, end = TopExp.FirstVertex_s(edge), TopExp.LastVertex_s(edge)
+        if curve is None or start.IsNull() or end.IsNull():
+            continue
+        first, last = BRep_Tool.Range_s(edge, face)
+        turn = curve.Value(last).X() - curve.Value(first).X()
+        same_direction = axis.Dot(cylinder.Axis().Direction()) > 0
+        if cylinder.Position().Direct() != same_direction:
+            turn = -turn
+        a, b = vertices.Add(start), vertices.Add(end)
+        neighbors[a].append((b, turn))
+        neighbors[b].append((a, -turn))
+
+    # The graph is in 3D topology, while U is unwrapped. Reaching a vertex
+    # by two paths a full turn apart proves the trim winds around the axis.
+    angle: dict[int, float] = {}
+    for start in neighbors:
+        if start in angle:
+            continue
+        angle[start] = 0.0
+        pending = [start]
+        while pending:
+            vertex = pending.pop()
+            for other, turn in neighbors[vertex]:
+                value = angle[vertex] + turn
+                if other not in angle:
+                    angle[other] = value
+                    pending.append(other)
+                elif abs(angle[other] - value) >= math.tau - 1e-5:
+                    return True
+    return False
+
+
+def cylindrical_bores(kernel: OcctKernel, shape: ShapeId) -> list[dict]:
+    """Summarize connected, full-turn cylindrical bore walls in each solid."""
+    from .occt import _subshapes
+
+    bores = []
+    for solid in _subshapes(kernel._shapes[shape], "solid"):
+        patches = [
+            (face, cylinder)
+            for face in _subshapes(solid, "face")
+            if (cylinder := _inward_cylinder(face)) is not None
+        ]
+        edges = ShapeMap()
+        incident: dict[int, list[tuple[int, TopoDS_Edge]]] = defaultdict(list)
+        patch_edges = []
+        for index, (face, _) in enumerate(patches):
+            edge_ids = set()
+            explorer = TopExp_Explorer(face, TopAbs_EDGE)
+            while explorer.More():
+                edge = TopoDS.Edge(explorer.Current())
+                if not BRep_Tool.Degenerated_s(edge):
+                    edge_id = edges.Add(edge)
+                    incident[edge_id].append((index, edge))
+                    edge_ids.add(edge_id)
+                explorer.Next()
+            patch_edges.append(edge_ids)
+
+        seen = set()
+        for index, (_, cylinder) in enumerate(patches):
+            if index in seen:
+                continue
+            group = {index}
+            pending = [index]
+            group_edges = set()
+            while pending:
+                for edge_id in patch_edges[pending.pop()] - group_edges:
+                    group_edges.add(edge_id)
+                    for neighbor, _ in incident[edge_id]:
+                        if (
+                            neighbor not in seen
+                            and neighbor not in group
+                            and _same_cylinder(cylinder, patches[neighbor][1])
+                        ):
+                            group.add(neighbor)
+                            pending.append(neighbor)
+            seen.update(group)
+
+            # A shared edge or periodic seam has two uses within the group.
+            boundary = []
+            for edge_id in group_edges:
+                uses = [use for use in incident[edge_id] if use[0] in group]
+                if len(uses) == 1:
+                    boundary.append(uses[0])
+            if not _wraps_around_axis(cylinder.Axis().Direction(), patches, boundary):
+                continue
+            faces = [kernel._descriptor(patches[i][0], "face") for i in sorted(group)]
+            area = sum(face.area_or_length for face in faces)
+            if area > 0:
+                bores.append(
+                    {
+                        "radius": faces[0].radius,
+                        "axis": faces[0].normal_or_axis,
+                        "centroid": tuple(
+                            sum(face.centroid[i] * face.area_or_length for face in faces)
+                            / area
+                            for i in range(3)
+                        ),
+                        "area": area,
+                    }
+                )
+    return bores
 
 
 def eval_edge(

@@ -51,6 +51,8 @@ def encode_image_content_part(image_path: Path) -> dict[str, Any]:
     try:
         with Image.open(BytesIO(data), formats=[expected_format]) as image:
             image.verify()
+        with Image.open(BytesIO(data), formats=[expected_format]) as image:
+            image.load()
     except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
         raise ValueError(f"Invalid {expected_format} reference image: {path}") from exc
     encoded = base64.b64encode(data).decode("ascii")

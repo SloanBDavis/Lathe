@@ -8,10 +8,12 @@ import traceback
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import ModuleType
 
 import numpy as np
 
+from cad._export_paths import check_output_path, check_regular_output_path
 from cad.dsl import (
     Assembly,
     BuildContext,
@@ -92,7 +94,8 @@ def _prime_entities(kernel, parts: dict[str, Part]) -> None:
         kernel.entities(part.shape_id, "edge")
 
 
-def _cylindrical_hole_summary(faces: list[EntityDescriptor]) -> list[dict]:
+def _body_cylinder_summary(faces: list[EntityDescriptor]) -> list[dict]:
+    """Summarize all cylindrical faces for legacy build reports."""
     return [
         {
             "radius": face.radius,
@@ -178,7 +181,7 @@ def _populate_bodies(
                 inertia_tensor=inertia_tensor,
                 face_count=len(faces),
                 edge_count=len(edges),
-                hole_summary=_cylindrical_hole_summary(faces),
+                hole_summary=_body_cylinder_summary(faces),
             )
         )
     return entity_cache
@@ -542,14 +545,19 @@ def _artifacts(
         report.artifacts.update(glb="model.glb", pick_map="pick_map.json")
 
 
-def _export(kernel, parts, output, verify, *, assembly=None):
-    Path(output).parent.mkdir(parents=True, exist_ok=True)
-    if assembly is not None:
-        assembly.export_step(output)
-    else:
-        kernel.export_step(
-            {n: (p.shape_id, mat4_identity()) for n, p in parts.items()}, output
-        )
+def _export(kernel, parts, output, verify, *, assembly, source):
+    destination = Path(output)
+
+    def check_destination():
+        check_output_path(source, destination)
+        if destination.resolve() != destination:
+            raise ValueError(
+                f"STEP output path changed after resolution: {destination}"
+            )
+        check_regular_output_path(destination)
+
+    check_destination()
+    destination.parent.mkdir(parents=True, exist_ok=True)
     result = {
         "ok": True,
         "output_path": output,
@@ -557,38 +565,49 @@ def _export(kernel, parts, output, verify, *, assembly=None):
         "roundtrip_valid": None,
         "volume_drift_pct": None,
     }
-    if verify:
-        imported = kernel.import_step(output)
-        before = sum(kernel.mass_properties(p.shape_id).volume for p in parts.values())
-        after = sum(kernel.mass_properties(s).volume for s in imported.values())
-        if before <= 0:
-            drift = 0.0 if after == 0 else float("inf")
-        else:
-            drift = 100 * abs(after - before) / before
-        allowed = {name for name, part in parts.items() if part.allow_multi_solid}
-        allow_all = len(allowed) == len(parts)
-
-        def valid_import(name, shape):
-            allow = allow_all or name in allowed
-            return _valid_body(_validate_shape(kernel, shape, allow), allow)
-
-        valid = (
-            before > 0
-            and len(imported) == len(parts)
-            and drift < 0.5
-            and all(valid_import(n, s) for n, s in imported.items())
-        )
-        result.update(
-            ok=valid,
-            roundtrip_valid=valid,
-            volume_drift_pct=drift,
-            imported_body_count=len(imported),
-        )
+    with TemporaryDirectory(dir=destination.parent) as directory:
+        staged = Path(directory) / destination.name
+        assembly.export_step(staged)
+        if verify:
+            result.update(_verify_step_export(kernel, parts, staged))
+        if result["ok"]:
+            check_destination()
+            staged.replace(destination)
     return result
+
+
+def _verify_step_export(kernel, parts, staged: Path) -> dict:
+    imported = kernel.import_step(str(staged))
+    before = sum(kernel.mass_properties(p.shape_id).volume for p in parts.values())
+    after = sum(kernel.mass_properties(s).volume for s in imported.values())
+    if before <= 0:
+        drift = 0.0 if after == 0 else float("inf")
+    else:
+        drift = 100 * abs(after - before) / before
+    allowed = {name for name, part in parts.items() if part.allow_multi_solid}
+    allow_all = len(allowed) == len(parts)
+
+    def valid_import(name, shape):
+        allow = allow_all or name in allowed
+        return _valid_body(_validate_shape(kernel, shape, allow), allow)
+
+    valid = (
+        before > 0
+        and len(imported) == len(parts)
+        and drift < 0.5
+        and all(valid_import(n, s) for n, s in imported.items())
+    )
+    return {
+        "ok": valid,
+        "roundtrip_valid": valid,
+        "volume_drift_pct": drift,
+        "imported_body_count": len(imported),
+    }
 
 
 def _inspect_step(kernel, path: str) -> dict:
     parts = []
+    cylindrical_bores = getattr(kernel, "cylindrical_bores", None)
     for info in kernel.import_step_metadata(path):
         shape = info.shape_id
         faces = kernel.entities(shape, "face")
@@ -603,7 +622,7 @@ def _inspect_step(kernel, path: str) -> dict:
                 "volume": kernel.mass_properties(shape).volume,
                 "face_count": len(faces),
                 "edge_count": len(kernel.entities(shape, "edge")),
-                "hole_summary": _cylindrical_hole_summary(faces),
+                "hole_summary": cylindrical_bores(shape) if cylindrical_bores else [],
             }
         )
     return {"ok": True, "step_path": path, "body_count": len(parts), "parts": parts}
@@ -684,6 +703,25 @@ def _execute(ctx, config, report):
     if action == "verify_poses":
         if assembly_model is None:
             raise ValueError("Pose verification requires an Assembly model")
+        poses = args.get("poses")
+        if isinstance(poses, dict):
+            multi_axis = {
+                name
+                for name, joint in assembly_model.joints.items()
+                if joint.kind in ("cylindrical", "ball")
+            }
+            # JSON has no tuple type. Leave validation to Joint.motion.
+            args["poses"] = {
+                name: {
+                    joint: tuple(value)
+                    if joint in multi_axis and isinstance(value, list)
+                    else value
+                    for joint, value in pose.items()
+                }
+                if isinstance(pose, dict)
+                else pose
+                for name, pose in poses.items()
+            }
         return asdict(assembly_model.verify_poses(**args))
     if action == "query_geometry":
         return _query_geometry(kernel, parts, args)
@@ -742,7 +780,9 @@ def _execute(ctx, config, report):
             ((name, part),) = parts.items()
             assembly = Assembly(name).add(name, part)
         if action == "export":
-            return _export(kernel, parts, assembly=assembly, **args)
+            return _export(
+                kernel, parts, assembly=assembly, source=Path(report.model_path), **args
+            )
         if action == "export_format":
             out_path = Path(args["output"])
             fmt = args["fmt"]

@@ -1,6 +1,7 @@
 """Format selection and collision checks for model exports."""
 
 from pathlib import Path
+from stat import S_ISREG
 
 
 def check_output_path(source: Path, output: Path) -> None:
@@ -21,6 +22,18 @@ def check_output_path(source: Path, output: Path) -> None:
         raise ValueError(
             f"Output path {output} collides with source path {source} "
             "(hard link or file alias)"
+        )
+
+
+def check_regular_output_path(output: Path) -> None:
+    """Allow a new file or an existing regular file with one directory entry."""
+    try:
+        info = output.lstat()
+    except FileNotFoundError:
+        return
+    if not S_ISREG(info.st_mode) or info.st_nlink > 1:
+        raise ValueError(
+            f"Output path must be a regular file without hard links: {output}"
         )
 
 
