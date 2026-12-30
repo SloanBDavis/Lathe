@@ -16,8 +16,10 @@ from OCP.BRepAlgoAPI import BRepAlgoAPI_Cut, BRepAlgoAPI_Fuse
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import BRepBuilderAPI_Copy, BRepBuilderAPI_MakeSolid
 from OCP.BRepCheck import BRepCheck_Analyzer
+from OCP.BRepClass3d import BRepClass3d_SolidClassifier
 from OCP.BRepFilletAPI import BRepFilletAPI_MakeChamfer, BRepFilletAPI_MakeFillet
 from OCP.BRepGProp import BRepGProp
+from OCP.BRepLProp import BRepLProp_SLProps
 from OCP.BRepOffset import BRepOffset_MakeOffset, BRepOffset_Skin
 from OCP.BRepOffsetAPI import (
     BRepOffsetAPI_DraftAngle,
@@ -47,6 +49,8 @@ from OCP.Standard import Standard_Failure
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
+    TopAbs_IN,
+    TopAbs_OUT,
     TopAbs_REVERSED,
     TopAbs_SHELL,
     TopAbs_SOLID,
@@ -57,6 +61,7 @@ from OCP.TopExp import TopExp
 from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS
 
+from ._occt_bop import _advance_lineage_history, _advance_lineage_reshape
 from .protocol import (
     EdgeId,
     FaceId,
@@ -109,6 +114,7 @@ def _bbox_diag(shape) -> float:
 def _has_self_intersection(shape) -> bool:
     analyzer = BOPAlgo_ArgumentAnalyzer()
     analyzer.SetShape1(shape)
+    analyzer.SetRunParallel(True)
     analyzer.SelfInterMode = True
     analyzer.ArgumentTypeMode = False
     analyzer.SmallEdgeMode = False
@@ -120,7 +126,7 @@ def _has_self_intersection(shape) -> bool:
     analyzer.CurveOnSurfaceMode = False
     analyzer.StopOnFirstFaulty = True
     analyzer.Perform()
-    return bool(analyzer.HasFaulty())
+    return bool(analyzer.HasErrors() or analyzer.HasFaulty())
 
 
 def _is_valid_closed_solid(
@@ -150,11 +156,19 @@ def _is_valid_closed_solid(
     TopExp.MapShapesAndUniqueAncestors_s(result, TopAbs_VERTEX, TopAbs_SHELL, vs_map)
     for i in range(1, vs_map.Extent() + 1):
         if vs_map.FindFromIndex(i).Size() > 1:
-            return False, 0.0, "Resulting solid has non-manifold vertex shared by shells"
+            return (
+                False,
+                0.0,
+                "Resulting solid has non-manifold vertex shared by shells",
+            )
     from .occt import _has_disconnected_vertex_fan
 
     if _has_disconnected_vertex_fan(result):
-        return False, 0.0, "Resulting solid has non-manifold vertex with disconnected face fan"
+        return (
+            False,
+            0.0,
+            "Resulting solid has non-manifold vertex with disconnected face fan",
+        )
     volume = float(_props(result, "solid").Mass())
     if not (math.isfinite(volume) and volume > 0.0):
         return False, 0.0, f"Resulting solid has non-positive volume ({volume})"
@@ -164,34 +178,157 @@ def _is_valid_closed_solid(
 
 
 def _try_limit_tolerance(shape, max_tol: float = 1e-7):
-    """Return a tolerance-tightened copy if BRepCheck and self-intersection checks pass."""
-    copied = BRepBuilderAPI_Copy(shape, True).Shape()
+    """Return (tightened_copy, copy_op) if BRepCheck and self-intersection checks pass."""
+    cp = BRepBuilderAPI_Copy(shape, True)
+    copied = cp.Shape()
     st = ShapeFix_ShapeTolerance()
     st.LimitTolerance(copied, 0.0, max_tol)
     ok, _vol, _reason = _is_valid_closed_solid(copied, check_self_inter=True)
-    return copied if ok else None
+    return (copied, cp) if ok else (None, None)
 
 
 def _promote_closed_shells_to_solid(shape):
-    """Convert valid closed manifold shell(s) into a properly oriented solid."""
+    """Convert valid closed manifold shell(s) into (oriented_solid, sf_context_or_None)."""
     shells = _subshapes(shape, "shell")
     if not shells:
-        return None
+        return None, None
     if not all(BRep_Tool.IsClosed_s(sh) for sh in shells):
-        return None
+        return None, None
     mk = BRepBuilderAPI_MakeSolid()
     for sh in shells:
         mk.Add(sh)
     if not mk.IsDone():
-        return None
+        return None, None
     solid = mk.Solid()
+    sf_ctx = None
     if float(_props(solid, "solid").Mass()) < 0.0:
         sf = ShapeFix_Solid(solid)
         sf.Perform()
         solid = sf.Solid()
+        sf_ctx = sf.Context()
         if float(_props(solid, "solid").Mass()) < 0.0:
             solid = TopoDS.Solid(solid.Reversed())
-    return solid
+    return solid, sf_ctx
+
+
+def _init_face_lineage(
+    kernel: OcctKernel, base
+) -> tuple[dict[int, set[FaceId]], set[FaceId]]:
+    """Initialize {shape_map_index: {orig_face_id}} and set of public input FaceIds."""
+    lineage: dict[int, set[FaceId]] = {}
+    orig_ids: set[FaceId] = set()
+    for f in _subshapes(base, "face"):
+        fid = FaceId(kernel._register(kernel._faces, f))
+        orig_ids.add(fid)
+        lineage.setdefault(kernel._reverse.Add(f), set()).add(fid)
+    return lineage, orig_ids
+
+
+def _advance_lineage_copy(
+    kernel: OcctKernel,
+    prev_shape,
+    copy_op: BRepBuilderAPI_Copy,
+    copied_shape,
+    lineage: dict[int, set[FaceId]],
+) -> dict[int, set[FaceId]]:
+    next_faces = _subshapes(copied_shape, "face")
+    next_indices = {kernel._reverse.Add(f) for f in next_faces}
+    updated: dict[int, set[FaceId]] = {}
+    for f in _subshapes(prev_shape, "face"):
+        anc = lineage.get(kernel._reverse.FindIndex(f))
+        if not anc:
+            continue
+        cf = copy_op.ModifiedShape(f)
+        if cf is not None and not cf.IsNull():
+            c_idx = kernel._reverse.FindIndex(cf)
+            if c_idx in next_indices:
+                updated.setdefault(c_idx, set()).update(anc)
+                continue
+        f_idx = kernel._reverse.FindIndex(f)
+        if f_idx in next_indices:
+            updated.setdefault(f_idx, set()).update(anc)
+    return updated
+
+
+def _advance_lineage_builder(
+    kernel: OcctKernel,
+    prev_shape,
+    next_shape,
+    lineage: dict[int, set[FaceId]],
+    builder,
+    *,
+    boundary_history: bool = True,
+) -> dict[int, set[FaceId]]:
+    next_faces = _subshapes(next_shape, "face")
+    next_indices = {kernel._reverse.Add(f) for f in next_faces}
+    updated: dict[int, set[FaceId]] = {}
+
+    def record(item, anc: set[FaceId]) -> None:
+        if item.ShapeType() == TopAbs_FACE:
+            idx = kernel._reverse.FindIndex(item)
+            if idx in next_indices:
+                updated.setdefault(idx, set()).update(anc)
+
+    prev_face_anc: dict[int, set[FaceId]] = {}
+    for face in _subshapes(prev_shape, "face"):
+        f_idx = kernel._reverse.FindIndex(face)
+        anc = lineage.get(f_idx)
+        if not anc:
+            continue
+        prev_face_anc[f_idx] = anc
+        record(face, anc)
+        for item in builder.Modified(face):
+            record(item, anc)
+        for item in builder.Generated(face):
+            record(item, anc)
+
+    if boundary_history:
+        for topo_kind in (TopAbs_EDGE, TopAbs_VERTEX):
+            ancestors = EdgeFaceMap()
+            TopExp.MapShapesAndUniqueAncestors_s(
+                prev_shape, topo_kind, TopAbs_FACE, ancestors
+            )
+            for i in range(1, ancestors.Extent() + 1):
+                generated = builder.Generated(ancestors.FindKey(i))
+                if generated.IsEmpty():
+                    continue
+                combined: set[FaceId] = set()
+                for inc_face in ancestors.FindFromIndex(i):
+                    inc_anc = prev_face_anc.get(kernel._reverse.FindIndex(inc_face))
+                    if inc_anc:
+                        combined.update(inc_anc)
+                if not combined:
+                    continue
+                for item in generated:
+                    record(item, combined)
+    return updated
+
+
+def _commit_with_lineage(
+    kernel: OcctKernel,
+    result_shape,
+    lineage: dict[int, set[FaceId]],
+    orig_face_ids: set[FaceId],
+) -> ShapeId:
+    """Register result_shape and publish verified history containing only public orig_face_ids."""
+    out_faces = _subshapes(result_shape, "face")
+    if not out_faces:
+        raise ValueError("Empty result")
+    out_fids: list[int] = []
+    history: dict[FaceId, tuple[FaceId, ...]] = {}
+    for face in out_faces:
+        fid = FaceId(kernel._register(kernel._faces, face))
+        out_fids.append(fid)
+        anc = lineage.get(kernel._reverse.FindIndex(face))
+        if anc:
+            if not anc <= orig_face_ids:
+                raise ValueError("Intermediate face in feature history")
+            history[fid] = tuple(sorted(anc))
+    if len(history) != len(out_faces):
+        raise ValueError("Incomplete feature ancestry")
+    handle = kernel._store(result_shape, history)
+    kernel._shape_face_ids[handle] = out_fids
+    return handle
 
 
 def _partition_connected_edges(edges: Sequence) -> list[list]:
@@ -231,200 +368,264 @@ def _partition_connected_edges(edges: Sequence) -> list[list]:
     return groups
 
 
-def _edge_signature(edge) -> tuple[str, tuple[float, float, float], float]:
+def _edge_signature(
+    edge,
+) -> tuple[
+    str,
+    tuple[float, float, float],
+    float,
+    tuple[tuple[float, float, float], tuple[float, float, float]],
+]:
     curve = BRepAdaptor_Curve(edge)
     gtype = curve.GetType().name
     props = _props(edge, "edge")
     c = props.CentreOfMass().Coord()
-    return gtype, (float(c[0]), float(c[1]), float(c[2])), float(props.Mass())
+    p1 = BRep_Tool.Pnt_s(TopExp.FirstVertex_s(edge, True)).Coord()
+    p2 = BRep_Tool.Pnt_s(TopExp.LastVertex_s(edge, True)).Coord()
+    a = (float(p1[0]), float(p1[1]), float(p1[2]))
+    b = (float(p2[0]), float(p2[1]), float(p2[2]))
+    ends = (a, b) if a <= b else (b, a)
+    return gtype, (float(c[0]), float(c[1]), float(c[2])), float(props.Mass()), ends
 
 
 def _match_edges_on_shape(target_shape, ref_edges: Sequence, builder=None) -> list:
-    """Locate surviving equivalents of ref_edges on target_shape."""
-    cand_edges = [
-        e for e in _subshapes(target_shape, "edge") if not BRep_Tool.Degenerated_s(e)
-    ]
-    cand_map = ShapeMap()
-    for ce in cand_edges:
-        cand_map.Add(ce)
-
-    matched: list = []
-
-    def add_unique(e) -> None:
-        if not any(e.IsSame(m) for m in matched):
-            matched.append(e)
-
-    unmatched_refs = []
+    """Accept only unchanged edges or a unique full-length native image per edge."""
+    candidates = _subshapes(target_shape, "edge")
+    matched = []
     for ref in ref_edges:
-        found = False
+        images = [ref]
         if builder is not None:
-            with suppress(*_OCCT_ERRORS):
-                mod = builder.Modified(ref)
-                for item in mod:
-                    for me in _subshapes(item, "edge"):
-                        if cand_map.Contains(me):
-                            add_unique(me)
-                            found = True
-        if not found and cand_map.Contains(ref):
-            add_unique(ref)
-            found = True
-        if not found:
-            unmatched_refs.append(ref)
-
-    if unmatched_refs and cand_edges:
-        cand_sigs = [(ce, *_edge_signature(ce)) for ce in cand_edges]
-        for ref in unmatched_refs:
-            rg, rc, rlen = _edge_signature(ref)
-            best = None
-            best_d = 1e-3
-            for ce, cg, cc, clen in cand_sigs:
-                if cg != rg:
-                    continue
-                if abs(clen - rlen) > max(1e-3, 0.05 * rlen):
-                    continue
-                d = math.dist(rc, cc)
-                if d < best_d:
-                    best_d = d
-                    best = ce
-            if best is not None:
-                add_unique(best)
+            images.extend(builder.Modified(ref))
+        hits = [e for e in candidates if any(e.IsSame(img) for img in images)]
+        if len(hits) != 1 or any(hits[0].IsSame(e) for e in matched):
+            return []
+        hit = hits[0]
+        if not hit.IsSame(ref):
+            kind, center, length, ends = _edge_signature(ref)
+            k, c, l_hit, ends_hit = _edge_signature(hit)
+            if (
+                k != kind
+                or max(
+                    math.dist(c, center),
+                    abs(length - l_hit),
+                    *(math.dist(a, b) for a, b in zip(ends, ends_hit)),
+                )
+                > 1e-7
+            ):
+                return []
+        matched.append(hit)
     return matched
 
 
-def _match_face_on_shape(target_shape, ref_face, *, history=None, copy_op=None):
-    """Locate surviving equivalent of ref_face on target_shape."""
-    cand_faces = _subshapes(target_shape, "face")
-    cand_map = ShapeMap()
-    for cf in cand_faces:
-        cand_map.Add(cf)
-
-    probe = ref_face
-    if copy_op is not None:
-        with suppress(*_OCCT_ERRORS):
-            probe = TopoDS.Face(copy_op.ModifiedShape(ref_face))
-
-    if history is not None:
-        with suppress(*_OCCT_ERRORS):
-            mod = history.Modified(probe)
-            for item in mod:
-                for mf in _subshapes(item, "face"):
-                    if cand_map.Contains(mf):
-                        return mf
-    if cand_map.Contains(probe):
-        return probe
-    if cand_map.Contains(ref_face):
-        return ref_face
-
-    # Geometric fallback by surface type, normal/axis, and centroid.
-    ref_surf = BRepAdaptor_Surface(ref_face)
-    ref_type = ref_surf.GetType().name
-    ref_c = _props(ref_face, "face").CentreOfMass().Coord()
-    best = None
-    best_d = math.inf
-    for cf in cand_faces:
-        if BRepAdaptor_Surface(cf).GetType().name != ref_type:
-            continue
-        cc = _props(cf, "face").CentreOfMass().Coord()
-        d = math.dist(ref_c, cc)
-        if d < best_d:
-            best_d = d
-            best = cf
-    return best
+def _all_edges_on_face(edges: Sequence, face) -> bool:
+    if face is None:
+        return True
+    face_edges = _subshapes(face, "edge")
+    return all(any(fe.IsSame(e) for fe in face_edges) for e in edges)
 
 
-def _unify_and_remap_edges(base, selected: Sequence, ref_face=None):
-    """Unify same-domain faces/edges on a copy of base and remap selected edges."""
+def _unify_and_remap_edges(kernel: OcctKernel, base, selected: Sequence, ref_face=None):
+    """Unify same-domain faces/edges on a copy of base, preserving selection boundaries & lineage."""
+    lineage, orig_face_ids = _init_face_lineage(kernel, base)
     cp = BRepBuilderAPI_Copy(base, True)
     base_cp = cp.Shape()
+    lineage = _advance_lineage_copy(kernel, base, cp, base_cp, lineage)
+
     sel_cp = [TopoDS.Edge(cp.ModifiedShape(e)) for e in selected]
+    sel_cp_map = ShapeMap()
+    for e in sel_cp:
+        sel_cp_map.Add(e)
+
+    all_cp_edges = [
+        e for e in _subshapes(base_cp, "edge") if not BRep_Tool.Degenerated_s(e)
+    ]
+
+    # Check both directions against native history below. Keeping all mixed
+    # vertices would pin coplanar seams between selected boundary segments.
     unify = ShapeUpgrade_UnifySameDomain(base_cp, True, True, True)
+    if ref_face is not None:
+        ref_cp = TopoDS.Face(cp.ModifiedShape(ref_face))
+    else:
+        ref_cp = None
+
     unify.Build()
     unified = unify.Shape()
     if unified.IsNull() or not BRepCheck_Analyzer(unified).IsValid():
-        return None, [], None
+        return None, [], None, None, orig_face_ids
+
     hist = unify.History()
-    u_edges_all = _subshapes(unified, "edge")
+    lineage = _advance_lineage_history(kernel, base_cp, unified, lineage, hist)
+
+    u_edges_all = [
+        e for e in _subshapes(unified, "edge") if not BRep_Tool.Degenerated_s(e)
+    ]
     u_edge_map = ShapeMap()
     for ue in u_edges_all:
         u_edge_map.Add(ue)
 
+    # Map every copied edge (selected & unselected) to its unified edge(s) to enforce
+    # both full selection coverage and strict exclusivity.
+    ef_cp = EdgeFaceMap()
+    TopExp.MapShapesAndUniqueAncestors_s(base_cp, TopAbs_EDGE, TopAbs_FACE, ef_cp)
+
+    u_faces_all = _subshapes(unified, "face")
+    u_face_map = ShapeMap()
+    for uf in u_faces_all:
+        u_face_map.Add(uf)
+
+    def _face_images(f) -> set[int]:
+        imgs: set[int] = set()
+        with suppress(*_OCCT_ERRORS):
+            for item in hist.Modified(f):
+                for uf in _subshapes(item, "face"):
+                    if u_face_map.Contains(uf):
+                        imgs.add(u_face_map.FindIndex(uf))
+            if not imgs and not hist.IsRemoved(f) and u_face_map.Contains(f):
+                imgs.add(u_face_map.FindIndex(f))
+        return imgs
+
+    expected_length = 0.0
+    u_edge_has_unsel: dict[int, bool] = {}
     remapped: list = []
 
     def add_unique(e) -> None:
         if not any(e.IsSame(x) for x in remapped):
             remapped.append(e)
 
-    for e in sel_cp:
-        mod = hist.Modified(e)
-        if mod.Size() > 0:
+    for e in all_cp_edges:
+        is_sel = bool(sel_cp_map.Contains(e))
+        images: list = []
+        with suppress(*_OCCT_ERRORS):
+            mod = hist.Modified(e)
             for item in mod:
                 for ue in _subshapes(item, "edge"):
                     if u_edge_map.Contains(ue):
-                        add_unique(ue)
-        elif not hist.IsRemoved(e) and u_edge_map.Contains(e):
-            add_unique(e)
+                        images.append(ue)
+        if not images and not hist.IsRemoved(e) and u_edge_map.Contains(e):
+            images.append(e)
 
-    new_ref = (
-        _match_face_on_shape(unified, ref_face, history=hist, copy_op=cp)
-        if ref_face is not None
-        else None
-    )
-    return unified, remapped, new_ref
+        if images:
+            if is_sel:
+                expected_length += _props(e, "edge").Mass()
+            for ue in images:
+                uidx = u_edge_map.FindIndex(ue)
+                if is_sel:
+                    add_unique(ue)
+                else:
+                    u_edge_has_unsel[uidx] = True
+        elif is_sel:
+            # A selected edge may only disappear if it was an internal coplanar seam
+            # whose two incident faces unified into the exact same face.
+            if not hist.IsRemoved(e):
+                return None, [], None, None, orig_face_ids
+            ef_idx = ef_cp.FindIndex(e)
+            if not ef_idx:
+                return None, [], None, None, orig_face_ids
+            inc_faces = [TopoDS.Face(f) for f in ef_cp.FindFromIndex(ef_idx)]
+            if len(inc_faces) != 2:
+                return None, [], None, None, orig_face_ids
+            imgs0 = _face_images(inc_faces[0])
+            imgs1 = _face_images(inc_faces[1])
+            if not (len(imgs0) == 1 and imgs0 == imgs1):
+                return None, [], None, None, orig_face_ids
+
+    if any(BRep_Tool.Degenerated_s(e) for e in sel_cp):
+        return None, [], None, None, orig_face_ids
+    if not remapped or not math.isclose(
+        expected_length, sum(_props(e, "edge").Mass() for e in remapped), abs_tol=1e-7
+    ):
+        return None, [], None, None, orig_face_ids
+
+    # Reject if any remapped edge absorbed an unselected edge segment.
+    for ue in remapped:
+        uidx = u_edge_map.FindIndex(ue)
+        if u_edge_has_unsel.get(uidx):
+            return None, [], None, None, orig_face_ids
+
+    new_ref = None
+    if ref_face is not None and ref_cp is not None:
+        refs = _face_images(ref_cp)
+        if len(refs) != 1:
+            return None, [], None, None, orig_face_ids
+        new_ref = u_faces_all[refs.pop() - 1]
+        if not _all_edges_on_face(remapped, new_ref):
+            return None, [], None, None, orig_face_ids
+
+    return unified, remapped, new_ref, lineage, orig_face_ids
 
 
-def _pre_heal_base_and_faces(base, open_faces: Sequence, tol: float = 1e-4):
-    """Copy, ShapeFix, and UnifySameDomain base while remapping open_faces."""
+def _pre_heal_base_and_faces(
+    kernel: OcctKernel, base, open_faces: Sequence, tol: float = 1e-4
+):
+    """Copy, ShapeFix, and UnifySameDomain base while strictly preserving selection boundaries & lineage."""
+    lineage, orig_face_ids = _init_face_lineage(kernel, base)
+    selected_orig_ids: set[FaceId] = {
+        FaceId(kernel._register(kernel._faces, f)) for f in open_faces
+    }
+    orig_selected_area = math.fsum(float(_props(f, "face").Mass()) for f in open_faces)
+
     cp = BRepBuilderAPI_Copy(base, True)
     work = cp.Shape()
-    mapped_faces = [TopoDS.Face(cp.ModifiedShape(f)) for f in open_faces]
+    lineage = _advance_lineage_copy(kernel, base, cp, work, lineage)
 
+    prev = work
     fixer = ShapeFix_Shape(work)
     fixer.SetPrecision(tol)
     fixer.Perform()
     work = fixer.Shape()
-    ctx = fixer.Context()
-    if ctx is not None:
-        next_faces = []
-        for f in mapped_faces:
-            with suppress(*_OCCT_ERRORS):
-                ap = ctx.Apply(f)
-                fs = _subshapes(ap, "face") if ap is not None and not ap.IsNull() else []
-                if fs:
-                    next_faces.extend(fs)
-                    continue
-            next_faces.append(f)
-        mapped_faces = next_faces
+    lineage = _advance_lineage_reshape(kernel, prev, work, lineage, fixer.Context())
 
     unify = ShapeUpgrade_UnifySameDomain(work, True, True, True)
     unify.SetLinearTolerance(tol)
+    if selected_orig_ids:
+        # Preserve edges of selected faces so unification cannot merge selected and unselected patches.
+        for f in _subshapes(work, "face"):
+            anc = lineage.get(kernel._reverse.FindIndex(f))
+            if not anc:
+                continue
+            has_sel = bool(anc & selected_orig_ids)
+            has_unsel = bool(anc - selected_orig_ids)
+            if has_sel and has_unsel:
+                return None, [], None, orig_face_ids
+            if has_sel:
+                for edge in _subshapes(f, "edge"):
+                    if not BRep_Tool.Degenerated_s(edge):
+                        unify.KeepShape(edge)
+
+    prev = work
     unify.Build()
     unified = unify.Shape()
     if unified.IsNull() or not BRepCheck_Analyzer(unified).IsValid():
-        return None, []
-    hist = unify.History()
-    u_faces = _subshapes(unified, "face")
-    u_map = ShapeMap()
-    for uf in u_faces:
-        u_map.Add(uf)
+        return None, [], None, orig_face_ids
+
+    lineage = _advance_lineage_history(kernel, prev, unified, lineage, unify.History())
+
+    if not selected_orig_ids:
+        return unified, [], lineage, orig_face_ids
 
     final_faces = []
-    for f in mapped_faces:
-        found = False
-        with suppress(*_OCCT_ERRORS):
-            mod = hist.Modified(f)
-            for item in mod:
-                for uf in _subshapes(item, "face"):
-                    if u_map.Contains(uf) and not any(uf.IsSame(x) for x in final_faces):
-                        final_faces.append(uf)
-                        found = True
-        if not found and u_map.Contains(f) and not any(f.IsSame(x) for x in final_faces):
-            final_faces.append(f)
-            found = True
-        if not found:
-            mf = _match_face_on_shape(unified, f)
-            if mf is not None and not any(mf.IsSame(x) for x in final_faces):
-                final_faces.append(mf)
-    return unified, final_faces
+    covered_orig: set[FaceId] = set()
+    for uf in _subshapes(unified, "face"):
+        anc = lineage.get(kernel._reverse.FindIndex(uf))
+        if not anc:
+            return None, [], None, orig_face_ids
+        has_sel = bool(anc & selected_orig_ids)
+        has_unsel = bool(anc - selected_orig_ids)
+        if has_sel and has_unsel:
+            # Unification merged a selected face with an unselected face -> reject stage!
+            return None, [], None, orig_face_ids
+        if has_sel:
+            final_faces.append(uf)
+            covered_orig.update(anc)
+
+    # Every original opening face must survive and area must match.
+    if not final_faces or covered_orig != selected_orig_ids:
+        return None, [], None, orig_face_ids
+    new_area = math.fsum(float(_props(f, "face").Mass()) for f in final_faces)
+    if abs(new_area - orig_selected_area) > max(1e-9, 1e-10 * orig_selected_area):
+        return None, [], None, orig_face_ids
+
+    return unified, final_faces, lineage, orig_face_ids
 
 
 def _subshapes(shape, kind: str):
@@ -496,9 +697,36 @@ def _validate_tolerance(tolerance: float, op_name: str) -> float:
         or tolerance <= 0
     ):
         raise KernelError(
-            "INVALID_INPUT", op_name, f"Expected finite positive tolerance, got {tolerance!r}"
+            "INVALID_INPUT",
+            op_name,
+            f"Expected finite positive tolerance, got {tolerance!r}",
         )
     return float(tolerance)
+
+
+def _validate_bool(value: object, name: str, op_name: str) -> bool:
+    if not isinstance(value, bool):
+        raise KernelError(
+            "INVALID_INPUT",
+            op_name,
+            f"Expected bool for {name}, got {type(value).__name__} ({value!r})",
+        )
+    return value
+
+
+def _validate_ratio(value: object, name: str, op_name: str) -> float:
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not (0.0 < value <= 1.0)
+    ):
+        raise KernelError(
+            "INVALID_INPUT",
+            op_name,
+            f"Expected finite {name} in (0, 1], got {value!r}",
+        )
+    return float(value)
 
 
 def _edge_index_map(kernel: OcctKernel, base) -> dict[int, EdgeId]:
@@ -600,7 +828,7 @@ def _collect_fillet_diagnostics(
                         faulty_edge_ids.append(eid)
         if nb_faulty_verts > 0:
             statuses.append(f"FaultyVertices({nb_faulty_verts})")
-    elif builder is not None:
+    elif builder is not None and hasattr(builder, "NbContours"):
         nb_contours = 0
         with suppress(*_OCCT_ERRORS):
             nb_contours = builder.NbContours()
@@ -623,6 +851,7 @@ def _diagnose_fillet_failure(
     fallback_edge_ids: Sequence[EdgeId] = (),
     exc: Exception | None = None,
     *,
+    primary_reason: str = "",
     details: dict | None = None,
     extra_parts: Sequence[str] = (),
 ) -> KernelError:
@@ -633,6 +862,8 @@ def _diagnose_fillet_failure(
     parts = [f"{op_name} failed"]
     if statuses:
         parts.append(f"statuses={statuses}")
+    elif primary_reason:
+        parts.append(f"reason={primary_reason}")
     for extra in extra_parts:
         if extra:
             parts.append(extra)
@@ -643,6 +874,8 @@ def _diagnose_fillet_failure(
     err_details = dict(details or {})
     err_details.setdefault("faulty_edge_ids", faulty_edge_ids)
     err_details.setdefault("statuses", statuses)
+    if primary_reason:
+        err_details.setdefault("reason", primary_reason)
     return KernelError(
         "FILLET_FAILED",
         op_name,
@@ -724,6 +957,17 @@ def _verify_edges_on_face(
             )
 
 
+def _commit_blend(kernel, builder, base, result, solid):
+    handle = kernel._feature(builder, [base], boundary_history=True, result=result)
+    # Only cache the exact prototype checks just completed, never a probe
+    # or a located/non-unit-scale approximation of the prototype.
+    if solid and result.Location().IsIdentity():
+        key = kernel._tshape_index(result), result.Orientation()
+        kernel._brep_valid_cache[key] = True
+        kernel._self_inter_cache[key] = False
+    return handle
+
+
 def _try_fillet_build(
     base,
     edges: Sequence,
@@ -733,32 +977,36 @@ def _try_fillet_build(
     expect_solid: bool,
     check_self_inter: bool = False,
 ):
-    builder = BRepFilletAPI_MakeFillet(base)
-    builder.SetFilletShape(shape_enum)
-    for edge in edges:
-        builder.Add(float(radius), edge)
-    exc = None
+    builder = None
     try:
+        builder = BRepFilletAPI_MakeFillet(base)
+        builder.SetFilletShape(shape_enum)
+        for edge in edges:
+            builder.Add(float(radius), edge)
         builder.Build()
+        if (
+            not builder.IsDone()
+            or builder.NbFaultyContours() > 0
+            or builder.NbFaultyVertices() > 0
+        ):
+            return (
+                builder,
+                None,
+                "fillet builder reported faulty contours/vertices",
+                None,
+            )
+        res = builder.Shape()
+        if expect_solid:
+            ok, _vol, reason = _is_valid_closed_solid(
+                res, check_self_inter=check_self_inter
+            )
+            if not ok:
+                return builder, res, reason, None
+        elif res is None or res.IsNull() or not BRepCheck_Analyzer(res).IsValid():
+            return builder, res, "Resulting B-Rep geometry is invalid", None
+        return builder, res, "", None
     except Exception as e:  # noqa: BLE001
-        exc = e
-        return builder, None, str(e) or type(e).__name__, exc
-    if (
-        not builder.IsDone()
-        or builder.NbFaultyContours() > 0
-        or builder.NbFaultyVertices() > 0
-    ):
-        return builder, None, "fillet builder reported faulty contours/vertices", None
-    res = builder.Shape()
-    if expect_solid:
-        ok, _vol, reason = _is_valid_closed_solid(
-            res, check_self_inter=check_self_inter
-        )
-        if not ok:
-            return builder, res, reason, None
-    elif res is None or res.IsNull() or not BRepCheck_Analyzer(res).IsValid():
-        return builder, res, "Resulting B-Rep geometry is invalid", None
-    return builder, res, "", None
+        return builder, None, str(e) or type(e).__name__, e
 
 
 def _probe_max_feasible_radius(
@@ -768,26 +1016,37 @@ def _probe_max_feasible_radius(
     shape_enum,
     *,
     expect_solid: bool,
+    check_self_inter: bool = False,
     max_iters: int = _PROBE_MAX_ITERS,
 ) -> float | None:
-    """Bounded binary search over (0, requested) for the largest succeeding fillet radius."""
-    hi = min(float(requested), max(_bbox_diag(base), 1e-3))
+    """Bounded binary search over (0, requested) using the exact same validation predicate."""
+    try:
+        hi = min(float(requested), max(_bbox_diag(base), 1e-3))
+    except Exception:  # noqa: BLE001
+        hi = float(requested)
     lo = 0.0
     for _ in range(max_iters):
         mid = 0.5 * (lo + hi)
         if mid <= 1e-7:
             break
-        _b, res, reason, _exc = _try_fillet_build(
-            base, edges, mid, shape_enum, expect_solid=expect_solid
-        )
+        try:
+            _b, res, reason, _exc = _try_fillet_build(
+                base,
+                edges,
+                mid,
+                shape_enum,
+                expect_solid=expect_solid,
+                check_self_inter=check_self_inter,
+            )
+        except Exception:  # noqa: BLE001
+            res, reason = None, "probe exception"
         if res is not None and not reason:
             lo = mid
         else:
             hi = mid
     if lo <= 0.0:
         return None
-    # Floor to 6 decimals so the reported radius never exceeds the verified feasible value.
-    return math.floor(lo * 1_000_000.0) / 1_000_000.0
+    return lo
 
 
 def fillet(
@@ -801,7 +1060,21 @@ def fillet(
     allow_radius_fallback: bool = False,
     min_radius_ratio: float = _MIN_RADIUS_RATIO,
 ) -> ShapeId:
+    """Fillet edges with verified, logged same-radius recovery and opt-in radius reduction.
+
+    Same-radius recovery order (when allow_fallback=True):
+      1. fillet_shape_quasi_angular (when fillet_shape='rational')
+      2. pre_unify_same_domain (with strict edge coverage/exclusivity and composed history)
+      3. sequential_contours (with full edge coverage per group and composed history)
+      4. limit_tolerance (post-tighten inflated tolerances with composed copy history)
+    Dimensional reduction (only when allow_radius_fallback is True and max_r >= req_r * min_radius_ratio).
+    """
     shape_enum = _resolve_fillet_shape(fillet_shape, "fillet")
+    fallback_flag = _validate_bool(allow_fallback, "allow_fallback", "fillet")
+    radius_fallback_flag = _validate_bool(
+        allow_radius_fallback, "allow_radius_fallback", "fillet"
+    )
+    min_ratio = _validate_ratio(min_radius_ratio, "min_radius_ratio", "fillet")
     if (
         isinstance(radius, bool)
         or not isinstance(radius, (int, float))
@@ -815,72 +1088,46 @@ def fillet(
     expect_solid = bool(_subshapes(base, "solid"))
 
     primary_builder, primary_res, primary_reason, primary_exc = _try_fillet_build(
-        base, selected, req_r, shape_enum, expect_solid=expect_solid
+        base,
+        selected,
+        req_r,
+        shape_enum,
+        expect_solid=expect_solid,
+        check_self_inter=expect_solid,
     )
     if primary_res is not None and not primary_reason:
-        return kernel._feature(
-            primary_builder, [base], boundary_history=True, result=primary_res
-        )
+        try:
+            return _commit_blend(
+                kernel, primary_builder, base, primary_res, expect_solid
+            )
+        except _OCCT_ERRORS as exc:
+            primary_reason = str(exc) or type(exc).__name__
+            primary_exc = exc
+            primary_res = None
 
-    if allow_fallback:
+    attempted = ["primary"]
+
+    if fallback_flag:
         # Stage 1: Same-radius shape fallback (rational -> quasi_angular).
         if fillet_shape == "rational":
-            qb, qres, qreason, _ = _try_fillet_build(
-                base,
-                selected,
-                req_r,
-                ChFi3d_QuasiAngular,
-                expect_solid=expect_solid,
-                check_self_inter=expect_solid,
-            )
-            if qres is not None and not qreason:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="fillet",
-                        strategy="fillet_shape_quasi_angular",
-                        reason=primary_reason,
-                        original_params={
-                            "radius": req_r,
-                            "fillet_shape": fillet_shape,
-                        },
-                        applied_params={
-                            "radius": req_r,
-                            "fillet_shape": "quasi_angular",
-                        },
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(
-                    qb, [base], boundary_history=True, result=qres
-                )
-
-        # Stage 2: Pre-unify same-domain faces/edges and remap edges at exact radius.
-        unified, remapped, _ = _unify_and_remap_edges(base, selected)
-        if unified is not None and remapped and (
-            len(_subshapes(unified, "face")) < len(_subshapes(base, "face"))
-            or len(_subshapes(unified, "edge")) < len(_subshapes(base, "edge"))
-        ):
-            for fs_name, fs_enum in (
-                (fillet_shape, shape_enum),
-                *(
-                    [("quasi_angular", ChFi3d_QuasiAngular)]
-                    if fillet_shape == "rational"
-                    else []
-                ),
-            ):
-                ub, ures, ureason, _ = _try_fillet_build(
-                    unified,
-                    remapped,
+            attempted.append("fillet_shape_quasi_angular")
+            with suppress(*_OCCT_ERRORS):
+                qb, qres, qreason, _ = _try_fillet_build(
+                    base,
+                    selected,
                     req_r,
-                    fs_enum,
+                    ChFi3d_QuasiAngular,
                     expect_solid=expect_solid,
                     check_self_inter=expect_solid,
                 )
-                if ures is not None and not ureason:
+                if qres is not None and not qreason:
+                    handle = kernel._feature(
+                        qb, [base], boundary_history=True, result=qres
+                    )
                     kernel._record_fallback(
                         FallbackRecord(
                             op="fillet",
-                            strategy="pre_unify_same_domain",
+                            strategy="fillet_shape_quasi_angular",
                             reason=primary_reason,
                             original_params={
                                 "radius": req_r,
@@ -888,105 +1135,203 @@ def fillet(
                             },
                             applied_params={
                                 "radius": req_r,
-                                "fillet_shape": fs_name,
-                                "unify_same_domain": True,
+                                "fillet_shape": "quasi_angular",
                             },
                             geometry_changed=False,
                         )
                     )
-                    return kernel._feature(
-                        ub, [unified], boundary_history=True, result=ures
+                    return handle
+
+        # Stage 2: Pre-unify same-domain faces/edges and remap edges at exact radius.
+        attempted.append("pre_unify_same_domain")
+        with suppress(*_OCCT_ERRORS):
+            unified, remapped, _, u_lineage, orig_fids = _unify_and_remap_edges(
+                kernel, base, selected
+            )
+            if (
+                unified is not None
+                and remapped
+                and u_lineage is not None
+                and (
+                    len(_subshapes(unified, "face")) < len(_subshapes(base, "face"))
+                    or len(_subshapes(unified, "edge")) < len(_subshapes(base, "edge"))
+                )
+            ):
+                for fs_name, fs_enum in (
+                    (fillet_shape, shape_enum),
+                    *(
+                        [("quasi_angular", ChFi3d_QuasiAngular)]
+                        if fillet_shape == "rational"
+                        else []
+                    ),
+                ):
+                    ub, ures, ureason, _ = _try_fillet_build(
+                        unified,
+                        remapped,
+                        req_r,
+                        fs_enum,
+                        expect_solid=expect_solid,
+                        check_self_inter=expect_solid,
                     )
+                    if ures is not None and not ureason:
+                        final_lin = _advance_lineage_builder(
+                            kernel, unified, ures, u_lineage, ub, boundary_history=True
+                        )
+                        handle = _commit_with_lineage(
+                            kernel, ures, final_lin, orig_fids
+                        )
+                        kernel._record_fallback(
+                            FallbackRecord(
+                                op="fillet",
+                                strategy="pre_unify_same_domain",
+                                reason=primary_reason,
+                                original_params={
+                                    "radius": req_r,
+                                    "fillet_shape": fillet_shape,
+                                },
+                                applied_params={
+                                    "radius": req_r,
+                                    "fillet_shape": fs_name,
+                                    "unify_same_domain": True,
+                                },
+                                geometry_changed=False,
+                            )
+                        )
+                        return handle
 
         # Stage 3: Sequential disconnected-contour filleting at exact radius.
-        groups = _partition_connected_edges(selected)
+        groups = []
+        with suppress(*_OCCT_ERRORS):
+            groups = _partition_connected_edges(selected)
         if len(groups) >= 2:
-            cur_shape = base
-            prev_builder = None
-            seq_ok = True
-            for gi, grp in enumerate(groups):
-                grp_edges = (
-                    grp
-                    if gi == 0
-                    else _match_edges_on_shape(cur_shape, grp, builder=prev_builder)
-                )
-                if not grp_edges:
-                    seq_ok = False
-                    break
-                sb, sres, sreason, _ = _try_fillet_build(
-                    cur_shape,
-                    grp_edges,
-                    req_r,
-                    shape_enum,
-                    expect_solid=expect_solid,
-                    check_self_inter=(gi == len(groups) - 1 and expect_solid),
-                )
-                if sres is None or sreason:
-                    seq_ok = False
-                    break
-                cur_shape = sres
-                prev_builder = sb
-            if seq_ok and prev_builder is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="fillet",
-                        strategy="sequential_contours",
-                        reason=primary_reason,
-                        original_params={
-                            "radius": req_r,
-                            "fillet_shape": fillet_shape,
-                            "edge_count": len(selected),
-                        },
-                        applied_params={
-                            "radius": req_r,
-                            "fillet_shape": fillet_shape,
-                            "contour_groups": len(groups),
-                        },
-                        geometry_changed=False,
+            attempted.append("sequential_contours")
+            with suppress(*_OCCT_ERRORS):
+                cur_shape = base
+                cur_lin, orig_fids = _init_face_lineage(kernel, base)
+                prev_builder = None
+                seq_ok = True
+                for gi, grp in enumerate(groups):
+                    grp_edges = grp
+                    sb, sres, sreason, _ = _try_fillet_build(
+                        cur_shape,
+                        grp_edges,
+                        req_r,
+                        shape_enum,
+                        expect_solid=expect_solid,
+                        check_self_inter=expect_solid,
                     )
-                )
-                return kernel._feature(
-                    prev_builder, [base], boundary_history=True, result=cur_shape
-                )
+                    if sres is None or sreason:
+                        seq_ok = False
+                        break
+                    cur_lin = _advance_lineage_builder(
+                        kernel, cur_shape, sres, cur_lin, sb, boundary_history=True
+                    )
+                    cur_shape = sres
+                    prev_builder = sb
+                    for j in range(gi + 1, len(groups)):
+                        groups[j] = _match_edges_on_shape(cur_shape, groups[j], sb)
+                        if not groups[j]:
+                            raise ValueError("Lost selected fillet edge")
+                if seq_ok and prev_builder is not None:
+                    handle = _commit_with_lineage(kernel, cur_shape, cur_lin, orig_fids)
+                    kernel._record_fallback(
+                        FallbackRecord(
+                            op="fillet",
+                            strategy="sequential_contours",
+                            reason=primary_reason,
+                            original_params={
+                                "radius": req_r,
+                                "fillet_shape": fillet_shape,
+                                "edge_count": len(selected),
+                            },
+                            applied_params={
+                                "radius": req_r,
+                                "fillet_shape": fillet_shape,
+                                "contour_groups": len(groups),
+                            },
+                            geometry_changed=False,
+                        )
+                    )
+                    return handle
 
         # Stage 4: Limit inflated tolerances if primary shape was only flagged self-intersecting.
-        if primary_res is not None and expect_solid:
-            tightened = _try_limit_tolerance(primary_res, 1e-7)
-            if tightened is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="fillet",
-                        strategy="limit_tolerance",
-                        reason=primary_reason,
-                        original_params={"radius": req_r, "fillet_shape": fillet_shape},
-                        applied_params={
-                            "radius": req_r,
-                            "fillet_shape": fillet_shape,
-                            "max_tolerance": 1e-7,
-                        },
-                        geometry_changed=False,
+        if primary_res is not None and expect_solid and primary_builder is not None:
+            attempted.append("limit_tolerance")
+            with suppress(*_OCCT_ERRORS):
+                tightened, copy_op = _try_limit_tolerance(primary_res, 1e-7)
+                if tightened is not None and copy_op is not None:
+                    base_lin, orig_fids = _init_face_lineage(kernel, base)
+                    step_lin = _advance_lineage_builder(
+                        kernel,
+                        base,
+                        primary_res,
+                        base_lin,
+                        primary_builder,
+                        boundary_history=True,
                     )
-                )
-                return kernel._feature(
-                    primary_builder, [base], boundary_history=True, result=tightened
-                )
+                    final_lin = _advance_lineage_copy(
+                        kernel, primary_res, copy_op, tightened, step_lin
+                    )
+                    handle = _commit_with_lineage(
+                        kernel, tightened, final_lin, orig_fids
+                    )
+                    kernel._record_fallback(
+                        FallbackRecord(
+                            op="fillet",
+                            strategy="limit_tolerance",
+                            reason=primary_reason,
+                            original_params={
+                                "radius": req_r,
+                                "fillet_shape": fillet_shape,
+                            },
+                            applied_params={
+                                "radius": req_r,
+                                "fillet_shape": fillet_shape,
+                                "max_tolerance": 1e-7,
+                            },
+                            geometry_changed=False,
+                        )
+                    )
+                    return handle
 
-    # Probe max feasible radius for actionable diagnostics (and opt-in radius reduction).
+    # Probe max feasible radius using exact same predicate for diagnostics (and opt-in reduction).
     max_r = _probe_max_feasible_radius(
-        base, selected, req_r, shape_enum, expect_solid=expect_solid
+        base,
+        selected,
+        req_r,
+        shape_enum,
+        expect_solid=expect_solid,
+        check_self_inter=expect_solid,
     )
 
     if (
-        allow_radius_fallback
+        radius_fallback_flag is True
         and max_r is not None
-        and max_r >= req_r * float(min_radius_ratio)
+        and max_r >= req_r * min_ratio
     ):
-        applied_r = round(max_r * 0.95, 6)
-        if applied_r > 0.0:
+        attempted.append("radius_reduction")
+        applied_r = min(max_r, max(req_r * min_ratio, round(max_r * 0.95, 6)))
+        with suppress(*_OCCT_ERRORS):
             rb, rres, rreason, _ = _try_fillet_build(
-                base, selected, applied_r, shape_enum, expect_solid=expect_solid
+                base,
+                selected,
+                applied_r,
+                shape_enum,
+                expect_solid=expect_solid,
+                check_self_inter=expect_solid,
             )
+            if (rres is None or rreason) and applied_r != max_r:
+                applied_r = max_r
+                rb, rres, rreason, _ = _try_fillet_build(
+                    base,
+                    selected,
+                    applied_r,
+                    shape_enum,
+                    expect_solid=expect_solid,
+                    check_self_inter=expect_solid,
+                )
             if rres is not None and not rreason:
+                handle = kernel._feature(rb, [base], boundary_history=True, result=rres)
                 kernel._record_fallback(
                     FallbackRecord(
                         op="fillet",
@@ -1004,11 +1349,13 @@ def fillet(
                         geometry_changed=True,
                     )
                 )
-                return kernel._feature(
-                    rb, [base], boundary_history=True, result=rres
-                )
+                return handle
 
-    max_r_str = f"max_feasible_radius={max_r:g} mm" if max_r is not None else "max_feasible_radius=none"
+    max_r_str = (
+        f"max_feasible_radius={max_r} mm"
+        if max_r is not None
+        else "max_feasible_radius=none"
+    )
     raise _diagnose_fillet_failure(
         kernel,
         primary_builder,
@@ -1016,9 +1363,11 @@ def fillet(
         "fillet",
         unique_ids,
         exc=primary_exc,
+        primary_reason=primary_reason,
         details={
             "requested_radius": req_r,
             "max_feasible_radius": max_r,
+            "attempted_strategies": attempted,
         },
         extra_parts=[max_r_str],
     )
@@ -1160,37 +1509,40 @@ def _try_chamfer_build(
     expect_solid: bool,
     check_self_inter: bool = False,
 ):
-    d2_val = d1 if d2 is None else d2
-    builder = BRepFilletAPI_MakeChamfer(base)
-    base_faces = None if ref_face is not None or d2 is None else _subshapes(base, "face")
-    for edge in edges:
-        if ref_face is not None:
-            builder.Add(float(d1), float(d2_val), edge, ref_face)
-        elif d2 is None:
-            builder.Add(float(d1), edge)
-        else:
-            adj_face = next(
-                f
-                for f in base_faces
-                if any(e.IsSame(edge) for e in _subshapes(f, "edge"))
-            )
-            builder.Add(float(d1), float(d2), edge, adj_face)
+    builder = None
     try:
-        builder.Build()
-    except Exception as e:  # noqa: BLE001
-        return builder, None, str(e) or type(e).__name__, e
-    if not builder.IsDone():
-        return builder, None, "chamfer builder did not complete", None
-    res = builder.Shape()
-    if expect_solid:
-        ok, _vol, reason = _is_valid_closed_solid(
-            res, check_self_inter=check_self_inter
+        d2_val = d1 if d2 is None else d2
+        builder = BRepFilletAPI_MakeChamfer(base)
+        base_faces = (
+            None if ref_face is not None or d2 is None else _subshapes(base, "face")
         )
-        if not ok:
-            return builder, res, reason, None
-    elif res is None or res.IsNull() or not BRepCheck_Analyzer(res).IsValid():
-        return builder, res, "Resulting B-Rep geometry is invalid", None
-    return builder, res, "", None
+        for edge in edges:
+            if ref_face is not None:
+                builder.Add(float(d1), float(d2_val), edge, ref_face)
+            elif d2 is None:
+                builder.Add(float(d1), edge)
+            else:
+                adj_face = next(
+                    f
+                    for f in base_faces
+                    if any(e.IsSame(edge) for e in _subshapes(f, "edge"))
+                )
+                builder.Add(float(d1), float(d2), edge, adj_face)
+        builder.Build()
+        if not builder.IsDone():
+            return builder, None, "chamfer builder did not complete", None
+        res = builder.Shape()
+        if expect_solid:
+            ok, _vol, reason = _is_valid_closed_solid(
+                res, check_self_inter=check_self_inter
+            )
+            if not ok:
+                return builder, res, reason, None
+        elif res is None or res.IsNull() or not BRepCheck_Analyzer(res).IsValid():
+            return builder, res, "Resulting B-Rep geometry is invalid", None
+        return builder, res, "", None
+    except Exception as exc:  # noqa: BLE001
+        return builder, None, str(exc) or type(exc).__name__, exc
 
 
 def _probe_max_feasible_chamfer(
@@ -1204,7 +1556,9 @@ def _probe_max_feasible_chamfer(
     max_iters: int = _PROBE_MAX_ITERS,
 ) -> float | None:
     """Bounded binary search over (0, d1) scaling (d1, d2) proportionally."""
-    diag = max(_bbox_diag(base), 1e-3)
+    diag = d1
+    with suppress(*_OCCT_ERRORS):
+        diag = max(_bbox_diag(base), 1e-3)
     ratio = 1.0 if d2 is None else (float(d2) / float(d1))
     hi = min(float(d1), diag / max(1.0, ratio))
     lo = 0.0
@@ -1213,16 +1567,25 @@ def _probe_max_feasible_chamfer(
         if mid <= 1e-7:
             break
         mid_d2 = None if d2 is None else mid * ratio
-        _b, res, reason, _exc = _try_chamfer_build(
-            base, edges, mid, mid_d2, ref_face, expect_solid=expect_solid
-        )
+        try:
+            _b, res, reason, _exc = _try_chamfer_build(
+                base,
+                edges,
+                mid,
+                mid_d2,
+                ref_face,
+                expect_solid=expect_solid,
+                check_self_inter=expect_solid,
+            )
+        except Exception:  # noqa: BLE001
+            res, reason = None, "probe exception"
         if res is not None and not reason:
             lo = mid
         else:
             hi = mid
     if lo <= 0.0:
         return None
-    return math.floor(lo * 1_000_000.0) / 1_000_000.0
+    return lo
 
 
 def chamfer(
@@ -1237,6 +1600,9 @@ def chamfer(
     allow_radius_fallback: bool = False,
     min_radius_ratio: float = _MIN_RADIUS_RATIO,
 ) -> ShapeId:
+    _validate_bool(allow_fallback, "allow_fallback", "chamfer")
+    _validate_bool(allow_radius_fallback, "allow_radius_fallback", "chamfer")
+    min_ratio = _validate_ratio(min_radius_ratio, "min_radius_ratio", "chamfer")
     d2_val = d1 if d2 is None else d2
     if (
         isinstance(d1, bool)
@@ -1270,168 +1636,176 @@ def chamfer(
         check_self_inter=expect_solid,
     )
     if primary_res is not None and not primary_reason:
-        return kernel._feature(
-            primary_builder, [base], boundary_history=True, result=primary_res
-        )
+        try:
+            return _commit_blend(
+                kernel, primary_builder, base, primary_res, expect_solid
+            )
+        except _OCCT_ERRORS as exc:
+            primary_reason = str(exc) or type(exc).__name__
+            primary_exc = exc
+            primary_res = None
 
     orig_params: dict[str, object] = {"d1": req_d1}
     if req_d2 is not None:
         orig_params["d2"] = req_d2
 
-    if allow_fallback:
-        # Stage 1: Post-tolerance tightening when chamfer geometry is valid but
-        # inflated vertex tolerances trigger self-intersection reports.
-        if primary_res is not None and expect_solid:
-            tightened = _try_limit_tolerance(primary_res, 1e-7)
+    attempted = ["primary"]
+
+    def commit(strategy, result, lineage, originals, **params):
+        handle = _commit_with_lineage(kernel, result, lineage, originals)
+        kernel._record_fallback(
+            FallbackRecord(
+                "chamfer",
+                strategy,
+                primary_reason,
+                orig_params,
+                {**orig_params, **params},
+                False,
+            )
+        )
+        return handle
+
+    # Tighten first, then split independent contours, then unify. Without an
+    # explicit asymmetric reference, reordering faces could swap d1 and d2.
+    if allow_fallback and primary_res is not None and expect_solid:
+        attempted.append("limit_tolerance")
+        with suppress(*_OCCT_ERRORS):
+            tightened, cp = _try_limit_tolerance(primary_res)
             if tightened is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="chamfer",
-                        strategy="limit_tolerance",
-                        reason=primary_reason,
-                        original_params=orig_params,
-                        applied_params={**orig_params, "max_tolerance": 1e-7},
-                        geometry_changed=False,
-                    )
+                lin, originals = _init_face_lineage(kernel, base)
+                lin = _advance_lineage_builder(
+                    kernel, base, primary_res, lin, primary_builder
                 )
-                return kernel._feature(
-                    primary_builder, [base], boundary_history=True, result=tightened
+                lin = _advance_lineage_copy(kernel, primary_res, cp, tightened, lin)
+                return commit(
+                    "limit_tolerance", tightened, lin, originals, max_tolerance=1e-7
                 )
 
-        # Stage 2: Sequential disconnected-contour chamfering at exact distance(s).
-        groups = _partition_connected_edges(selected)
-        if len(groups) >= 2:
-            cur_shape = base
-            cur_ref = face
-            prev_builder = None
-            seq_ok = True
-            tightened_used = False
-            for gi, grp in enumerate(groups):
-                grp_edges = (
-                    grp
-                    if gi == 0
-                    else _match_edges_on_shape(cur_shape, grp, builder=prev_builder)
-                )
-                if not grp_edges:
-                    seq_ok = False
-                    break
-                if gi > 0 and cur_ref is not None:
-                    cur_ref = _match_face_on_shape(cur_shape, cur_ref)
-                    if cur_ref is None:
-                        seq_ok = False
+    if allow_fallback and (face is not None or req_d2 is None or req_d2 == req_d1):
+        attempted.append("sequential_contours")
+        with suppress(*_OCCT_ERRORS):
+            groups = _partition_connected_edges(selected)
+            if len(groups) >= 2:
+                cur = base
+                cur_ref = face
+                lin, originals = _init_face_lineage(kernel, base)
+                params = {"contour_groups": len(groups)}
+                for i, group in enumerate(groups):
+                    last = i == len(groups) - 1
+                    if not _all_edges_on_face(group, cur_ref):
                         break
-                is_last = gi == len(groups) - 1
-                sb, sres, sreason, _ = _try_chamfer_build(
-                    cur_shape,
-                    grp_edges,
+                    b, res, reason, _ = _try_chamfer_build(
+                        cur,
+                        group,
+                        req_d1,
+                        req_d2,
+                        cur_ref,
+                        expect_solid=expect_solid,
+                        check_self_inter=expect_solid,
+                    )
+                    if res is None:
+                        break
+                    lin = _advance_lineage_builder(kernel, cur, res, lin, b)
+                    if reason:
+                        if not last or not expect_solid:
+                            break
+                        fixed, cp = _try_limit_tolerance(res)
+                        if fixed is None:
+                            break
+                        lin = _advance_lineage_copy(kernel, res, cp, fixed, lin)
+                        res = fixed
+                        params["max_tolerance"] = 1e-7
+                    cur = res
+                    if last:
+                        return commit(
+                            "sequential_contours", cur, lin, originals, **params
+                        )
+                    for j in range(i + 1, len(groups)):
+                        groups[j] = _match_edges_on_shape(cur, groups[j], b)
+                        if not groups[j]:
+                            raise ValueError("Lost selected chamfer edge")
+                    if cur_ref is not None:
+                        images = [cur_ref, *b.Modified(cur_ref)]
+                        refs = [
+                            f
+                            for f in _subshapes(cur, "face")
+                            if any(f.IsSame(img) for img in images)
+                        ]
+                        if len(refs) != 1:
+                            break
+                        cur_ref = refs[0]
+
+        attempted.append("pre_unify_same_domain")
+        with suppress(*_OCCT_ERRORS):
+            unified, remapped, ref, lin, originals = _unify_and_remap_edges(
+                kernel, base, selected, face
+            )
+            if unified is not None and remapped:
+                b, res, reason, _ = _try_chamfer_build(
+                    unified,
+                    remapped,
                     req_d1,
                     req_d2,
-                    cur_ref,
+                    ref,
                     expect_solid=expect_solid,
-                    check_self_inter=(is_last and expect_solid),
+                    check_self_inter=expect_solid,
                 )
-                if sres is not None and sreason and is_last and expect_solid:
-                    tightened = _try_limit_tolerance(sres, 1e-7)
-                    if tightened is not None:
-                        sres = tightened
-                        sreason = ""
-                        tightened_used = True
-                if sres is None or sreason:
-                    seq_ok = False
-                    break
-                cur_shape = sres
-                prev_builder = sb
-            if seq_ok and prev_builder is not None:
-                applied = {**orig_params, "contour_groups": len(groups)}
-                if tightened_used:
-                    applied["max_tolerance"] = 1e-7
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="chamfer",
-                        strategy="sequential_contours",
-                        reason=primary_reason,
-                        original_params=orig_params,
-                        applied_params=applied,
-                        geometry_changed=False,
+                if res is not None and not reason:
+                    lin = _advance_lineage_builder(kernel, unified, res, lin, b)
+                    return commit(
+                        "pre_unify_same_domain",
+                        res,
+                        lin,
+                        originals,
+                        unify_same_domain=True,
                     )
-                )
-                return kernel._feature(
-                    prev_builder, [base], boundary_history=True, result=cur_shape
-                )
-
-        # Stage 3: Pre-unify same-domain faces/edges and retry chamfer at exact distance.
-        unified, remapped, new_ref = _unify_and_remap_edges(base, selected, ref_face=face)
-        if (
-            unified is not None
-            and remapped
-            and (face is None or new_ref is not None)
-            and (
-                len(_subshapes(unified, "face")) < len(_subshapes(base, "face"))
-                or len(_subshapes(unified, "edge")) < len(_subshapes(base, "edge"))
-            )
-        ):
-            ub, ures, ureason, _ = _try_chamfer_build(
-                unified,
-                remapped,
-                req_d1,
-                req_d2,
-                new_ref,
-                expect_solid=expect_solid,
-                check_self_inter=expect_solid,
-            )
-            if ures is not None and not ureason:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="chamfer",
-                        strategy="pre_unify_same_domain",
-                        reason=primary_reason,
-                        original_params=orig_params,
-                        applied_params={**orig_params, "unify_same_domain": True},
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(
-                    ub, [unified], boundary_history=True, result=ures
-                )
 
     max_d = _probe_max_feasible_chamfer(
         base, selected, req_d1, req_d2, face, expect_solid=expect_solid
     )
-
+    ratio = None if req_d2 is None else req_d2 / req_d1
+    max_d2 = None if ratio is None or max_d is None else max_d * ratio
     if (
-        allow_radius_fallback
+        allow_radius_fallback is True
         and max_d is not None
-        and max_d >= req_d1 * float(min_radius_ratio)
+        and max_d >= req_d1 * min_ratio
     ):
-        applied_d1 = round(max_d * 0.95, 6)
-        applied_d2 = None if req_d2 is None else round(applied_d1 * (req_d2 / req_d1), 6)
-        if applied_d1 > 0.0:
-            rb, rres, rreason, _ = _try_chamfer_build(
-                base, selected, applied_d1, applied_d2, face, expect_solid=expect_solid
-            )
-            if rres is not None and not rreason:
-                applied_params: dict[str, object] = {
-                    "d1": applied_d1,
-                    "max_feasible_distance": max_d,
-                }
-                if applied_d2 is not None:
-                    applied_params["d2"] = applied_d2
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="chamfer",
-                        strategy="radius_reduction",
-                        reason=primary_reason,
-                        original_params=orig_params,
-                        applied_params=applied_params,
-                        geometry_changed=True,
+        attempted.append("radius_reduction")
+        for applied in dict.fromkeys(
+            [min(max_d, max(req_d1 * min_ratio, round(max_d * 0.95, 6))), max_d]
+        ):
+            with suppress(*_OCCT_ERRORS):
+                second = None if ratio is None else applied * ratio
+                b, res, reason, _ = _try_chamfer_build(
+                    base,
+                    selected,
+                    applied,
+                    second,
+                    face,
+                    expect_solid=expect_solid,
+                    check_self_inter=expect_solid,
+                )
+                if res is not None and not reason:
+                    params = {"d1": applied, "max_feasible_distance": max_d}
+                    if second is not None:
+                        params.update(d2=second, max_feasible_d2=max_d2)
+                    handle = kernel._feature(
+                        b, [base], boundary_history=True, result=res
                     )
-                )
-                return kernel._feature(
-                    rb, [base], boundary_history=True, result=rres
-                )
+                    kernel._record_fallback(
+                        FallbackRecord(
+                            "chamfer",
+                            "radius_reduction",
+                            primary_reason,
+                            orig_params,
+                            params,
+                            True,
+                        )
+                    )
+                    return handle
 
     max_d_str = (
-        f"max_feasible_distance={max_d:g} mm"
+        f"max_feasible_distance={max_d} mm"
         if max_d is not None
         else "max_feasible_distance=none"
     )
@@ -1442,12 +1816,21 @@ def chamfer(
         "chamfer",
         unique_ids,
         exc=primary_exc,
+        primary_reason=primary_reason,
         details={
+            "attempted_strategies": attempted,
+            "requested_d2": req_d2,
+            "max_feasible_d2": max_d2,
             "requested_distance": req_d1,
             "max_feasible_distance": max_d,
             "max_feasible_radius": max_d,
         },
-        extra_parts=[max_d_str],
+        extra_parts=[
+            max_d_str,
+            f"requested_d2={req_d2}, max_feasible_d2={max_d2}"
+            if req_d2 is not None
+            else "",
+        ],
     )
 
 
@@ -1580,7 +1963,7 @@ def shell(
     allow_fallback: bool = True,
 ) -> ShapeId:
     """Positive wall thickness offsets inward, negative outward."""
-    join_enum = _resolve_offset_join(join, "shell")
+    _resolve_offset_join(join, "shell")
     tol = _validate_tolerance(tolerance, "shell")
     if (
         isinstance(thickness, bool)
@@ -1594,165 +1977,8 @@ def shell(
     remove = kernel._selection(base, "face", open_faces) if open_faces else []
     base_volume = float(_props(base, "solid").Mass())
 
-    primary_reason = ""
-    try:
-        builder, result, primary_reason = _try_shell_once(
-            base,
-            remove,
-            float(thickness),
-            tol,
-            join_enum,
-            base_volume=base_volume,
-            check_self_inter=True,
-        )
-        if builder is not None and result is not None:
-            return kernel._feature(
-                builder, [base], boundary_history=True, result=result
-            )
-    except _OCCT_ERRORS as exc:
-        primary_reason = str(exc) or type(exc).__name__
-
-    if not allow_fallback:
-        raise KernelError("SHELL_FAILED", "shell", primary_reason)
-
-    original_params = {
-        "thickness": float(thickness),
-        "join": join,
-        "tolerance": tol,
-    }
-    attempted = ["primary"]
-
-    # Stage 1a: Tolerance tightening (resolves thin-wall / near-kissing self-intersections).
-    for cand_tol in (1e-6, 1e-7):
-        if cand_tol >= tol:
-            continue
-        strat = f"tolerance_tightening_{cand_tol:g}"
-        attempted.append(strat)
-        with suppress(*_OCCT_ERRORS):
-            b, res, _ = _try_shell_once(
-                base,
-                remove,
-                float(thickness),
-                cand_tol,
-                join_enum,
-                base_volume=base_volume,
-                check_self_inter=True,
-            )
-            if b is not None and res is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="shell",
-                        strategy=strat,
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params={**original_params, "tolerance": cand_tol},
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(b, [base], boundary_history=True, result=res)
-
-    # Stage 1b: Tolerance escalation (max(tol * 10, 1e-4), 1e-3).
-    esc_tols = []
-    for cand_tol in (max(tol * 10.0, 1e-4), 1e-3):
-        if cand_tol > tol and cand_tol not in esc_tols:
-            esc_tols.append(cand_tol)
-    for cand_tol in esc_tols:
-        strat = f"tolerance_escalation_{cand_tol:g}"
-        attempted.append(strat)
-        with suppress(*_OCCT_ERRORS):
-            b, res, _ = _try_shell_once(
-                base,
-                remove,
-                float(thickness),
-                cand_tol,
-                join_enum,
-                base_volume=base_volume,
-                check_self_inter=True,
-            )
-            if b is not None and res is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="shell",
-                        strategy=strat,
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params={**original_params, "tolerance": cand_tol},
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(b, [base], boundary_history=True, result=res)
-
-    # Stage 2: Pre-heal + retry at tolerance=max(tol, 1e-4).
-    heal_tol = max(tol, 1e-4)
-    attempted.append("pre_heal_and_retry")
-    with suppress(*_OCCT_ERRORS):
-        healed_base, healed_remove = _pre_heal_base_and_faces(
-            base, remove, tol=heal_tol
-        )
-        if healed_base is not None and (not remove or len(healed_remove) > 0):
-            b, res, _ = _try_shell_once(
-                healed_base,
-                healed_remove,
-                float(thickness),
-                heal_tol,
-                join_enum,
-                base_volume=base_volume,
-                check_self_inter=True,
-            )
-            if b is not None and res is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="shell",
-                        strategy="pre_heal_and_retry",
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params={
-                            **original_params,
-                            "tolerance": heal_tol,
-                            "pre_healed": True,
-                        },
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(
-                    b, [healed_base], boundary_history=True, result=res
-                )
-
-    # Stage 3: Join-mode fallback ("arc" <-> "intersection"), geometry_changed=True.
-    alt_join: OffsetJoin = "intersection" if join == "arc" else "arc"
-    alt_tol = max(tol, 1e-4)
-    attempted.append(f"join_mode_{alt_join}")
-    with suppress(*_OCCT_ERRORS):
-        b, res, _ = _try_shell_once(
-            base,
-            remove,
-            float(thickness),
-            alt_tol,
-            _OFFSET_JOINS[alt_join],
-            base_volume=base_volume,
-            check_self_inter=True,
-        )
-        if b is not None and res is not None:
-            kernel._record_fallback(
-                FallbackRecord(
-                    op="shell",
-                    strategy="join_mode_fallback",
-                    reason=primary_reason,
-                    original_params=original_params,
-                    applied_params={
-                        "thickness": float(thickness),
-                        "join": alt_join,
-                        "tolerance": alt_tol,
-                    },
-                    geometry_changed=True,
-                )
-            )
-            return kernel._feature(b, [base], boundary_history=True, result=res)
-
-    raise KernelError(
-        "SHELL_FAILED",
-        "shell",
-        f"Shell failed after strategies {attempted}: {primary_reason}",
+    return _offset_attempts(
+        kernel, "shell", base, remove, thickness, join, tol, base_volume, allow_fallback
     )
 
 
@@ -1763,7 +1989,6 @@ def _try_offset_3d_once(
     join_enum,
     *,
     base_volume: float | None,
-    promote_shell: bool = False,
     check_self_inter: bool = True,
 ):
     builder = BRepOffsetAPI_MakeOffsetShape()
@@ -1777,34 +2002,126 @@ def _try_offset_3d_once(
         join_enum,
     )
     if not builder.IsDone():
-        return None, None, "3D offset did not complete", False
+        return None, None, "3D offset did not complete"
     result = builder.Shape()
-    promoted = False
     ok, volume, reason = _is_valid_closed_solid(
         result, check_self_inter=check_self_inter
     )
-    if (
-        not ok
-        and promote_shell
-        and result is not None
-        and not result.IsNull()
-        and not _subshapes(result, "solid")
-        and _subshapes(result, "shell")
-    ):
-        cand = _promote_closed_shells_to_solid(result)
-        if cand is not None:
-            ok2, vol2, reason2 = _is_valid_closed_solid(
-                cand, check_self_inter=check_self_inter
+    if ok and distance < 0 and base_volume is not None and volume >= base_volume:
+        reason = "Negative 3D offset did not shrink solid volume"
+    return builder, result, reason
+
+
+def _offset_stages(join, tol, thicken=False):
+    """Tighten then escalate (thicken escalates first), heal, finally swap join."""
+    high = max(tol * 10, 1e-4)
+    candidates = (high, 1e-3, 1e-6) if thicken else (1e-6, 1e-7, high, 1e-3)
+    for t in dict.fromkeys(candidates):
+        if t != tol:
+            kind = "tightening" if t < tol else "escalation"
+            yield f"tolerance_{kind}_{t:g}", join, t
+    yield "pre_heal_and_retry", join, max(tol, 1e-4)
+    yield (
+        "join_mode_fallback",
+        "intersection" if join == "arc" else "arc",
+        max(tol, 1e-4),
+    )
+
+
+def _offset_attempts(
+    kernel, op, base, remove, value, join, tol, base_volume, allow_fallback
+):
+    """Promote closed offset shells before changing tolerance. Commit before logging."""
+    _validate_bool(allow_fallback, "allow_fallback", op)
+    dimension = "thickness" if op == "shell" else "distance"
+    original = {dimension: float(value), "join": join, "tolerance": tol}
+    failures = {}
+    stages = [("primary", join, tol)]
+    if allow_fallback:
+        stages.extend(_offset_stages(join, tol))
+    for stage, mode, t in stages:
+        source, openings = base, remove
+        applied = {**original, "join": mode, "tolerance": t}
+        lineage = None
+        context = None
+        try:
+            if stage == "pre_heal_and_retry":
+                source, openings, lineage, originals = _pre_heal_base_and_faces(
+                    kernel, base, remove, t
+                )
+                if source is None:
+                    failures[stage] = "Could not preserve selected openings"
+                    continue
+                applied["pre_healed"] = True
+            if op == "shell":
+                builder, result, reason = _try_shell_once(
+                    source,
+                    openings,
+                    value,
+                    t,
+                    _OFFSET_JOINS[mode],
+                    base_volume=base_volume,
+                )
+            else:
+                builder, result, reason = _try_offset_3d_once(
+                    source, value, t, _OFFSET_JOINS[mode], base_volume=base_volume
+                )
+                if (
+                    allow_fallback
+                    and reason
+                    and result is not None
+                    and not result.IsNull()
+                    and not _subshapes(result, "solid")
+                    and _subshapes(result, "shell")
+                ):
+                    if stage == "primary":
+                        failures[stage] = reason
+                        stage = "shell_to_solid"
+                    candidate, context = _promote_closed_shells_to_solid(result)
+                    ok, volume, reason = _is_valid_closed_solid(
+                        candidate, check_self_inter=True
+                    )
+                    if (
+                        ok
+                        and value < 0
+                        and base_volume is not None
+                        and volume >= base_volume
+                    ):
+                        reason = "Negative 3D offset did not shrink solid volume"
+                    if not reason:
+                        applied["promote_shell"] = True
+                        result = candidate
+            if reason or builder is None or result is None:
+                failures[stage] = reason or "No result"
+                continue
+            if stage == "primary":
+                return kernel._feature(
+                    builder, [base], boundary_history=True, result=result
+                )
+            if lineage is None:
+                lineage, originals = _init_face_lineage(kernel, base)
+            raw = builder.Shape() if context is not None else result
+            lineage = _advance_lineage_builder(kernel, source, raw, lineage, builder)
+            if context is not None:
+                lineage = _advance_lineage_reshape(
+                    kernel, raw, result, lineage, context
+                )
+            handle = _commit_with_lineage(kernel, result, lineage, originals)
+        except _OCCT_ERRORS as exc:
+            failures[stage] = str(exc) or type(exc).__name__
+            continue
+        kernel._record_fallback(
+            FallbackRecord(
+                op, stage, failures["primary"], original, applied, mode != join
             )
-            if ok2:
-                result = cand
-                ok, volume, reason = ok2, vol2, reason2
-                promoted = True
-    if not ok:
-        return None, result, reason, promoted
-    if distance < 0 and base_volume is not None and volume >= base_volume:
-        return None, result, "Negative 3D offset did not shrink solid volume", promoted
-    return builder, result, "", promoted
+        )
+        return handle
+    raise KernelError(
+        "SHELL_FAILED",
+        op,
+        failures["primary"],
+        details={"attempted_strategies": list(failures), "failures": failures},
+    )
 
 
 def offset_3d(
@@ -1816,7 +2133,7 @@ def offset_3d(
     tolerance: float = 1e-5,
     allow_fallback: bool = True,
 ) -> ShapeId:
-    join_enum = _resolve_offset_join(join, "offset_3d")
+    _resolve_offset_join(join, "offset_3d")
     tol = _validate_tolerance(tolerance, "offset_3d")
     if (
         isinstance(distance, bool)
@@ -1827,184 +2144,14 @@ def offset_3d(
             "INVALID_INPUT", "offset_3d", "Expected finite nonzero offset distance"
         )
     if shape not in kernel._shapes:
-        raise KernelError(
-            "INVALID_INPUT", "offset_3d", f"Unknown shape handle {shape}"
-        )
+        raise KernelError("INVALID_INPUT", "offset_3d", f"Unknown shape handle {shape}")
     base = kernel._shapes[shape]
     base_volume = (
         float(_props(base, "solid").Mass()) if _subshapes(base, "solid") else None
     )
 
-    primary_reason = ""
-    primary_raw = None
-    primary_builder = None
-    try:
-        primary_builder, result, primary_reason, _ = _try_offset_3d_once(
-            base,
-            float(distance),
-            tol,
-            join_enum,
-            base_volume=base_volume,
-            promote_shell=False,
-            check_self_inter=True,
-        )
-        if primary_builder is not None and result is not None:
-            return kernel._feature(
-                primary_builder, [base], boundary_history=True, result=result
-            )
-        primary_raw = result
-    except _OCCT_ERRORS as exc:
-        primary_reason = str(exc) or type(exc).__name__
-
-    if not allow_fallback:
-        raise KernelError("SHELL_FAILED", "offset_3d", primary_reason)
-
-    original_params = {
-        "distance": float(distance),
-        "join": join,
-        "tolerance": tol,
-    }
-    attempted = ["primary"]
-
-    # Stage 0: Promote valid closed manifold shell returned by MakeOffsetShape into a solid.
-    if (
-        primary_raw is not None
-        and not primary_raw.IsNull()
-        and not _subshapes(primary_raw, "solid")
-        and _subshapes(primary_raw, "shell")
-    ):
-        attempted.append("shell_to_solid")
-        with suppress(*_OCCT_ERRORS):
-            cand = _promote_closed_shells_to_solid(primary_raw)
-            if cand is not None:
-                ok, volume, _ = _is_valid_closed_solid(cand, check_self_inter=True)
-                if ok and not (
-                    distance < 0
-                    and base_volume is not None
-                    and volume >= base_volume
-                ):
-                    kernel._record_fallback(
-                        FallbackRecord(
-                            op="offset_3d",
-                            strategy="shell_to_solid",
-                            reason=primary_reason,
-                            original_params=original_params,
-                            applied_params={**original_params, "promote_shell": True},
-                            geometry_changed=False,
-                        )
-                    )
-                    return kernel._store(cand)
-
-    # Stage 1: Tolerance tightening and escalation.
-    cand_tols = []
-    for t in (1e-6, 1e-7, max(tol * 10.0, 1e-4), 1e-3):
-        if t != tol and t not in cand_tols:
-            cand_tols.append(t)
-    for cand_tol in cand_tols:
-        kind = "tolerance_tightening" if cand_tol < tol else "tolerance_escalation"
-        strat = f"{kind}_{cand_tol:g}"
-        attempted.append(strat)
-        with suppress(*_OCCT_ERRORS):
-            b, res, _, promoted = _try_offset_3d_once(
-                base,
-                float(distance),
-                cand_tol,
-                join_enum,
-                base_volume=base_volume,
-                promote_shell=True,
-                check_self_inter=True,
-            )
-            if b is not None and res is not None:
-                applied = {**original_params, "tolerance": cand_tol}
-                if promoted:
-                    applied["promote_shell"] = True
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="offset_3d",
-                        strategy=strat,
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params=applied,
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(b, [base], boundary_history=True, result=res)
-
-    # Stage 2: Pre-heal + retry at tolerance=max(tol, 1e-4).
-    heal_tol = max(tol, 1e-4)
-    attempted.append("pre_heal_and_retry")
-    with suppress(*_OCCT_ERRORS):
-        healed_base, _ = _pre_heal_base_and_faces(base, (), tol=heal_tol)
-        if healed_base is not None:
-            b, res, _, promoted = _try_offset_3d_once(
-                healed_base,
-                float(distance),
-                heal_tol,
-                join_enum,
-                base_volume=base_volume,
-                promote_shell=True,
-                check_self_inter=True,
-            )
-            if b is not None and res is not None:
-                applied = {
-                    **original_params,
-                    "tolerance": heal_tol,
-                    "pre_healed": True,
-                }
-                if promoted:
-                    applied["promote_shell"] = True
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="offset_3d",
-                        strategy="pre_heal_and_retry",
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params=applied,
-                        geometry_changed=False,
-                    )
-                )
-                return kernel._feature(
-                    b, [healed_base], boundary_history=True, result=res
-                )
-
-    # Stage 3: Join-mode fallback ("arc" <-> "intersection"), geometry_changed=True.
-    alt_join: OffsetJoin = "intersection" if join == "arc" else "arc"
-    alt_tol = max(tol, 1e-4)
-    attempted.append(f"join_mode_{alt_join}")
-    with suppress(*_OCCT_ERRORS):
-        b, res, _, promoted = _try_offset_3d_once(
-            base,
-            float(distance),
-            alt_tol,
-            _OFFSET_JOINS[alt_join],
-            base_volume=base_volume,
-            promote_shell=True,
-            check_self_inter=True,
-        )
-        if b is not None and res is not None:
-            applied = {
-                "distance": float(distance),
-                "join": alt_join,
-                "tolerance": alt_tol,
-            }
-            if promoted:
-                applied["promote_shell"] = True
-            kernel._record_fallback(
-                FallbackRecord(
-                    op="offset_3d",
-                    strategy="join_mode_fallback",
-                    reason=primary_reason,
-                    original_params=original_params,
-                    applied_params=applied,
-                    geometry_changed=True,
-                )
-            )
-            return kernel._feature(b, [base], boundary_history=True, result=res)
-
-    raise KernelError(
-        "SHELL_FAILED",
-        "offset_3d",
-        f"3D offset failed after strategies {attempted}: {primary_reason}",
+    return _offset_attempts(
+        kernel, "offset_3d", base, [], distance, join, tol, base_volume, allow_fallback
     )
 
 
@@ -2026,52 +2173,95 @@ def _thicken_one_sided(base, thickness: float, tol: float, join_enum):
     result = builder.Shape()
     if result.IsNull():
         raise KernelError("SHELL_FAILED", "thicken", "Thickening produced a null shape")
-    return result
+    return builder
+
+
+def _symmetric_material(base, result, half):
+    """Test both sides of each original trimmed face, inside and beyond the wall."""
+    from ._occt_bop import _sample_face_interior_points
+
+    classifier = BRepClass3d_SolidClassifier(result)
+    for face in _subshapes(base, "face"):
+        samples = _sample_face_interior_points(face, max_pts=2)
+        if not samples:
+            return False
+        for pt, u, v in samples:
+            props = BRepLProp_SLProps(BRepAdaptor_Surface(face), u, v, 1, 1e-7)
+            if not props.IsNormalDefined():
+                return False
+            normal = gp_Vec(props.Normal())
+            delta = min(abs(half) * 0.1, 1e-5)
+            for side in (-1, 1):
+                for offset, state in ((-delta, TopAbs_IN), (delta, TopAbs_OUT)):
+                    probe = pt.Translated(
+                        normal.Multiplied(side * (abs(half) + offset))
+                    )
+                    classifier.Perform(probe, min(1e-7, delta / 4))
+                    if classifier.State() != state:
+                        return False
+    return True
+
+
+def _thicken_lineage(kernel, base, lineage, builder):
+    """OCCT reports the offset edge rather than the wall joining the pair."""
+    result = builder.Shape()
+    history = _advance_lineage_builder(kernel, base, result, lineage, builder)
+    owners = EdgeFaceMap()
+    TopExp.MapShapesAndUniqueAncestors_s(result, TopAbs_EDGE, TopAbs_FACE, owners)
+    for face in _subshapes(base, "face"):
+        parents = lineage.get(kernel._reverse.FindIndex(face))
+        if not parents:
+            continue
+        for edge in _subshapes(face, "edge"):
+            if not owners.Contains(edge):
+                continue
+            images = [
+                e for e in builder.Generated(edge) if e.ShapeType() == TopAbs_EDGE
+            ]
+            for neighbor in owners.FindFromKey(edge):
+                if any(
+                    e.IsSame(image)
+                    for e in _subshapes(neighbor, "edge")
+                    for image in images
+                ):
+                    history.setdefault(kernel._reverse.Add(neighbor), set()).update(
+                        parents
+                    )
+    return history
 
 
 def _try_thicken_once(
-    base,
-    thickness: float,
-    symmetric: bool,
-    tol: float,
-    join_enum,
-    *,
-    check_self_inter: bool = True,
+    kernel, base, lineage, thickness, symmetric, tol, join_enum, *, fuse_halves=False
 ):
-    if not symmetric:
-        result = _thicken_one_sided(base, float(thickness), tol, join_enum)
-    else:
-        half = float(thickness) / 2.0
-        result = None
-        # Prefer shifting surface by -thickness/2 and thickening by +thickness for single-solid topology.
-        with suppress(KernelError, *_OCCT_ERRORS):
-            shifter = BRepOffsetAPI_MakeOffsetShape()
-            shifter.PerformByJoin(
-                base, -half, tol, BRepOffset_Skin, False, False, join_enum
-            )
-            if shifter.IsDone() and not shifter.Shape().IsNull():
-                candidate = _thicken_one_sided(
-                    shifter.Shape(), float(thickness), tol, join_enum
-                )
-                ok, _, _ = _is_valid_closed_solid(
-                    candidate, check_self_inter=check_self_inter
-                )
-                if ok:
-                    result = candidate
-
-        if result is None:
-            pos = _thicken_one_sided(base, half, tol, join_enum)
-            neg = _thicken_one_sided(base, -half, tol, join_enum)
-            fuse = BRepAlgoAPI_Fuse(pos, neg)
-            fuse.Build()
-            if not fuse.IsDone():
-                return None, "Symmetric thicken fuse failed"
-            result = fuse.Shape()
-
-    ok, _, reason = _is_valid_closed_solid(result, check_self_inter=check_self_inter)
-    if not ok:
-        return None, reason
-    return result, ""
+    half = thickness / 2
+    if fuse_halves:
+        halves = []
+        history = {}
+        for distance in (half, -half):
+            side = _thicken_one_sided(base, distance, tol, join_enum)
+            halves.append(side.Shape())
+            history.update(_thicken_lineage(kernel, base, lineage, side))
+        fuse = BRepAlgoAPI_Fuse(*halves)
+        if not fuse.IsDone():
+            raise ValueError("Symmetric thicken fuse failed")
+        result = fuse.Shape()
+        final = {}
+        for shape in halves:
+            for key, ids in _advance_lineage_builder(
+                kernel, shape, result, history, fuse
+            ).items():
+                final.setdefault(key, set()).update(ids)
+        return result, final
+    if symmetric:
+        shift = BRepOffsetAPI_MakeOffsetShape()
+        shift.PerformByJoin(base, -half, tol, BRepOffset_Skin, False, False, join_enum)
+        if not shift.IsDone() or shift.Shape().IsNull():
+            raise ValueError("Symmetric surface shift failed")
+        lineage = _advance_lineage_builder(kernel, base, shift.Shape(), lineage, shift)
+        base = shift.Shape()
+    builder = _thicken_one_sided(base, thickness, tol, join_enum)
+    result = builder.Shape()
+    return result, _thicken_lineage(kernel, base, lineage, builder)
 
 
 def thicken(
@@ -2084,7 +2274,9 @@ def thicken(
     tolerance: float = 1e-4,
     allow_fallback: bool = True,
 ) -> ShapeId:
-    join_enum = _resolve_offset_join(join, "thicken")
+    _resolve_offset_join(join, "thicken")
+    _validate_bool(allow_fallback, "allow_fallback", "thicken")
+    _validate_bool(symmetric, "symmetric", "thicken")
     tol = _validate_tolerance(tolerance, "thicken")
     if (
         isinstance(thickness, bool)
@@ -2103,142 +2295,72 @@ def thicken(
             "INVALID_INPUT", "thicken", f"Unknown shape or face handle {target}"
         )
 
-    def _finish(result_shape) -> ShapeId:
-        source_faces = tuple(
-            sorted(
-                kernel._register(kernel._faces, f) for f in _subshapes(base, "face")
-            )
-        )
-        history = (
-            {
-                kernel._register(kernel._faces, f): source_faces
-                for f in _subshapes(result_shape, "face")
-            }
-            if source_faces
-            else None
-        )
-        return kernel._store(result_shape, history)
-
-    primary_reason = ""
-    try:
-        result, primary_reason = _try_thicken_once(
-            base, float(thickness), symmetric, tol, join_enum, check_self_inter=True
-        )
-        if result is not None:
-            return _finish(result)
-    except KernelError as exc:
-        primary_reason = exc.message
-    except _OCCT_ERRORS as exc:
-        primary_reason = str(exc) or type(exc).__name__
-
-    if not allow_fallback:
-        raise KernelError("SHELL_FAILED", "thicken", primary_reason)
-
-    original_params = {
+    original = {
         "thickness": float(thickness),
-        "symmetric": bool(symmetric),
+        "symmetric": symmetric,
         "join": join,
         "tolerance": tol,
     }
-    attempted = ["primary"]
-
-    # Stage 1: Tolerance escalation (max(tol * 10, 1e-4), 1e-3) + tightening if tol > 1e-6.
-    cand_tols = []
-    for t in (max(tol * 10.0, 1e-4), 1e-3, 1e-6):
-        if t != tol and t not in cand_tols:
-            cand_tols.append(t)
-    for cand_tol in cand_tols:
-        kind = "tolerance_escalation" if cand_tol > tol else "tolerance_tightening"
-        strat = f"{kind}_{cand_tol:g}"
-        attempted.append(strat)
-        with suppress(KernelError, *_OCCT_ERRORS):
-            res, _ = _try_thicken_once(
-                base,
-                float(thickness),
-                symmetric,
-                cand_tol,
-                join_enum,
-                check_self_inter=True,
+    initial, originals = _init_face_lineage(kernel, base)
+    failures = {}
+    stages = [("primary", join, tol)]
+    if allow_fallback:
+        stages.extend(_offset_stages(join, tol, thicken=True))
+    for stage, mode, t in stages:
+        # Shifted construction first, then independently gated half offsets.
+        for fuse in (False, True) if symmetric and allow_fallback else (False,):
+            strategy = "symmetric_fuse" if fuse and stage == "primary" else stage
+            action = (
+                strategy
+                if not fuse or stage == "primary"
+                else stage + "+symmetric_fuse"
             )
-            if res is not None:
+            applied = {**original, "join": mode, "tolerance": t}
+            source, lin = base, initial
+            try:
+                if stage == "pre_heal_and_retry":
+                    source, _, lin, _ = _pre_heal_base_and_faces(kernel, base, [], t)
+                    if source is None:
+                        raise ValueError("Surface healing failed")
+                    applied["pre_healed"] = True
+                result, history = _try_thicken_once(
+                    kernel,
+                    source,
+                    lin,
+                    float(thickness),
+                    symmetric,
+                    t,
+                    _OFFSET_JOINS[mode],
+                    fuse_halves=fuse,
+                )
+                ok, _, reason = _is_valid_closed_solid(result, check_self_inter=True)
+                if not ok:
+                    raise ValueError(reason)
+                if symmetric:
+                    applied["construction"] = "symmetric_fuse" if fuse else "shifted"
+                    if not _symmetric_material(base, result, thickness / 2):
+                        raise ValueError("Symmetric thickness mismatch")
+                handle = _commit_with_lineage(kernel, result, history, originals)
+            except (KernelError, *_OCCT_ERRORS) as exc:
+                failures[action] = str(exc) or type(exc).__name__
+                continue
+            if strategy != "primary":
                 kernel._record_fallback(
                     FallbackRecord(
-                        op="thicken",
-                        strategy=strat,
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params={**original_params, "tolerance": cand_tol},
-                        geometry_changed=False,
+                        "thicken",
+                        strategy,
+                        failures["primary"],
+                        original,
+                        applied,
+                        mode != join,
                     )
                 )
-                return _finish(res)
-
-    # Stage 2: Pre-heal + retry at tolerance=max(tol, 1e-4).
-    heal_tol = max(tol, 1e-4)
-    attempted.append("pre_heal_and_retry")
-    with suppress(KernelError, *_OCCT_ERRORS):
-        healed_base, _ = _pre_heal_base_and_faces(base, (), tol=heal_tol)
-        if healed_base is not None:
-            res, _ = _try_thicken_once(
-                healed_base,
-                float(thickness),
-                symmetric,
-                heal_tol,
-                join_enum,
-                check_self_inter=True,
-            )
-            if res is not None:
-                kernel._record_fallback(
-                    FallbackRecord(
-                        op="thicken",
-                        strategy="pre_heal_and_retry",
-                        reason=primary_reason,
-                        original_params=original_params,
-                        applied_params={
-                            **original_params,
-                            "tolerance": heal_tol,
-                            "pre_healed": True,
-                        },
-                        geometry_changed=False,
-                    )
-                )
-                return _finish(res)
-
-    # Stage 3: Join-mode fallback ("arc" <-> "intersection"), geometry_changed=True.
-    alt_join: OffsetJoin = "intersection" if join == "arc" else "arc"
-    alt_tol = max(tol, 1e-4)
-    attempted.append(f"join_mode_{alt_join}")
-    with suppress(KernelError, *_OCCT_ERRORS):
-        res, _ = _try_thicken_once(
-            base,
-            float(thickness),
-            symmetric,
-            alt_tol,
-            _OFFSET_JOINS[alt_join],
-            check_self_inter=True,
-        )
-        if res is not None:
-            kernel._record_fallback(
-                FallbackRecord(
-                    op="thicken",
-                    strategy="join_mode_fallback",
-                    reason=primary_reason,
-                    original_params=original_params,
-                    applied_params={
-                        "thickness": float(thickness),
-                        "symmetric": bool(symmetric),
-                        "join": alt_join,
-                        "tolerance": alt_tol,
-                    },
-                    geometry_changed=True,
-                )
-            )
-            return _finish(res)
-
+            return handle
     raise KernelError(
         "SHELL_FAILED",
         "thicken",
-        f"Thickening failed after strategies {attempted}: {primary_reason}",
+        failures["primary"],
+        details={"attempted_strategies": list(failures), "failures": failures},
     )
 
 

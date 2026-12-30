@@ -38,6 +38,19 @@ def _row(spec, name):
     )
 
 
+def proven_tangent_contact(details):
+    kernel = details.get("kernel_details", {})
+    evidence = kernel.get("contact_evidence", {})
+    return (
+        details.get("operation") == "boolean"
+        and kernel.get("op") == "union"
+        and evidence.get("solid_count") == 2
+        and evidence.get("max_edge_face_uses") == 4
+        and evidence.get("non_manifold_edge_count") == 1
+        and evidence.get("max_vertex_shell_uses") == 2
+    )
+
+
 def _score_rejection(spec, result):
     message = result.error_message or ""
     cylinder = (
@@ -45,6 +58,11 @@ def _score_rejection(spec, result):
         and result.error_code == "INVALID_MANIFOLD"
         and "found 2" in message
         and ("4 face uses" in message or "shared edge" in message)
+    )
+    cylinder |= (
+        spec.case_id == "tangent_cylinders"
+        and result.error_code == "BOOLEAN_FAILED"
+        and proven_tangent_contact(result.details)
     )
     sphere = (
         spec.case_id == "tangent_sphere_box"
@@ -124,7 +142,12 @@ def _check_model(spec, name, result):
 
 
 def _evaluate(
-    spec: StressCaseSpec, name: str, *, probe=False, checkpoint=None
+    spec: StressCaseSpec,
+    name: str,
+    *,
+    probe=False,
+    checkpoint=None,
+    disable_recovery=False,
 ) -> StressCaseResult:
     result = _row(spec, name)
     kernel = None
@@ -132,6 +155,32 @@ def _evaluate(
     start = perf_counter()
     try:
         kernel = get_kernel(name)
+        if disable_recovery:
+
+            def primary_only(method, blend):
+                def call(*args, **kwargs):
+                    kwargs["allow_fallback"] = False
+                    if blend:
+                        kwargs["allow_radius_fallback"] = False
+                    return method(*args, **kwargs)
+
+                return call
+
+            for method in (
+                "boolean",
+                "fillet",
+                "chamfer",
+                "shell",
+                "offset_3d",
+                "thicken",
+            ):
+                setattr(
+                    kernel,
+                    method,
+                    primary_only(
+                        getattr(kernel, method), method in ("fillet", "chamfer")
+                    ),
+                )
         start = perf_counter()
         if probe:
             result.details["version"] = kernel.capabilities().version
@@ -207,7 +256,7 @@ def _evaluate(
     return result
 
 
-def _worker(case_id: str, kernel: str, path: str):
+def _worker(case_id: str, kernel: str, path: str, mode="default"):
     probe = case_id == "__probe__"
     spec = (
         STRESS_CASES[0]
@@ -215,13 +264,22 @@ def _worker(case_id: str, kernel: str, path: str):
         else next(c for c in STRESS_CASES if c.case_id == case_id)
     )
     result = _evaluate(
-        spec, kernel, probe=probe, checkpoint=Path(path).with_suffix(".primary")
+        spec,
+        kernel,
+        disable_recovery=mode == "disabled",
+        probe=probe,
+        checkpoint=Path(path).with_suffix(".primary"),
     )
     Path(path).write_text(result.model_dump_json(), encoding="utf-8")
 
 
 def _isolated(
-    spec: StressCaseSpec, name: str, timeout_s: float, *, probe=False
+    spec: StressCaseSpec,
+    name: str,
+    timeout_s: float,
+    *,
+    probe=False,
+    disable_recovery=False,
 ) -> StressCaseResult:
     # Native exporters write directly to stdout. Keep the result channel separate.
     start = perf_counter()
@@ -236,6 +294,7 @@ def _isolated(
                     "__probe__" if probe else spec.case_id,
                     name,
                     str(output),
+                    "disabled" if disable_recovery else "default",
                 ],
                 cwd=Path(__file__).resolve().parents[2],
                 stdout=subprocess.DEVNULL,
@@ -290,6 +349,8 @@ def run_stress_eval(
     case_ids: Sequence[str] | None = None,
     timeout_s: float = 30.0,
     output_json: Path | None = None,
+    *,
+    disable_recovery: bool = False,
 ) -> StressScorecard:
     if len(set(kernels)) != len(kernels):
         raise ValueError("Duplicate kernels")
@@ -341,7 +402,10 @@ def run_stress_eval(
                 rows.append(row)
         else:
             version = probe.details["version"]
-            rows = [_isolated(s, name, timeout_s) for s in specs]
+            rows = [
+                _isolated(s, name, timeout_s, disable_recovery=disable_recovery)
+                for s in specs
+            ]
         card.results.extend(rows)
         histogram = Counter(r.error_code for r in rows if r.error_code)
         negatives = _stats([r for r in rows if r.kind == "negative_control"])

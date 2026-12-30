@@ -53,10 +53,32 @@ def test_full_baseline(baseline, record_property):
         assert r.status in ("pass", "fail")
         assert not r.details.get("cleanup_errors")
         if r.kind == "negative_control":
-            assert r.passed and r.details["rejection"]["code"] == MANIFEST[r.case_id]
+            if (
+                r.case_id == "tangent_cylinders"
+                and r.details["rejection"]["code"] == "BOOLEAN_FAILED"
+            ):
+                from evals.stress.runner import proven_tangent_contact
+
+                assert r.passed and proven_tangent_contact(r.details)
+            else:
+                assert (
+                    r.passed and r.details["rejection"]["code"] == MANIFEST[r.case_id]
+                )
             continue
         if r.passed:
             assert r.valid_manifold
+        elif (
+            r.case_id in ("kissing_cross_bores", "sewn_casting")
+            and r.error_code == "BOOLEAN_FAILED"
+        ):
+            # The kernel now rejects these invalid cuts before downstream validation.
+            kernel = r.details["kernel_details"]
+            assert kernel["op"] == "cut"
+            evidence = kernel["contact_evidence"]
+            assert evidence["solid_count"] == 1
+            assert evidence["max_edge_face_uses"] == (
+                3 if r.case_id == "kissing_cross_bores" else 4
+            )
         else:
             assert (
                 r.error_code and r.error_code == MANIFEST[r.case_id] and r.error_message
@@ -162,7 +184,7 @@ def test_fallbacks_on_failure(monkeypatch):
     monkeypatch.setattr(kernel, "fallbacks", lambda: [event], raising=False)
     monkeypatch.setattr(runner, "get_kernel", lambda name: kernel)
     spec = SPECS["collapsing_offset"]
-    result = runner._evaluate(spec, "occt")
+    result = runner._evaluate(spec, "occt", disable_recovery=True)
     assert not result.passed and result.error_code == "SHELL_FAILED"
     assert result.fallbacks == [event] and result.fallback_count == 1
 
@@ -204,7 +226,7 @@ def test_cleanup(monkeypatch):
     monkeypatch.setattr(k, "fallbacks", broken, raising=False)
     monkeypatch.setattr(k, "close", broken)
     monkeypatch.setattr(runner, "get_kernel", lambda name: k)
-    r = runner._evaluate(SPECS["collapsing_offset"], "occt")
+    r = runner._evaluate(SPECS["collapsing_offset"], "occt", disable_recovery=True)
     assert r.error_code == "SHELL_FAILED"
     assert len(r.details["cleanup_errors"]) == 2
 
@@ -472,6 +494,6 @@ runner.get_kernel=lambda name:kernel
         return run([*cmd[:2], prefix + cmd[2], *cmd[3:]], **kwargs)
 
     monkeypatch.setattr(subprocess, "run", inject)
-    r = runner._isolated(SPECS["collapsing_offset"], "occt", 30)
+    r = runner._isolated(SPECS["collapsing_offset"], "occt", 30, disable_recovery=True)
     assert r.error_code == "SHELL_FAILED"
     assert "WORKER_EXIT" in r.details["cleanup_errors"][0]

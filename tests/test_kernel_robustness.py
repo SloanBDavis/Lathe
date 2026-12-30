@@ -495,10 +495,33 @@ def test_stress_corpus_target_pass_rate_and_fallback_logging():
     card = run_stress_eval(kernels=("occt",))
     (summary,) = card.summaries
     assert summary.total == 72
-    assert summary.pass_rate >= 0.90
+    assert summary.passed >= 66
     assert summary.negative_passed == summary.negative_total == 2
     assert summary.altered_geometry_passed == 0
-    assert summary.fallback_count > 0
+    # Independent operation witnesses, including sliver_heal which also
+    # passed on the pre-T030 kernel without the stricter blend predicate.
+    expected = {
+        "collapsing_offset": "shell_to_solid",
+        "eccentric_erosion": "shell_to_solid",
+        "sliver_heal": "limit_tolerance",
+        "collapsing_side": "limit_tolerance",
+        "paired_lip_chamfers": "sequential_contours",
+        "competing_roots": "sequential_contours",
+        "thin_concave_return": "tolerance_tightening_1e-06",
+        "pocket_against_wall": "tolerance_tightening_1e-06",
+        "split_stock": "pre_unify_same_domain",
+        "nozzle_seam": "pre_unify_same_domain",
+    }
+    disabled = run_stress_eval(
+        kernels=("occt",), case_ids=tuple(expected), disable_recovery=True
+    )
+    for row in disabled.results:
+        assert not row.passed and not row.fallbacks
+        assert row.error_code in ("FILLET_FAILED", "SHELL_FAILED")
+    assert {
+        r.case_id: r.fallbacks[0]["strategy"] for r in card.results if r.fallbacks
+    } == expected
+    assert summary.fallback_count == len(expected)
     assert summary.fallback_count == sum(r.fallback_count for r in card.results)
 
     for row in card.results:
@@ -511,3 +534,466 @@ def test_stress_corpus_target_pass_rate_and_fallback_logging():
             assert isinstance(fb["original_params"], dict)
             assert isinstance(fb["applied_params"], dict)
             assert isinstance(fb["geometry_changed"], bool)
+
+
+def test_shell_preserves_partial_roof(ctx, occt):
+    box = Part.box(10, 10, 10)
+    stock = box.union(box.translate(10, 0, 0), simplify=False)
+    left = stock.faces().top().filter(lambda f: f.centroid[0] < 10)
+    try:
+        result = stock.shell(left, 1)
+    except KernelError as err:
+        assert err.code == "SHELL_FAILED"
+        assert "pre_heal_and_retry" in err.details["attempted_strategies"]
+        assert not occt.fallbacks()
+    else:
+        assert result.classify_points([(5, 5, 9.5), (15, 5, 9.5)]) == ["out", "in"]
+
+
+def test_clean_boolean_defers_diagnostics(ctx, monkeypatch):
+    from cad.kernel import _occt_bop as bop
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("Recovery diagnostics on clean boolean")
+
+    monkeypatch.setattr(bop, "_analyze_boolean_inputs", unexpected)
+    monkeypatch.setattr(bop, "_inspect_manifold_contact", unexpected)
+    box = Part.box(10, 10, 10)
+    assert box.union(box.translate(5, 0, 0)).mass_properties().volume == pytest.approx(
+        1500
+    )
+
+
+def _force_boolean_stage(monkeypatch, stage):
+    from cad.kernel import _occt_bop as bop
+
+    run = bop._run_boolean_once
+    calls = []
+
+    def attempt(*args, **kwargs):
+        calls.append((kwargs["fuzzy_tol"], kwargs["glue_enum"], kwargs["simplify"]))
+        if (
+            stage == "fuzzy"
+            and kwargs["fuzzy_tol"] > 0
+            or stage == "glue"
+            and kwargs["glue_enum"] == bop.BOPAlgo_GlueShift
+            or stage == "heal"
+            and kwargs["simplify"]
+        ):
+            return run(*args, **kwargs)
+        raise RuntimeError("forced primary failure")
+
+    monkeypatch.setattr(bop, "_run_boolean_once", attempt)
+    return calls
+
+
+def test_boolean_gap_and_thin_wall(ctx, occt, monkeypatch):
+    a = Part.box(10, 10, 10)
+    b = a.translate(10.000005, 0, 0)
+    assert a.union(b).mass_properties().volume == pytest.approx(2000)
+    _force_boolean_stage(monkeypatch, "fuzzy")
+    with pytest.raises(KernelError, match="forced primary"):
+        a.union(b)
+    tool = Part.box(3, 12, 12).translate(1, -1, -1)
+    try:
+        cut = a.cut(tool, tool.translate(3.000005, 0, 0))
+    except KernelError as exc:
+        assert exc.code == "BOOLEAN_FAILED"
+    else:
+        assert cut.classify_points([(4.0000025, 5, 5), (2, 5, 5), (6, 5, 5)]) == [
+            "in",
+            "out",
+            "out",
+        ]
+    assert not occt.fallbacks()
+
+
+@pytest.mark.parametrize(
+    ("stage", "strategy"), [("glue", "glue_shift"), ("heal", "pre_heal_and_simplify")]
+)
+def test_forced_union_recovery(ctx, occt, monkeypatch, stage, strategy):
+    a = Part.box(10, 10, 10)
+    b = a.translate(10, 0, 0)
+    original = set(a.faces().ids() + b.faces().ids())
+    calls = _force_boolean_stage(monkeypatch, stage)
+    result = a.union(b)
+    assert result.mass_properties().volume == pytest.approx(2000)
+    assert result.classify_points([(5, 5, 5), (15, 5, 5)]) == ["in", "in"]
+    history = occt.last_face_history()
+    assert history and all(set(ids) <= original for ids in history.values())
+    (event,) = occt.fallbacks()
+    assert [c[0] for c in calls[:4]] == [0, 1e-5, 1e-4, 1e-3]
+    assert event.strategy == strategy and not event.geometry_changed
+    assert event.applied_params["glue"] == ("shift" if stage == "glue" else "off")
+    assert event.applied_params["simplify"] == (stage == "heal")
+
+
+def test_overlapping_tool_pair_prohibits_glue(ctx, occt, monkeypatch):
+    from cad.kernel import _occt_bop as bop
+
+    a = Part.box(10, 10, 10)
+    calls = _force_boolean_stage(monkeypatch, "glue")
+    with pytest.raises(KernelError):
+        a.union(a.translate(10, 0, 0), a.translate(15, 0, 0))
+    assert all(mode != bop.BOPAlgo_GlueShift for _, mode, _ in calls)
+    assert not occt.fallbacks()
+
+
+def test_failed_history_has_no_phantom_event(ctx, occt, monkeypatch):
+    a = Part.box(10, 10, 10)
+    _force_boolean_stage(monkeypatch, "fuzzy")
+    feature = occt._feature
+
+    def broken(*args, **kwargs):
+        monkeypatch.setattr(occt, "_feature", feature)
+        raise RuntimeError("history unavailable")
+
+    monkeypatch.setattr(occt, "_feature", broken)
+    result = a.union(a.translate(5, 0, 0))
+    assert result.mass_properties().volume == pytest.approx(1500)
+    (event,) = occt.fallbacks()
+    assert event.applied_params["fuzzy_tol"] == 1e-4
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("shift", [(10, 10, 10), (10, 10, 0)])
+def test_nonmanifold_contact_rejected(ctx, occt, shift, enabled):
+    a = Part.box(10, 10, 10)
+    with pytest.raises(KernelError) as err:
+        a.union(a.translate(*shift), allow_fallback=enabled)
+    assert err.value.code == "BOOLEAN_FAILED"
+    evidence = err.value.details["contact_evidence"]
+    assert evidence["max_vertex_shell_uses"] == 2
+    assert evidence["non_manifold_edge_count"] == int(shift[2] == 0)
+    assert not occt.fallbacks()
+
+
+def test_grazing_cut_sections_and_adaptive_volume(ctx, occt):
+    from evals.stress.cases import grazing_skew_cutter
+    from evals.stress.verification import adaptive
+
+    p = grazing_skew_cutter()
+    assert adaptive(p) == pytest.approx(15999.99999597, abs=2e-7, rel=0)
+    a = math.radians(27)
+
+    def point(u, depth):
+        return (20 + u * math.cos(a), 20 + u * math.sin(a), 10 - depth)
+
+    assert p.classify_points(
+        [point(12, 5e-6), point(-12, 12.5e-6), point(-12, 11.5e-6)], tol=1e-7
+    ) == ["in", "in", "out"]
+    assert not occt.fallbacks()
+
+
+def test_stock_strips_before_and_after_step(ctx, occt):
+    from evals.stress.verification import step_copy
+
+    box = Part.box(20, 20, 5)
+    source = box.union(box.translate(19.999999, 0, 0), simplify=False)
+    imported = step_copy(source, "stock")
+    for stock in [source, imported]:
+        spans = [f.bbox.size[0] for f in stock.faces()]
+        assert sum(abs(x - 1e-6) < 1e-8 for x in spans) == 4
+        assert any(abs(e.bbox.size[0] - 1e-6) < 1e-8 for e in stock.edges())
+    original = set(imported.faces().ids())
+    result = imported.fillet(imported.edges().top(), 1.5)
+    assert sum(abs((f.radius or 0) - 1.5) < 1e-8 for f in result.faces()) >= 4
+    history = occt.last_face_history()
+    assert history and all(set(ids) <= original for ids in history.values())
+    (event,) = occt.fallbacks()
+    assert (
+        event.strategy == "pre_unify_same_domain"
+        and event.applied_params["radius"] == 1.5
+    )
+
+
+@pytest.mark.parametrize("name", ["fillet", "chamfer"])
+def test_strict_reduction_switches(ctx, occt, name):
+    p = Part.box(10, 10, 10)
+    edges = p.edges()
+    for option in ["allow_fallback", "allow_radius_fallback"]:
+        for bad in ["False", 1, 0, None]:
+            with pytest.raises(TypeError):
+                getattr(p, name)(edges, 6, **{option: bad})
+            with pytest.raises(KernelError) as err:
+                getattr(occt, name)(p.shape_id, edges.ids(), 6, **{option: bad})
+            assert err.value.code == "INVALID_INPUT"
+    for flags in [{}, {"allow_radius_fallback": False}]:
+        with pytest.raises(KernelError):
+            getattr(occt, name)(p.shape_id, edges.ids(), 6, **flags)
+    with pytest.raises(KernelError):
+        getattr(p, name)(edges, 30, allow_radius_fallback=True)
+    assert not occt.fallbacks()
+    reduced = getattr(occt, name)(
+        p.shape_id, edges.ids(), 6, allow_fallback=False, allow_radius_fallback=True
+    )
+    assert occt.validate(reduced).valid
+    (event,) = occt.fallbacks()
+    assert event.geometry_changed and event.strategy == "radius_reduction"
+
+
+@pytest.mark.parametrize("second", [None, 8.0])
+def test_chamfer_exact_replay(ctx, occt, second):
+    box = Part.box(20, 10, 4)
+    edges = box.edges().top()
+    ref = box.faces().top().single() if second else None
+    with pytest.raises(KernelError) as exc:
+        box.chamfer(
+            edges, 4.031395275590551, second, ref_face=ref, allow_fallback=False
+        )
+    details = exc.value.details
+    assert details["reason"] and details["requested_d2"] == second
+    d1, d2 = details["max_feasible_distance"], details["max_feasible_d2"]
+    if second:
+        assert d2 / d1 == pytest.approx(second / 4.031395275590551)
+    result = box.chamfer(edges, d1, d2, ref_face=ref, allow_fallback=False)
+    assert result.validate().valid and not occt.fallbacks()
+
+
+@pytest.mark.parametrize(
+    ("name", "factory"),
+    [("fillet", "BRepFilletAPI_MakeFillet"), ("chamfer", "BRepFilletAPI_MakeChamfer")],
+)
+def test_native_add_and_probe_exceptions(ctx, occt, monkeypatch, name, factory):
+    from cad.kernel import _occt_features as features
+
+    real = getattr(features, factory)
+    attempts = []
+
+    class Broken:
+        def SetFilletShape(self, *args):
+            pass
+
+        def Add(self, *args):
+            raise RuntimeError("primary Add failure")
+
+    def make(base):
+        attempts.append(base)
+        if len(attempts) == 1:
+            return Broken()
+        if len(attempts) == 3:
+            raise RuntimeError("later probe failure")
+        return real(base)
+
+    monkeypatch.setattr(features, factory, make)
+    box = Part.box(10, 10, 10)
+    edges = box.edges().top()
+    with pytest.raises(KernelError) as exc:
+        getattr(box, name)(edges, 2, allow_fallback=False)
+    assert len(attempts) == 8
+    assert exc.value.details["reason"] == "primary Add failure"
+    assert set(exc.value.entity_ids) == set(edges.ids())
+    assert exc.value.details["max_feasible_radius"] > 0 and not occt.fallbacks()
+
+
+@pytest.mark.parametrize("swap", [False, True])
+def test_symmetric_fuse_is_explicit(ctx, occt, monkeypatch, swap):
+    from cad.dsl.surfaces import Surface
+    from cad.kernel import _occt_features as features
+
+    face = Part.box(10, 10, 10).faces().top().single()
+    sheet = Surface(face.id)
+    calls = []
+    native = features._thicken_one_sided
+
+    def attempt(shape, d, t, join):
+        calls.append(d)
+        if d == 2 or (swap and join == features.GeomAbs_Arc):
+            raise KernelError("SHELL_FAILED", "thicken", "shifted failed")
+        return native(shape, d, t, join)
+
+    monkeypatch.setattr(features, "_thicken_one_sided", attempt)
+    with pytest.raises(KernelError, match="shifted failed"):
+        sheet.thicken(2, symmetric=True, allow_fallback=False)
+    assert calls == [2] and not occt.fallbacks()
+    solid = sheet.thicken(2, symmetric=True)
+    assert solid.mass_properties().volume == pytest.approx(200)
+    assert solid.classify_points([(5, 5, z) for z in (8.9, 9.1, 10.9, 11.1)]) == [
+        "out",
+        "in",
+        "in",
+        "out",
+    ]
+    (event,) = occt.fallbacks()
+    assert event.geometry_changed is swap
+    assert "shifted failed" in event.reason
+    assert event.applied_params["construction"] == "symmetric_fuse"
+    assert event.applied_params["join"] == ("intersection" if swap else "arc")
+    assert calls[-2:] == [1, -1]
+    history = occt.last_face_history()
+    assert set(history) == set(solid.faces().ids())
+    assert all(ids == (face.id,) for ids in history.values())
+
+
+@pytest.mark.parametrize("stage", ["pre_heal_and_retry", "join_mode_fallback"])
+def test_forced_shell_stages(ctx, occt, monkeypatch, stage):
+    from cad.kernel import _occt_features as features
+
+    box = Part.box(10, 10, 10)
+    original = set(box.faces().ids())
+    native = features._try_shell_once
+    calls = []
+
+    def attempt(shape, remove, wall, tol, mode, **kwargs):
+        calls.append(tol)
+        healed = not shape.IsSame(occt._shapes[box.shape_id])
+        if (
+            stage == "pre_heal_and_retry" and healed
+        ) or mode == features.GeomAbs_Intersection:
+            return native(shape, remove, wall, tol, mode, **kwargs)
+        raise RuntimeError("forced offset failure")
+
+    monkeypatch.setattr(features, "_try_shell_once", attempt)
+    solid = box.shell(box.faces().top(), 1)
+    assert calls[:5] == [1e-5, 1e-6, 1e-7, 1e-4, 1e-3]
+    assert solid.mass_properties().volume == pytest.approx(424)
+    assert solid.classify_points([(5, 5, 9.5), (5, 5, 0.5), (0.5, 5, 5)]) == [
+        "out",
+        "in",
+        "in",
+    ]
+    history = occt.last_face_history()
+    assert history and all(set(ids) <= original for ids in history.values())
+    (event,) = occt.fallbacks()
+    assert event.strategy == stage and event.geometry_changed == (
+        stage == "join_mode_fallback"
+    )
+    assert event.applied_params["thickness"] == 1
+
+
+def test_missing_history_planar_overlap(ctx, occt):
+    from cad.kernel import _occt_bop as bop
+
+    def top(p):
+        return occt._faces[p.faces().top().single().id]
+
+    a = Part.box(10, 10, 10)
+    left, right = top(a), top(a.translate(10, 0, 0))
+    full = top(Part.box(20, 10, 10))
+    inputs = [(1, left), (2, right), (3, top(a.translate(0, 0, 5e-6)))]
+    assert bop._match_face_geometrically(left, inputs, 1e-4) == (1,)
+    assert bop._match_face_geometrically(full, inputs, 1e-4) == (1, 2)
+    assert bop._match_face_geometrically(left, inputs + [(4, left)], 1e-4) == ()
+    assert bop._match_face_geometrically(left, inputs[1:], 1e-4) == ()
+
+
+def test_selection_coverage(ctx, occt):
+    from cad.kernel import _occt_features as features
+
+    a = Part.box(10, 10, 10)
+    b = a.translate(10, 0, 0)
+    base = occt._shapes[a.shape_id]
+    assert not features._match_edges_on_shape(
+        base, [occt._edges[p.edges().first().id] for p in (a, b)]
+    )
+    stock = a.union(b, simplify=False)
+    selected = (
+        stock.edges().top().filter(lambda e: e.centroid[0] < 10 and e.centroid[1] == 0)
+    )
+    edge = occt._edges[selected.single().id]
+    _, mapped, *_ = features._unify_and_remap_edges(
+        occt, occt._shapes[stock.shape_id], [edge]
+    )
+    assert not mapped or sum(
+        features._props(e, "edge").Mass() for e in mapped
+    ) == pytest.approx(10)
+
+
+@pytest.mark.parametrize("paired", [True, False])
+def test_chamfer_history_through_recovery(ctx, occt, paired):
+    if paired:
+        p = Part.box(20, 10, 10).cut(Part.box(18, 8, 12).translate(1, 1, -1))
+    else:
+        p = Part.box(20, 10, 4)
+    original = set(p.faces().ids())
+    result = p.chamfer(p.edges().top(), 0.499999 if paired else 3.9999)
+    history = occt.last_face_history()
+    assert history and set(history) == set(result.faces().ids())
+    assert all(ids and set(ids) <= original for ids in history.values())
+    (event,) = occt.fallbacks()
+    assert event.strategy == ("sequential_contours" if paired else "limit_tolerance")
+
+
+def test_error_report_keeps_committed_recovery(tmp_path):
+    path = tmp_path / "failed.py"
+    path.write_text("""from cad.dsl import Part
+
+def build():
+    p=Part.box(10,10,10)
+    p.fillet(p.edges(),6,allow_radius_fallback=True)
+    return p.intersect(p.translate(20,0,0))
+""")
+    report = build_model(path, BuildOptions(render_views=False, use_cache=False))
+    assert not report.ok and len(report.fallbacks) == 1
+    for args in [[], ["--json"]]:
+        proc = subprocess.run(
+            _cad_command("build", str(path), "--no-render", "--no-cache", *args),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        assert proc.returncode != 0
+        if args:
+            assert json.loads(proc.stdout)["fallbacks"] == [
+                report.fallbacks[0].model_dump()
+            ]
+        else:
+            assert "Fallbacks (1):" in proc.stdout and "GEOMETRY CHANGED" in proc.stdout
+
+
+def test_tangent_through_bore_single_shell(ctx, occt):
+    tool = Part.cylinder(2, 12).translate(2, 5, -1)
+    with pytest.raises(KernelError) as err:
+        Part.box(10, 10, 10).cut(tool)
+    evidence = err.value.details["contact_evidence"]
+    assert evidence["solid_count"] == 1 and evidence["max_edge_face_uses"] == 4
+    assert not occt.fallbacks()
+
+
+def test_asymmetric_reduction_keeps_reference_side(ctx, occt):
+    box = Part.box(20, 10, 4)
+    result = box.chamfer(
+        box.edges().top(),
+        4,
+        8,
+        ref_face=box.faces().top().single(),
+        allow_fallback=False,
+        allow_radius_fallback=True,
+    )
+    (event,) = occt.fallbacks()
+    d1 = event.applied_params["d1"]
+    d2 = event.applied_params["d2"]
+    assert event.geometry_changed and d2 == 2 * d1
+    assert event.original_params == {"d1": 4, "d2": 8}
+    # At a quarter of d2 down from the top, the bevel crosses 3/4 of d1.
+    assert result.classify_points([(10, d1 * y, 4 - d2 / 4) for y in (0.7, 0.8)]) == [
+        "out",
+        "in",
+    ]
+
+
+def test_forced_offset_join_and_history(ctx, occt, monkeypatch):
+    from cad.kernel import _occt_features as features
+
+    box = Part.box(10, 10, 10)
+    original = set(box.faces().ids())
+    native = features._try_offset_3d_once
+
+    def attempt(shape, value, tol, mode, **kwargs):
+        if mode == features.GeomAbs_Arc:
+            raise RuntimeError("first join failed")
+        return native(shape, value, tol, mode, **kwargs)
+
+    monkeypatch.setattr(features, "_try_offset_3d_once", attempt)
+    with pytest.raises(KernelError, match="first join failed"):
+        box.offset_3d(1, allow_fallback=False)
+    result = box.offset_3d(1)
+    assert result.mass_properties().volume == pytest.approx(12**3)
+    assert result.classify_points([(-0.9, -0.9, -0.9), (-1.1, 5, 5)]) == ["in", "out"]
+    history = occt.last_face_history()
+    assert history and all(set(ids) <= original for ids in history.values())
+    (event,) = occt.fallbacks()
+    assert event.strategy == "join_mode_fallback" and event.geometry_changed
+    assert event.original_params["join"] == "arc"
+    assert event.applied_params["join"] == "intersection"

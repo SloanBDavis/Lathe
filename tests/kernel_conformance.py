@@ -197,9 +197,16 @@ def _check_pairs_and_booleans(k: Kernel, box: ShapeId) -> None:
 
     # Edge-touching and vertex-touching unions are non-manifold even with allow_multi_solid.
     for dx, dy, dz in [(10, 8, 0), (10, 8, 6)]:
-        touch_union = k.boolean(
-            "union", box, [k.transform(box, mat4_translate(dx, dy, dz))]
-        )
+        try:
+            touch_union = k.boolean(
+                "union", box, [k.transform(box, mat4_translate(dx, dy, dz))]
+            )
+        except KernelError as err:
+            assert err.code == "BOOLEAN_FAILED" and err.op == "boolean"
+            evidence = err.details["contact_evidence"]
+            assert evidence["solid_count"] == evidence["max_vertex_shell_uses"] == 2
+            assert evidence["max_edge_face_uses"] == (0 if dz else 4)
+            continue
         assert k.validate(touch_union).is_closed_manifold is False
         assert (
             k.validate(touch_union, allow_multi_solid=True).is_closed_manifold is False
