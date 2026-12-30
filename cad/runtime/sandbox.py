@@ -113,6 +113,7 @@ def _run_worker_once(
     env: dict[str, str],
 ) -> tuple[int | None, bool]:
     """Run one isolated worker process and guarantee group cleanup, pipe close, and reap."""
+    deadline = time.monotonic() + timeout_s
     payload = json.dumps(config).encode()
     proc = subprocess.Popen(
         [sys.executable, "-m", "cad.runtime._worker", str(result_path)],
@@ -126,13 +127,13 @@ def _run_worker_once(
     timed_out = False
     try:
         try:
-            proc.communicate(input=payload, timeout=timeout_s)
+            try:
+                proc.communicate(input=payload, timeout=max(0, deadline - time.monotonic()))
+            except BrokenPipeError:
+                proc.wait(timeout=max(0, deadline - time.monotonic()))
         except subprocess.TimeoutExpired:
             timed_out = True
             _kill_proc_group(proc)
-        except BrokenPipeError:
-            # Worker exited early before reading stdin; reap and report return code.
-            proc.wait(timeout=timeout_s)
         return proc.returncode, timed_out
     finally:
         if proc.stdin is not None:
@@ -166,12 +167,17 @@ def _invoke(
     )
     force_sw = os.environ.get("CAD_FORCE_SOFTWARE_RENDER") == "1"
 
+    deadline = time.monotonic() + options.timeout_s
     for attempt in range(2):
         env = _worker_env(force_software_render=force_sw)
         with TemporaryDirectory(dir=args.get("directory")) as tmp:
             result = Path(tmp) / "result.json"
-            returncode, timed_out = _run_worker_once(
-                config, result, options.timeout_s, env
+            marker = Path(tmp) / "drawing"
+            config["draw_marker"] = str(marker)
+            remaining = deadline - time.monotonic()
+            returncode, timed_out = (
+                _run_worker_once(config, result, remaining, env)
+                if remaining > 0 else (None, True)
             )
             if timed_out:
                 report.errors.append(
@@ -188,7 +194,7 @@ def _invoke(
             # Parent-side recovery: if a render-capable worker crashes/aborts
             # (e.g. stale positive VTK probe cache on a changed display), invalidate
             # the probe cache and retry once with software rendering.
-            if attempt == 0 and render_capable and not force_sw:
+            if attempt == 0 and render_capable and not force_sw and marker.is_file():
                 from .renderer import _invalidate_vtk_probe_cache
 
                 _invalidate_vtk_probe_cache()

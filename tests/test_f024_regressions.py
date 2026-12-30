@@ -819,15 +819,15 @@ def test_m2_bounded_memory_broad_phase_and_tiled_face_filter():
 
     tracemalloc.start()
     try:
-        pairs = OcctKernel._candidate_body_pairs(mins, maxs, 0.5)
+        pairs = list(OcctKernel._candidate_body_pairs(mins, maxs, 0.5))
         _, peak_body = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
 
     # Must stay strictly bounded (quadratic 3000x3000x3 float64 would be 216 MB).
     assert peak_body < 30 * 1024 * 1024
-    # Canonical sorted order with no duplicates.
-    assert pairs == sorted(set(pairs))
+    # Canonical indices with no duplicates.
+    assert len(pairs) == len(set(pairs))
     assert all(i < j for i, j in pairs)
 
     # Tiled face filter on 3000 x 3000 boxes must stay well under 30 MB.
@@ -1092,20 +1092,34 @@ def test_m4_vtk_lifecycle_failures_and_parent_abort_recovery(tmp_path: Path, mon
     _assert_all_six_tiles_non_blank(sw_png)
     monkeypatch.delenv("CAD_FORCE_SOFTWARE_RENDER", raising=False)
 
-    # 4. Parent-side recovery when a render-capable worker aborts (SIGABRT) on first attempt.
+    # An abort before drawing must not replay model side effects.
     abort_model = tmp_path / "abort_once.py"
-    abort_model.write_text(
-        """
+    abort_model.write_text("""
+import os, signal
+from pathlib import Path
+
+def build():
+    with Path("calls").open("a") as out:
+        out.write("x")
+    os.kill(os.getpid(), signal.SIGABRT)
+""")
+    failed = build_model(
+        abort_model, BuildOptions(kernel="manifold", use_cache=False, render_views=True)
+    )
+    assert [e.code for e in failed.errors] == ["WORKER_FAILED"]
+    assert (tmp_path / "calls").read_text() == "x"
+
+    # Simulate an abort inside the draw function on the first attempt only.
+    abort_model.write_text("""
 import os, signal
 from cad.dsl import Part
+from cad.runtime import renderer
 
 def build():
     if os.environ.get("CAD_FORCE_SOFTWARE_RENDER") != "1":
-        os.kill(os.getpid(), signal.SIGABRT)
+        renderer.render_contact_sheet = lambda *a, **kw: os.kill(os.getpid(), signal.SIGABRT)
     return Part.box(10, 8, 6)
-""",
-        encoding="utf-8",
-    )
+""")
     recovered = build_model(
         abort_model,
         BuildOptions(
@@ -1118,3 +1132,134 @@ def build():
     assert recovered.ok, recovered.errors
     assert "contact_sheet" in recovered.artifacts
     _assert_all_six_tiles_non_blank(Path(recovered.artifacts["contact_sheet"]))
+
+
+def test_hollow_overlap_independent_of_shell_and_argument_order():
+    from OCP.BRep import BRep_Builder
+    from OCP.TopoDS import TopoDS_Solid
+
+    kernel = OcctKernel()
+    try:
+        with build_context(kernel):
+            def hollow(inner, outer, cavity_first):
+                shell = Part.sphere(outer).cut(Part.sphere(inner))
+                shells = _subshapes(kernel._shapes[shell.shape_id], "shell")
+                assert len(shells) == 2
+                builder = BRep_Builder()
+                raw = TopoDS_Solid()
+                builder.MakeSolid(raw)
+                for item in sorted(shells, key=lambda sh: abs(_props(sh, "solid").Mass()),
+                                   reverse=not cavity_first):
+                    builder.Add(raw, item)
+                sid = kernel._store(raw)
+                assert kernel.validate(sid).valid
+                return sid
+
+            b = hollow(6, 10, False)
+            for first in (False, True):
+                a = hollow(4, 8, first)
+                for x, y in ((a, b), (b, a)):
+                    for tol in (0, 0.1, 2.5):
+                        hit, = kernel.interference({"x": x, "y": y}, tol)
+                        assert hit.min_distance == pytest.approx(0)
+                        assert hit.overlap_volume == pytest.approx(4 * math.pi * (8**3 - 6**3) / 3)
+    finally:
+        kernel.close()
+
+
+def test_placed_mesh_noncommuting_locations():
+    from cad.dsl import Assembly
+    from cad.runtime._worker import _meshes
+
+    assert ARTIFACT_CACHE_VERSION >= 3
+    kernel = OcctKernel()
+    try:
+        with build_context(kernel):
+            proto = Part.box(1, 2, 3).translate(10, 0, 0)
+            asm = Assembly().add("rotated", proto, mat4_rotate_axis((0, 0, 1), math.pi / 2))
+            placed = asm.nodes["rotated"].placed
+            config = {"linear": 0.05, "angular": 0.25}
+            actual = _meshes(kernel, {"rotated": placed}, config, assembly=asm)[0][1]
+            expected = kernel.tessellate(placed.shape_id)
+            for field in ("positions", "normals", "edge_positions"):
+                np.testing.assert_allclose(getattr(actual, field), getattr(expected, field), atol=1e-6)
+            for field in ("edge_seg_ranges", "face_tri_ranges", "indices"):
+                np.testing.assert_array_equal(getattr(actual, field), getattr(expected, field))
+    finally:
+        kernel.close()
+
+
+def test_dense_candidates_rejected_in_bounded_memory(monkeypatch):
+    kernel = OcctKernel()
+    try:
+        with build_context(kernel):
+            sid = Part.box(1, 1, 1).shape_id
+            count = 0
+
+            def reject(*args):
+                nonlocal count
+                count += 1
+
+            monkeypatch.setattr(kernel, "_pair_distance_under_tol", reject)
+            n = 650
+            parts = {str(i): sid for i in range(n)}
+            tracemalloc.start()
+            try:
+                assert kernel.interference(parts) == []
+                assert count == n * (n - 1) // 2
+                assert tracemalloc.get_traced_memory()[1] < 4 * 1024**2
+            finally:
+                tracemalloc.stop()
+    finally:
+        kernel.close()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX ownership and permissions")
+def test_probe_untrusted_cache_memory_only(tmp_path, monkeypatch):
+    root = tmp_path / "cache"
+    root.write_text("unavailable")
+    monkeypatch.setenv("XDG_CACHE_HOME", str(root))
+    monkeypatch.delenv("CAD_FORCE_SOFTWARE_RENDER", raising=False)
+    monkeypatch.setattr(renderer, "_VTK_PROBE_CACHE", {})
+    target = tmp_path / "other"
+    target.mkdir(mode=0o755)
+    mode = target.stat().st_mode
+    monkeypatch.setattr(renderer.tempfile, "gettempdir", lambda: str(tmp_path))
+    (tmp_path / f"lathe-vtk-cache-{os.getuid()}").symlink_to(target)
+    assert renderer._vtk_probe_cache_dir() is None
+    root.unlink()
+    root.mkdir()
+    directory = root / "lathe"
+    directory.symlink_to(target)
+    assert renderer._vtk_probe_cache_dir() is None
+    with mock.patch.object(renderer.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as run:
+        assert renderer._vtk_available()
+        assert renderer._vtk_available()
+        assert run.call_count == 1
+    assert target.stat().st_mode == mode and not list(target.iterdir())
+    directory.unlink()
+    directory.mkdir(mode=0o700)
+    with mock.patch.object(os, "getuid", return_value=os.getuid() + 1):
+        assert renderer._vtk_probe_cache_dir() is None
+
+
+def test_draw_retry_uses_remaining_deadline(tmp_path, monkeypatch):
+    from cad.runtime import sandbox
+
+    model = tmp_path / "model.py"
+    model.write_text("pass")
+    monkeypatch.delenv("CAD_FORCE_SOFTWARE_RENDER", raising=False)
+    budgets = []
+    now = [100.0]
+    def crash(config, result, timeout, env):
+        budgets.append(timeout)
+        Path(config["draw_marker"]).touch()
+        now[0] += 7
+        return -6, False
+
+    monkeypatch.setattr(sandbox, "_run_worker_once", crash)
+    monkeypatch.setattr(sandbox.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(renderer, "_invalidate_vtk_probe_cache", lambda: None)
+    report = build_model(model, BuildOptions(use_cache=False, timeout_s=10))
+    assert not report.ok
+    assert budgets == [10, 3]

@@ -371,6 +371,7 @@ def _meshes(kernel, parts, config, *, assembly: Assembly | None = None, entity_c
         assembly is not None and kernel.capabilities().name == "occt"
     )
     rigid_matrix_fn = getattr(kernel, "_rigid_placement_matrix", None)
+    proto_meshes = dict(getattr(kernel, "_prototype_meshes", {})) if use_prototypes else {}
     premesh = getattr(kernel, "_premesh_batch", None)
     if premesh is not None:
         batch = []
@@ -383,9 +384,7 @@ def _meshes(kernel, parts, config, *, assembly: Assembly | None = None, entity_c
                     )
                     continue
             batch.append((part.shape_id, _effective_mesh_options(part, config)))
-        premesh(batch)
-
-    proto_meshes: dict[tuple[int, MeshOptions], Tessellation] = {}
+        premesh([item for item in batch if item not in proto_meshes])
     for name, part in parts.items():
         mesh = None
         if use_prototypes and name in assembly.nodes and rigid_matrix_fn is not None:
@@ -461,6 +460,19 @@ def _export_obj(meshes, output_path: Path) -> None:
     scene.export(str(output_path), file_type="obj")
 
 
+def _draw(config, renderer, *args, **kwargs):
+    # A native abort leaves the marker in the private IPC directory. Python
+    # exceptions and failures before/after the draw must never replay a build.
+    if "draw_marker" not in config:  # Direct calls have no supervising process.
+        return renderer(*args, **kwargs)
+    marker = Path(config["draw_marker"])
+    marker.touch(exist_ok=False)
+    try:
+        renderer(*args, **kwargs)
+    finally:
+        marker.unlink(missing_ok=True)
+
+
 def _artifacts(
     ctx,
     parts,
@@ -506,7 +518,9 @@ def _artifacts(
         with ThreadPoolExecutor(max_workers=1) as pool:
             writer_fut = pool.submit(_write_files)
             try:
-                render_contact_sheet(
+                _draw(
+                    config,
+                    render_contact_sheet,
                     meshes,
                     directory / sheet,
                     title=Path(report.model_path).name,
@@ -711,7 +725,9 @@ def _execute(ctx, config, report):
         meshes = _meshes(kernel, parts, config, assembly=assembly_model)
         report.stage_reached = 3
         sheet = "views/contact_sheet.png"
-        render_contact_sheet(
+        _draw(
+            config,
+            render_contact_sheet,
             meshes,
             directory / sheet,
             title=Path(report.model_path).name,
@@ -842,7 +858,9 @@ def _execute(ctx, config, report):
 
         selection = {n: parts[n] for n in args["bodies"]} if args["bodies"] else parts
         _prime_entities(kernel, parts if args["highlights"] else selection)
-        render_custom_view(
+        _draw(
+            config,
+            render_custom_view,
             _meshes(kernel, selection, config, assembly=assembly_model),
             Path(args["output"]),
             CameraSpec.model_validate(args["camera"]),
@@ -959,9 +977,22 @@ def main():
     value = None
     try:
         _limit_memory(config["memory_limit_mb"])
-        kernel = get_kernel(report.kernel)
+        if config["render"] and config["action"] == "build" and not config["sweep"]:
+            # Launch the isolated OpenGL probe during native kernel startup.
+            # Join before running any model code or forking prototype jobs.
+            from .renderer import _vtk_available
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                pool.submit(_vtk_available)
+                kernel = get_kernel(report.kernel)
+        else:
+            kernel = get_kernel(report.kernel)
         try:
             with build_context(kernel, model_file=report.model_path) as ctx:
+                if hasattr(kernel, "_parallel_jobs"):
+                    kernel._parallel_jobs = True
+                if config["action"] == "build":
+                    ctx.prototype_options = MeshOptions(config["linear"], config["angular"])
                 value = _execute(ctx, config, report)
         finally:
             if hasattr(kernel, "fallbacks"):

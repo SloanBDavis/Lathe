@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from functools import wraps
 from typing import Literal
 
@@ -62,6 +62,7 @@ from OCP.TopLoc import TopLoc_Location
 from OCP.TopoDS import TopoDS, TopoDS_Compound
 
 from . import _occt_bop, _occt_features, _occt_interop
+from ._occt_parallel import Prototype, map_jobs
 from .protocol import (
     BBox,
     CoonsStyle,
@@ -1037,6 +1038,7 @@ def _curve_edge(curve, frame):
 
 class OcctKernel:
     def __init__(self):
+        self._parallel_jobs = False
         self._next_id = 1
         self._shapes = {}
         self._faces = {}
@@ -1074,6 +1076,7 @@ class OcctKernel:
         self._local_face_bboxes_cache: dict[
             int, tuple[list, np.ndarray, np.ndarray] | None
         ] = {}
+        self._prototype_meshes: dict[tuple[ShapeId, MeshOptions], Tessellation] = {}
         self._shape_face_ids: dict[ShapeId, list[int]] = {}
         self._fallbacks: list[FallbackRecord] = []
 
@@ -1103,6 +1106,7 @@ class OcctKernel:
             self._proto_mass_cache,
             self._proto_vol_cache,
             self._local_face_bboxes_cache,
+            self._prototype_meshes,
             self._shape_face_ids,
         ):
             arena.clear()
@@ -1177,7 +1181,7 @@ class OcctKernel:
             or proto.Orientation() != placed.Orientation()
         ):
             return None
-        rel = proto.Location().Inverted().Multiplied(placed.Location())
+        rel = placed.Location().Multiplied(proto.Location().Inverted())
         if rel.IsIdentity():
             return (
                 1.0, 0.0, 0.0, 0.0,
@@ -1206,6 +1210,62 @@ class OcctKernel:
             0.0,
             1.0,
         )
+
+    def _prototype_jobs(self, job, count):
+        return map_jobs(job, range(count), enabled=self._parallel_jobs and count > 1)
+
+    def _pack_prototype(self, shape, allow_multi, options):
+        from io import BytesIO
+
+        from OCP.BinTools import BinTools
+
+        data = BytesIO()
+        BinTools.Write_s(self._shapes[shape], data)
+        snapshot = Prototype(data.getvalue(), allow_multi, options)
+        if options is None:
+            return snapshot
+
+        # Validate and mesh the same binary representation the assembly will
+        # receive. Never substitute a check on the pre-transfer shape.
+        raw = snapshot.read()
+        sid = self._store(raw)
+        snapshot.check = self.validate(sid, allow_multi_solid=allow_multi)
+        key = self._tshape_index(raw), raw.Orientation()
+        snapshot.volume = self._proto_vol_cache.get(key)
+        if snapshot.check.valid:
+            for kind in ("face", "edge"):
+                snapshot.properties[kind] = [
+                    self._proto_entity_props(item, kind) for item in self._items(sid, kind)
+                ]
+            snapshot.mesh = self._tessellate_geometry(sid, options=options, double_coords=True)
+        return snapshot
+
+    def _restore_prototype(self, snapshot):
+        raw = snapshot.read()
+        sid = self._store(raw)
+        # BinTools preserves subshape order. Rebind every cached value to
+        # this arena's handles, never to the producing process's integer IDs.
+        for kind, props in snapshot.properties.items():
+            for item, values in zip(self._items(sid, kind), props, strict=True):
+                self._proto_entity_cache[
+                    kind, self._tshape_index(item), item.Orientation()
+                ] = values
+        loc = raw.Location()
+        if snapshot.check is not None and (
+            loc.IsIdentity() or _is_unit_proper_rigid(loc.Transformation())
+        ):
+            key = self._tshape_index(raw), raw.Orientation()
+            self._validate_cache[(*key, snapshot.allow_multi)] = snapshot.check
+            if snapshot.check.valid:
+                self._self_inter_cache[key] = False
+            if snapshot.volume is not None:
+                self._proto_vol_cache[key] = snapshot.volume
+            if snapshot.mesh is not None:
+                self._prototype_meshes[sid, snapshot.options] = snapshot.mesh
+        return sid
+
+    def _solid_face_ids(self, shape: ShapeId, solid: ShapeId) -> list[int]:
+        return self._face_ids(solid)
 
     def _face_ids(self, shape: ShapeId) -> list[int]:
         cached = self._shape_face_ids.get(shape)
@@ -2965,18 +3025,7 @@ class OcctKernel:
         vexp = TopExp_Explorer(solid, TopAbs_VERTEX)
         if vexp.More():
             return BRep_Tool.Pnt_s(TopoDS.Vertex(vexp.Current()))
-        fexp = TopExp_Explorer(solid, TopAbs_FACE)
-        if fexp.More():
-            face = TopoDS.Face(fexp.Current())
-            u0, u1, v0, v1 = BRepTools.UVBounds_s(face)
-            if (
-                math.isfinite(u0)
-                and math.isfinite(u1)
-                and math.isfinite(v0)
-                and math.isfinite(v1)
-            ):
-                surf = BRepAdaptor_Surface(face)
-                return surf.Value(0.5 * (u0 + u1), 0.5 * (v0 + v1))
+        # A UV midpoint may lie outside a trimmed face.
         return None
 
     @classmethod
@@ -3053,11 +3102,11 @@ class OcctKernel:
     @staticmethod
     def _candidate_body_pairs(
         mins: np.ndarray, maxs: np.ndarray, tol_pad: float
-    ) -> list[tuple[int, int]]:
-        """Bounded-memory sweep-and-prune returning canonical (i < j) candidate pairs."""
+    ) -> Iterator[tuple[int, int]]:
+        """Bounded-memory sweep-and-prune yielding canonical (i < j) candidate pairs."""
         n = len(mins)
         if n < 2:
-            return []
+            return
         tol_sq = tol_pad * tol_pad
         # Choose axis with largest spread of box centers for minimal sweep window.
         centers = 0.5 * (mins + maxs)
@@ -3068,7 +3117,6 @@ class OcctKernel:
         s_maxs = maxs[order]
         s_axis_min = s_mins[:, axis]
 
-        pairs: list[tuple[int, int]] = []
         chunk = 1024
         for p in range(n - 1):
             hi = int(np.searchsorted(s_axis_min, s_maxs[p, axis] + tol_pad, side="right"))
@@ -3088,12 +3136,7 @@ class OcctKernel:
                 if len(hits):
                     for offset in hits.tolist():
                         orig_q = int(order[q0 + offset])
-                        if orig_p < orig_q:
-                            pairs.append((orig_p, orig_q))
-                        else:
-                            pairs.append((orig_q, orig_p))
-        pairs.sort()
-        return pairs
+                        yield (orig_p, orig_q) if orig_p < orig_q else (orig_q, orig_p)
 
     def _pair_distance_under_tol(
         self,
@@ -3110,6 +3153,10 @@ class OcctKernel:
         solids_a = _subshapes(sa, "solid")
         solids_b = _subshapes(sb, "solid")
         if not solids_a or not solids_b:
+            return self.min_distance(sid_a, sid_b).distance
+
+        # One outside vertex only certifies its own connected boundary.
+        if any(len(_subshapes(s, "shell")) != 1 for s in (*solids_a, *solids_b)):
             return self.min_distance(sid_a, sid_b).distance
 
         # Only use local-frame rigid transformations for unit-scale proper isometries.
@@ -3301,8 +3348,8 @@ class OcctKernel:
         tol_pad = clearance_tol + 1e-6
         cand_pairs = self._candidate_body_pairs(mins, maxs, tol_pad)
 
-        pairs = []
-        for idx_a, idx_b in cand_pairs:
+        def exact(indices):
+            idx_a, idx_b = indices
             a, b = names[idx_a], names[idx_b]
             sid_a, sid_b = shape_ids[idx_a], shape_ids[idx_b]
             gap = self._pair_distance_under_tol(
@@ -3315,7 +3362,7 @@ class OcctKernel:
                 tol_pad,
             )
             if gap is None or (gap > 1e-6 and gap >= clearance_tol - 1e-9):
-                continue
+                return None
             if gap <= 1e-6:
                 common = BRepAlgoAPI_Common()
                 common.SetArguments(_shape_list([self._shapes[sid_a]]))
@@ -3331,7 +3378,15 @@ class OcctKernel:
             else:
                 overlap = 0.0
             if overlap > 1e-6 or (clearance_tol > 0.0 and gap < clearance_tol - 1e-9):
-                pairs.append(Interference(a, b, overlap, gap))
+                return Interference(a, b, overlap, gap)
+            return None
+
+        results = map_jobs(
+            exact, cand_pairs, enabled=self._parallel_jobs and n >= 32, chunksize=2
+        )
+        pairs = [hit for hit in results if hit is not None]
+        order = {name: i for i, name in enumerate(names)}
+        pairs.sort(key=lambda pair: (order[pair.part_a], order[pair.part_b]))
         return pairs
 
     def _premesh_batch(self, items: Sequence[tuple[ShapeId, MeshOptions]]) -> None:

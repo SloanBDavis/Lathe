@@ -17,6 +17,7 @@ from cad.kernel.protocol import (
     Interference,
     Kernel,
     KernelError,
+    MeshOptions,
     ShapeId,
     Vec3,
 )
@@ -361,6 +362,9 @@ class ProvenanceTracker:
             # the face already belonged to self, so retain self's provenance.
             if in_self and len(set(in_self)) == 1:
                 return in_self[0]
+            if in_self and node.op == "cut":
+                # Mixed stock ancestry cannot establish a tool identity.
+                return EntityProvenance(source=node.label)
             if in_tool and not in_self:
                 base_features = tuple(
                     dict.fromkeys(f for ep in in_tool for f in ep.features)
@@ -423,7 +427,8 @@ class ProvenanceTracker:
             )
             self._nodes[nid] = node
             self._latest[shape] = nid
-            self._record_eager(kernel, node, None)
+            lineage = getattr(kernel, "_facet_history", None)
+            self._record_eager(kernel, node, lineage(shape) if lineage else None)
             return nid
 
         lazy_getter = getattr(kernel, "_take_lazy_history", None)
@@ -456,6 +461,16 @@ class ProvenanceTracker:
         if register_faces is not None:
             register_faces(shape)
         return nid
+
+    def bind(self, kernel: Kernel, shape: ShapeId) -> int:
+        """Bind a raw handle to the geometry before any branch-local overlays."""
+        node = self._latest.get(shape)
+        while node is not None and self._nodes[node].kind == "overlay":
+            parent = self._nodes[node].parent_node
+            if parent is None:
+                break
+            node = parent
+        return node if node is not None else self.add_overlay(kernel, shape)
 
     def add_overlay(
         self,
@@ -640,6 +655,7 @@ class BuildContext:
     feature_stack: list[str] = field(default_factory=list)
     tag_stack: list[str] = field(default_factory=list)
     model_file: str | None = None
+    prototype_options: MeshOptions | None = None
     named_parts: dict[str, Part] = field(default_factory=dict)
 
     _interference_cache: dict[

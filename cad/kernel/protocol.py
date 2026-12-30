@@ -402,6 +402,9 @@ class KernelError(Exception):
         self.entity_ids = tuple(entity_ids)
         self.details: dict[str, Any] = dict(details or {})
 
+    def __reduce__(self):
+        return type(self), (self.code, self.op, self.message, self.entity_ids, self.details)
+
 
 class Kernel(Protocol):
     """Thin, stateless-handle B-Rep kernel boundary. One instance per build."""

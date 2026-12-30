@@ -66,7 +66,6 @@ from .context import (
     tag,
 )
 from .curves3d import Wire3D
-from .drawing import write_dxf, write_svg
 from .kinematics import Joint, PoseCheckResult, PoseSweepReport
 from .materials import (
     ABS,
@@ -216,3 +215,11 @@ __all__ = [
     "write_dxf",
     "write_svg",
 ]
+
+
+def __getattr__(name):
+    if name in ("write_dxf", "write_svg"):
+        from . import drawing
+
+        return getattr(drawing, name)
+    raise AttributeError(name)
