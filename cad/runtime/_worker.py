@@ -92,6 +92,19 @@ def _prime_entities(kernel, parts: dict[str, Part]) -> None:
         kernel.entities(part.shape_id, "edge")
 
 
+def _cylindrical_hole_summary(faces: list[EntityDescriptor]) -> list[dict]:
+    return [
+        {
+            "radius": face.radius,
+            "axis": face.normal_or_axis,
+            "centroid": face.centroid,
+            "area": face.area_or_length,
+        }
+        for face in faces
+        if face.geom_type == "cylinder"
+    ]
+
+
 def _valid_body(check: ValidationResult, allow_multi_solid: bool) -> bool:
     return (
         check.valid
@@ -151,16 +164,6 @@ def _populate_bodies(
                 (0.0, 0.0, 0.0),
                 (0.0, 0.0, 0.0),
             )
-        holes = [
-            {
-                "radius": f.radius,
-                "axis": f.normal_or_axis,
-                "centroid": f.centroid,
-                "area": f.area_or_length,
-            }
-            for f in faces
-            if f.geom_type == "cylinder"
-        ]
         report.bodies.append(
             BodyReport(
                 name=name,
@@ -175,7 +178,7 @@ def _populate_bodies(
                 inertia_tensor=inertia_tensor,
                 face_count=len(faces),
                 edge_count=len(edges),
-                hole_summary=holes,
+                hole_summary=_cylindrical_hole_summary(faces),
             )
         )
     return entity_cache
@@ -570,9 +573,91 @@ def _export(kernel, parts, output, verify, *, assembly=None):
     return result
 
 
+def _inspect_step(kernel, path: str) -> dict:
+    parts = []
+    for info in kernel.import_step_metadata(path):
+        shape = info.shape_id
+        faces = kernel.entities(shape, "face")
+        parts.append(
+            {
+                "name": info.name,
+                "color": info.color,
+                "material_name": info.material_name,
+                "density_g_cm3": info.density_g_cm3,
+                "group": info.group,
+                "bbox": asdict(kernel.bounding_box(shape)),
+                "volume": kernel.mass_properties(shape).volume,
+                "face_count": len(faces),
+                "edge_count": len(kernel.entities(shape, "edge")),
+                "hole_summary": _cylindrical_hole_summary(faces),
+            }
+        )
+    return {"ok": True, "step_path": path, "body_count": len(parts), "parts": parts}
+
+
+def _query_geometry(kernel, parts: dict[str, Part], args: dict) -> dict:
+    body, query = args["body"], args["query"]
+    if body not in parts:
+        raise ValueError(f"Unknown body: {body}")
+    part = parts[body]
+
+    def require(name):
+        value = args.get(name)
+        if value is None:
+            raise ValueError(f"Geometry query {query!r} requires {name}")
+        return value
+
+    # Use the same body order as pick-map generation when allocating topology IDs.
+    if query in (
+        "eval_face",
+        "eval_edge",
+        "adjacent_faces",
+        "face_edges",
+        "edge_faces",
+        "tangent_edges",
+    ):
+        _prime_entities(kernel, parts)
+    match query:
+        case "principal_inertia":
+            result = asdict(part.principal_inertia())
+        case "classify_point":
+            result = part.classify_point(require("point"), tol=args["tol"])
+        case "classify_points":
+            result = part.classify_points(require("points"), tol=args["tol"])
+        case "closest_point":
+            result = asdict(part.closest_point(require("point")))
+        case "eval_face":
+            result = asdict(
+                part.eval_face(
+                    require("face_id"), u_norm=args["u_norm"], v_norm=args["v_norm"]
+                )
+            )
+        case "eval_edge":
+            result = asdict(part.eval_edge(require("edge_id"), args["t_norm"]))
+        case "adjacent_faces":
+            result = [asdict(face) for face in part.adjacent_faces(require("face_id"))]
+        case "face_edges":
+            result = [asdict(edge) for edge in part.edges_of_face(require("face_id"))]
+        case "edge_faces":
+            result = [asdict(face) for face in part.faces_of_edge(require("edge_id"))]
+        case "tangent_edges":
+            result = [
+                asdict(edge)
+                for edge in part.tangent_edges(
+                    require("edge_id"), args["angle_tol_deg"]
+                )
+            ]
+        case _:
+            raise ValueError(f"Unknown geometry query: {query}")
+    return {"body": body, "query": query, "result": result}
+
+
 def _execute(ctx, config, report):
-    model, cls = _load(config, report)
     action, args = config["action"], config["args"]
+    kernel = ctx.kernel
+    if action == "inspect_step":
+        return _inspect_step(kernel, report.model_path)
+    model, cls = _load(config, report)
     body_groups = {}
     if isinstance(model, Assembly):
         parts = {name: node.placed for name, node in model.nodes.items()}
@@ -581,8 +666,13 @@ def _execute(ctx, config, report):
         }
     else:
         parts = model
-    kernel = ctx.kernel
     assembly_model = model if isinstance(model, Assembly) else None
+    if action == "verify_poses":
+        if assembly_model is None:
+            raise ValueError("Pose verification requires an Assembly model")
+        return asdict(assembly_model.verify_poses(**args))
+    if action == "query_geometry":
+        return _query_geometry(kernel, parts, args)
     if action in ("build", "sample"):
         entity_cache = _verify(
             ctx,

@@ -22,6 +22,12 @@ def create_mcp_server(
         tools.render_custom_view,
         tools.export_step,
         tools.get_human_selection,
+        tools.export_drawing,
+        tools.export_format,
+        tools.inspect_bom,
+        tools.verify_poses,
+        tools.query_geometry,
+        tools.inspect_step,
     )
     # A callable adapter derives the schema and validates arguments before invocation.
     adapters = {method.__name__: TypeAdapter(method) for method in methods}
@@ -40,8 +46,9 @@ def create_mcp_server(
     async def call_tool(ctx, params):
         try:
             adapter = adapters[params.name]
+            # Validate wire types, including JSON arrays for tuple parameters.
             result = await asyncio.to_thread(
-                adapter.validate_python, params.arguments or {}, strict=True
+                adapter.validate_json, json.dumps(params.arguments or {}), strict=True
             )
         except (KeyError, ValueError, RuntimeError, OSError) as exc:
             return types.CallToolResult(

@@ -139,15 +139,14 @@ async def test_mcp_stdio(workspace):
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         await client.initialize()
         listing = await client.list_tools()
-        assert len(listing.tools) == 6
-        assert {t.name for t in listing.tools} == {
+        assert {
             "build_and_verify",
             "inspect_entities",
             "measure",
             "render_custom_view",
             "export_step",
             "get_human_selection",
-        }
+        } <= {t.name for t in listing.tools}
         selection = await client.call_tool("get_human_selection", {})
         assert not selection.is_error
         assert json.loads(selection.content[0].text) == {

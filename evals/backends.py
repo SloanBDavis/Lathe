@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import base64
-import mimetypes
 import os
 import runpy
 import shlex
@@ -148,36 +146,6 @@ def _loop_timeout(seconds):
         signal.signal(signal.SIGALRM, previous)
 
 
-class _ImageClient:
-    """Attach local images to AgentLoop's initial user message on every revision."""
-
-    def __init__(self, client, paths):
-        self.client = client
-        self.images = []
-        for path in paths:
-            data = base64.b64encode(path.read_bytes()).decode("ascii")
-            mime = mimetypes.guess_type(path.name)[0] or "image/png"
-            self.images.append(
-                {
-                    "type": "image_url",
-                    "image_url": {"url": f"data:{mime};base64,{data}"},
-                }
-            )
-
-    def generate_model_edit(self, *, system_prompt, messages):
-        first = messages[0]
-        first = {
-            **first,
-            "content": [{"type": "text", "text": first["content"]}, *self.images],
-        }
-        return self.client.generate_model_edit(
-            system_prompt=system_prompt, messages=[first, *messages[1:]]
-        )
-
-    def critique_contact_sheet(self, **kwargs):
-        return self.client.critique_contact_sheet(**kwargs)
-
-
 class LatheAgentBackend:
     name = "lathe"
 
@@ -185,10 +153,7 @@ class LatheAgentBackend:
         self.llm_client = llm_client
 
     def _client(self, case, work_dir, timeout_s):
-        client = self.llm_client or OpenAICompatibleClient(timeout_s=timeout_s)
-        if case.reference_images:
-            return _ImageClient(client, [work_dir / p for p in case.reference_images])
-        return client
+        return self.llm_client or OpenAICompatibleClient(timeout_s=timeout_s)
 
     def run_case(
         self,
@@ -211,6 +176,9 @@ class LatheAgentBackend:
         if selection:
             tools.selection_store.set_selection(selection)
         client = self._client(case, work_dir, timeout_s)
+        references = [work_dir / name for name in case.reference_images]
+        if case.reference_svg and case.reference_svg not in case.reference_images:
+            references.append(work_dir / case.reference_svg)
         loop = AgentLoop(
             toolset=tools,
             llm=client,
@@ -225,6 +193,7 @@ class LatheAgentBackend:
                     brief=brief,
                     selection=selection,
                     kernel=kernel_name,
+                    reference_images=references or None,
                 )
         except TimeoutError as exc:
             return BackendRunOutput(

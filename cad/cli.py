@@ -294,7 +294,7 @@ def _cmd_render(args: argparse.Namespace) -> int:
 
 
 def _cmd_bom(args: argparse.Namespace) -> int:
-    from cad.runtime.sandbox import BuildOptions, _query
+    from cad.runtime.sandbox import BuildOptions, inspect_model_bom
 
     model = Path(args.model)
     output = Path(args.output) if args.output else None
@@ -305,7 +305,9 @@ def _cmd_bom(args: argparse.Namespace) -> int:
         params_override=_parse_params(args.param),
         timeout_s=args.timeout if args.timeout is not None else BuildOptions.timeout_s,
     )
-    result = _query(model, options, "bom", csv=args.format == "csv")
+    result = inspect_model_bom(
+        model, format="csv" if args.format == "csv" else "json", options=options
+    )
     bom = result["bom"]
     if args.format == "csv":
         text = result["csv"]
@@ -488,6 +490,7 @@ def _cmd_agent(args: argparse.Namespace) -> int:
         model_path=model_path,
         brief=args.prompt,
         kernel=args.kernel,
+        reference_images=args.image or None,
     )
     if args.json:
         payload = {
@@ -981,7 +984,9 @@ def build_parser() -> argparse.ArgumentParser:
     # 6. cad mcp
     p_mcp = subparsers.add_parser(
         "mcp",
-        help="Start the MCP stdio server exposing the 6 CAD agent tools.",
+        help="Start the MCP stdio server exposing 12 CAD agent tools.",
+        description="Serve 12 CAD tools over MCP stdio, including drawing export, "
+        "BOM and STEP inspection, pose verification, and geometry queries.",
     )
     p_mcp.add_argument(
         "--workspace",
@@ -1039,6 +1044,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--prompt",
         required=True,
         help="Engineering brief or edit instruction.",
+    )
+    p_agent.add_argument(
+        "--image",
+        action="append",
+        metavar="PATH",
+        help="Reference drawing or image (PNG, JPG, JPEG, WebP, or SVG path). Repeatable.",
     )
     p_agent.add_argument(
         "--kernel",

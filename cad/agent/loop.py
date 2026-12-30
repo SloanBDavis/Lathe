@@ -6,6 +6,7 @@ import difflib
 import json
 import subprocess
 import time
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -14,6 +15,7 @@ from cad.agent.llm import (
     LLMClient,
     VisualCritique,
     apply_unified_diff,
+    encode_image_content_part,
     extract_code_update,
     is_unified_diff,
 )
@@ -21,41 +23,108 @@ from cad.agent.tools import CadToolset
 from cad.runtime.models import BuildReport, SelectionContext
 
 _DSL_CHEAT_SHEET = """\
-# cad.dsl Quick Reference (millimeters, Z-up, angles in degrees)
-- Import only from `cad.dsl` (never import a kernel backend):
-  `from cad.dsl import Assembly, Param, Params, Part, Plane, Sketch, X, Y, Z, NEG_X, NEG_Y, NEG_Z, feature, expect_volume, expect_bbox, expect_clearance, expect_no_interference, expect_custom`
-- Parameters:
+# cad.dsl Quick Reference (millimeters, Z-up)
+- Import DSL symbols from `cad.dsl`. Define `build(p: PARAMS) -> Part | Assembly` or set `RESULT`.
+  Axis constants include `X`, `Y`, `Z`, `NEG_X`, `NEG_Y`, and `NEG_Z`.
   ```python
   class PARAMS(Params):
       width = Param(40.0, min=20.0, max=80.0, unit="mm")
+      state = Param("open", choices=("open", "fist"))
   ```
-- Entrypoint: `def build(p: PARAMS) -> Part | Assembly:` (or set `RESULT`).
-- Primitives & features:
-  - `Part.box(dx, dy, dz, plane=Plane.xy(), centered=(False, False, False))`
-  - `Part.cylinder(radius, height, plane=Plane.xy(), centered_z=False)`
-  - `Part.cone(r1, r2, height, plane=Plane.xy())` / `Part.sphere(radius, center=(0,0,0))`
-  - `Sketch(plane).rect(w, h, center=(0,0)) | .circle(r, center=(0,0)) | .polygon(pts) | .slot(l, w)`
-  - `Sketch.move_to(x, y).line_to(x, y).arc_to(mid, end).close()` and `.hole(inner_sketch)`
-  - `Part.extrude(sketch, dist, symmetric=False)`, `Part.revolve(sketch, axis_origin, axis_dir, angle_deg=360.0)`
-  - `Part.sweep(profile_sketch, path_sketch)`, `Part.loft(sketches, ruled=False)`, `Part.import_step(path)`
-- Booleans & modifiers:
-  - `a.union(b)` / `a | b`, `a.cut(b)` / `a - b`, `a.intersect(b)` / `a & b`
-  - `part.fillet(edges, r)`, `part.chamfer(edges, d1, d2=None)`, `part.shell(open_faces, thickness)`
-  - `part.draft(faces, pull_dir, angle_deg, neutral_plane)`, `part.translate(dx, dy, dz)`, `part.rotate(axis, deg, origin=(0,0,0))`, `part.mirror(plane)`
-  - `part.pattern_linear(count, spacing)` / `part.pattern_circular(count, axis_origin, axis_dir, total_angle_deg=360.0)`
-- Geometric selectors (never hardcode raw entity indices):
-  - `part.faces().top() | .bottom() | .left() | .right() | .front() | .back() | .largest() | .smallest() | .planar() | .cylindrical() | .normal_to(Z)`
-  - `part.edges().parallel_to(Z) | .perpendicular_to(Z) | .circular() | .linear() | .radius(r) | .near(pt)`
-- Assemblies & invariants:
-  - `Assembly().add("name", part, color=(r,g,b)).add_instance("inst", part, translate=(x,y,z), rotate=(Z, 90))`
-  - `with feature("name"):` tags provenance; `expect_volume`, `expect_bbox`, `expect_clearance`, `expect_no_interference`.
+- Primitives & sketches:
+  - `Part.box(dx, dy, dz, plane=Plane.xy(), centered=(False, False, False))`,
+    `Part.cylinder(radius, height, plane=Plane.xy(), centered_z=False)`,
+    `Part.cone(r1, r2, height)`, `Part.sphere(radius, center=(0,0,0))`,
+    `Part.torus(major_radius, minor_radius)`, `Part.wedge(dx, dy, dz, xmin, zmin, xmax, zmax)`.
+  - `Sketch(plane)` profiles: `rect(width, height)`, `rounded_rect(width, height, corner_radius)`,
+    `regular_polygon(sides, radius)`, `polygon(points)`, `circle(radius)`, `ellipse(major_radius, minor_radius)`,
+    `bezier(control_points)`, `spline(points)`, `slot(length, width)` (overall length).
+    Use `move_to(x, y).line_to(x, y).arc_to(mid_xy, end_xy).close()` for custom loops.
+  - Add inner loops with `hole(inner_sketch)`, `polygon_hole(points)`, `circle_hole(radius, center)`,
+    or `slot_hole(length, width, center)`. Use `mirror(axis="x", offset=0.0)`,
+    `offset(distance)` for a single closed loop, or `Sketch.from_dxf(path, layer=..., plane=...)`.
+- 3D curves & solid construction:
+  - `Wire3D().move_to(x, y, z).line_to(x, y, z).arc_to(mid, end)`,
+    `Wire3D().circle(radius, plane)`, `ellipse(major_radius, minor_radius, plane)`,
+    `spline(points)`, `bezier(control_points)`, `Wire3D.helix(pitch, height, radius, plane=..., left_handed=...)`.
+  - `Part.extrude(sketch, distance, symmetric=False, draft_angle_deg=0.0)`,
+    `Part.revolve(sketch, axis_origin, axis_dir, angle_deg=360.0)`.
+  - `Part.sweep(profile_or_profiles, path, mode="corrected_frenet", binormal=..., aux_spine=...,
+    scale_law=..., transition="transformed")`. Modes also include `frenet`, `fixed`, `fixed_binormal`.
+  - `Part.loft(profiles, ruled=False, guides=..., continuity="c2", start_vertex=..., end_vertex=...)`.
+- Mechanical features:
+  - `Part.hole(diameter, depth=None, plane=..., center=...)` drills along the negative plane normal.
+    On a part use `counterbore_hole(diameter, cbore_diameter, cbore_depth)`,
+    `countersink_hole(diameter, csink_diameter, csink_angle_deg=90.0)`,
+    `metric_clearance_hole("M6", fit="normal", head="none")`, or `metric_tapped_hole("M6")` for the tap drill.
+  - `Part.thread("M6", length, internal=False, left_handed=False)` models an ISO 68-1 thread.
+    `part.rib(sketch, thickness, symmetric=True)` fuses an extruded rib to the part.
+  - `part.pattern_grid(nx, ny, dx, dy)`, `pattern_linear(count, spacing)` (spacing is a 3D vector),
+    `pattern_circular(count, axis_origin, axis_dir, total_angle_deg=360.0)` return lists of parts.
+- Dress-up, booleans & repair:
+  - `part.fillet(edges, radius, fillet_shape="rational", allow_radius_fallback=False)`,
+    `fillet_variable(edges, r_start, r_end)` or pass `(fraction, radius)` stations as `r_start`.
+    `chamfer(edges, d1, d2=None, ref_face=...)`, `chamfer_angle(edges, distance, angle_deg, ref_face)`.
+  - `shell(open_faces, thickness, join="arc", tolerance=1e-5)`,
+    `offset_3d(distance, join=..., tolerance=...)`, `thicken(thickness, symmetric=False)`,
+    `draft(faces, pull_dir, angle_deg, neutral_plane)`.
+  - `a.union(b)` (`a | b`), `a.cut(b)` (`a - b`), `a.intersect(b)` (`a & b`).
+    The methods accept `fuzzy_tol`, `glue`, `simplify`, and `allow_fallback`.
+    `part.split(*tools, fuzzy_tol=...)` returns parts, and `section(tool)` returns section curves and measurements.
+    `imprint(wire, direction=...)`, `Part.wrap_cylinder(sketch, radius, depth=...)`,
+    `part.emboss_cylinder(sketch, radius, depth, deboss=...)`, `heal(tolerance=...)`, `defeature(faces)`.
+  - `part.translate(dx, dy, dz)`, `rotate(axis, angle_deg, origin=...)`, `mirror(plane)`.
+  - The runtime records automatic recovery in `BuildReport.fallbacks`. Use the reported
+    `max_feasible_radius` from a failed fillet to revise the radius or edge selection.
+- Freeform surfaces:
+  - `Surface.bspline(poles, u_degree=..., v_degree=..., weights=...)`,
+    `Surface.interpolate(points)` and `Surface.bezier(poles, weights=...)` use grids of 3D points.
+  - `Surface.coons(boundaries)`, `Surface.filling(boundaries, continuity=..., support_faces=...)`,
+    `Surface.planar(sketch, holes=...)`, `Surface.ruled(wire_a, wire_b)`,
+    `Surface.extrude(wire, direction, distance)`, `Surface.revolve(wire, axis_origin, axis_dir, angle_deg=...)`.
+  - `Surface.sew(surfaces, tolerance=...)` makes a shell. Use `Surface.sew_to_solid(surfaces)`
+    for closed shells or `surface.thicken(thickness, symmetric=...)` for a solid.
+- Geometry & persistent selectors:
+  - Select by geometry or feature identity across rebuilds. `FaceSelector` methods include
+    `top()`, `bottom()`, `left()`, `right()`, `front()`, `back()`, `largest()`, `smallest()`,
+    `planar()`, `cylindrical()`, and `normal_to(Z)`. Edge selectors include
+    `parallel_to(Z)`, `perpendicular_to(Z)`, `circular()`, `linear()`, `radius(r)`, and `near(point)`.
+  - Record provenance with `with feature("name", tags=("machined",)):`, `with tag("name"):`, or `part = part.tag("name")`.
+    Filter with `part.faces(feature=..., tag=...)`, `part.edges(feature=..., tag=...)`,
+    `.from_feature(name)`, `.tagged(name)`, and `part.edges().between_features(feature_a, feature_b)`.
+  - `part.principal_inertia()`, `classify_point(point)`, `classify_points(points)`, `contains_point(point)`,
+    `closest_point(point)`, `eval_face(face, u_norm=0.5, v_norm=0.5)`, `eval_edge(edge, t_norm=0.5)`.
+    `adjacent_faces(face)`, `edges_of_face(face)`, `faces_of_edge(edge)`, `tangent_edges(edge, angle_tol_deg=1.0)`,
+    and `EdgeSelector.tangent_chain` let you select connected geometry.
+- Assemblies, poses & verification:
+  - `Assembly().add("name", part, color=(r,g,b), group="frame").add_instance("inst", part, translate=(x,y,z), rotate=(Z, 90))`.
+    Add a `Joint` with `add_joint`, or use `add_fixed_joint`, `add_revolute_joint`, `add_prismatic_joint`,
+    `add_cylindrical_joint`, or `add_ball_joint` with a joint name, parent and child.
+  - `assembly.define_pose(name, values)`, `solve_pose(name_or_values)`,
+    `verify_poses(poses, min_clearance=..., exclude_adjacent=...)`, `expect_poses_valid(assembly, poses)`.
+  - Assert design intent with `expect_volume`, `expect_bbox`, `expect_clearance`,
+    `expect_min_clearance`, `expect_no_interference`, and `expect_custom`.
+- Materials & BOM:
+  - `Material` presets: `AL_6061`, `AL_7075`, `STEEL_304`, `STEEL_4140`, `TI_6AL4V`,
+    `BRASS_C360`, `COPPER_C110`, `TPU_95A`, `PLA`, `PETG`, `ABS`, `DELRIN_POM`, `NYLON_PA12`, `CARBON_CF`.
+  - `Part.with_material(material)`, `Part.mass_g()`, `Assembly.mass_properties()` (parallel-axis inertia), `Assembly.bom()`.
+- Drawings & interop:
+  - On a part or assembly: `project_hlr(view, include_hidden=..., section_plane=...)`,
+    `export_svg(path, view="3view")`, `export_dxf(path, view="top")`.
+  - Parts and assemblies offer `export_step(path, schema="AP242DIS")`, `export_iges(path)`, and `export_stl(path)`.
+    Use `Part.export_brep(path)` and `Assembly.export_gltf(path, binary=...)`.
+    Set per-part tessellation with `Part.with_mesh_quality(...)`.
+  - `Part.import_step(path)` and `Part.import_iges(path)` return named parts.
+    `Part.import_brep(path)` and `Part.import_stl(path)` return a single part.
 """
 
 _SYSTEM_PROMPT = (
     "You are an expert mechanical CAD engineer writing parametric Python models "
     "using `cad.dsl`. Always return a complete, self-contained `model.py` inside "
     "a ```python ... ``` fenced code block (or a valid unified diff inside ```diff ... ```). "
-    "Ensure geometry is a valid closed manifold across the full PARAMS sweep range.\n\n"
+    "Ensure geometry is a valid closed manifold across the full PARAMS sweep range. "
+    "When reference images are attached, use the labeled dimensions and reconcile "
+    "orthographic views. State assumptions about dimensions the drawing leaves unspecified.\n\n"
     + _DSL_CHEAT_SHEET
 )
 
@@ -221,6 +290,14 @@ def _format_initial_prompt(
     return "\n\n".join(sections)
 
 
+def _reference_image_part(path: Path) -> dict[str, Any]:
+    if path.suffix.lower() == ".svg":
+        if not path.is_file():
+            raise FileNotFoundError(f"SVG reference file not found: {path}")
+        return {"type": "text", "text": f"SVG reference file (path only): {path}"}
+    return encode_image_content_part(path)
+
+
 def _is_number(val: Any) -> bool:
     return isinstance(val, (int, float)) and not isinstance(val, bool)
 
@@ -262,6 +339,10 @@ def _format_build_diagnostics(report: BuildReport) -> tuple[str, list[str]]:
             if err.traceback and err.stage == 0:
                 tb_lines = err.traceback.strip().splitlines()[-20:]
                 lines.append("```text\n" + "\n".join(tb_lines) + "\n```")
+
+    if report.fallbacks:
+        lines.append("### Logged Kernel Fallbacks")
+        lines.extend(f"- {fallback.model_dump_json()}" for fallback in report.fallbacks)
 
     invalid_bodies = [
         b for b in report.bodies if not b.valid or not b.is_closed_manifold or b.solid_count < 1
@@ -353,6 +434,7 @@ def _summarize_report_for_critic(report: BuildReport) -> dict[str, Any]:
         "assertions": [a.model_dump() for a in report.assertions],
         "sweep": report.sweep.model_dump() if report.sweep else None,
         "errors": [e.model_dump() for e in report.errors],
+        "fallbacks": [fallback.model_dump() for fallback in report.fallbacks],
     }
 
 
@@ -529,6 +611,7 @@ class AgentLoop:
         selection: SelectionContext | None = None,
         *,
         kernel: str | None = None,
+        reference_images: Sequence[Path | str] | None = None,
     ) -> AgentRunResult:
         run_start = time.monotonic()
         target_path, tool_path = self._resolve_model_path(model_path)
@@ -538,17 +621,19 @@ class AgentLoop:
         original_content = self.git_guard.snapshot(target_path)
         current_source = original_content
 
-        messages: list[dict[str, Any]] = [
-            {
-                "role": "user",
-                "content": _format_initial_prompt(
-                    brief=brief,
-                    current_source=current_source,
-                    selection=active_selection,
-                    rubric=self.config.rubric,
-                ),
-            }
-        ]
+        initial_text = _format_initial_prompt(
+            brief=brief,
+            current_source=current_source,
+            selection=active_selection,
+            rubric=self.config.rubric,
+        )
+        content: str | list[dict[str, Any]] = initial_text
+        if reference_images:
+            content = [
+                {"type": "text", "text": initial_text},
+                *(_reference_image_part(Path(path)) for path in reference_images),
+            ]
+        messages: list[dict[str, Any]] = [{"role": "user", "content": content}]
 
         iterations: list[IterationRecord] = []
         final_report: BuildReport | None = None
@@ -786,6 +871,7 @@ class AgentLoop:
         prompt: str,
         selection: SelectionContext | None = None,
         kernel: str = "occt",
+        reference_images: Sequence[Path | str] | None = None,
     ) -> dict[str, Any]:
         """PromptRunner protocol entrypoint used by the local viewer server."""
         result = self.run(
@@ -793,6 +879,7 @@ class AgentLoop:
             brief=prompt,
             selection=selection,
             kernel=kernel,
+            reference_images=reference_images,
         )
         return {
             "ok": result.ok,

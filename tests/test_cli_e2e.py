@@ -301,21 +301,25 @@ async def test_cli_mcp_stdio_initialize_and_tools_list(tmp_path: Path) -> None:
         "--kernel",
         "occt",
     )
-    server = StdioServerParameters(command=cmd[0], args=cmd[1:])
+    # The stdio transport builds its own environment. Point the installed entry
+    # point at this checkout when using a virtualenv shared with another worktree.
+    server = StdioServerParameters(
+        command=cmd[0], args=cmd[1:], env={"PYTHONPATH": str(REPO_ROOT)}
+    )
     async with stdio_client(server) as streams, ClientSession(*streams) as client:
         init_result = await client.initialize()
         assert init_result.server_info.name == "cad"
 
         listing = await client.list_tools()
-        assert len(listing.tools) == 6
-        assert {tool.name for tool in listing.tools} == {
+        assert len(listing.tools) == 12
+        assert {
             "build_and_verify",
             "inspect_entities",
             "measure",
             "render_custom_view",
             "export_step",
             "get_human_selection",
-        }
+        } <= {tool.name for tool in listing.tools}
 
         sel_resp = await client.call_tool("get_human_selection", {})
         assert not sel_resp.is_error
