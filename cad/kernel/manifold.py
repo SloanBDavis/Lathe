@@ -1303,6 +1303,11 @@ class ManifoldKernel:
         smooth = (normals[adjacency[:, 0]] * normals[adjacency[:, 1]]).sum(
             axis=1
         ) > math.cos(math.radians(15))
+        parents = self._facet_parents.get(shape)
+        if parents is not None:
+            # Keep different parent faces and newly generated facets in separate
+            # clusters even when their normals pass the smoothing test.
+            smooth &= parents[adjacency[:, 0]] == parents[adjacency[:, 1]]
         groups = _components(len(mesh.faces), adjacency[smooth])
         labels = np.empty(len(mesh.faces), int)
         faces = []
