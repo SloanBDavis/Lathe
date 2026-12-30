@@ -32,6 +32,7 @@ from .protocol import (
     EntityDescriptor,
     ExportMeshOptions,
     FaceId,
+    FallbackRecord,
     FilletShape,
     FillingContinuity,
     GlueMode,
@@ -632,6 +633,12 @@ class ManifoldKernel:
     def last_face_history(self) -> None:
         return None
 
+    def fallbacks(self) -> list[FallbackRecord]:
+        return []
+
+    def clear_fallbacks(self) -> None:
+        return None
+
     def _store(self, body):
         if body.status() != m.Error.NoError or body.is_empty() or body.volume() <= 0:
             raise ValueError(f"Empty or invalid result ({body.status()})")
@@ -1092,7 +1099,9 @@ class ManifoldKernel:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> ShapeId:
+        del allow_fallback
         if fuzzy_tol != 0.0 or glue != "off" or simplify:
             raise KernelError(
                 "UNSUPPORTED_OP",
@@ -1610,7 +1619,10 @@ class ManifoldKernel:
         d2: float | None = None,
         *,
         ref_face: FaceId | None = None,
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
+        del allow_fallback, allow_radius_fallback
         return self._blend(
             shape, edges, d1, d1 if d2 is None else d2, False, ref_face=ref_face
         )
@@ -1639,7 +1651,10 @@ class ManifoldKernel:
         radius: float,
         *,
         fillet_shape: FilletShape = "rational",
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
+        del allow_fallback, allow_radius_fallback
         if fillet_shape != "rational":
             raise KernelError(
                 "UNSUPPORTED_OP",
@@ -1678,7 +1693,9 @@ class ManifoldKernel:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
+        del allow_fallback
         if join != "arc":
             raise KernelError(
                 "UNSUPPORTED_OP",
@@ -1731,8 +1748,9 @@ class ManifoldKernel:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
-        del shape, distance, join, tolerance
+        del shape, distance, join, tolerance, allow_fallback
         raise KernelError(
             "UNSUPPORTED_OP",
             "offset_3d",
@@ -1748,8 +1766,9 @@ class ManifoldKernel:
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> ShapeId:
-        del target, thickness, symmetric, join, tolerance
+        del target, thickness, symmetric, join, tolerance, allow_fallback
         raise KernelError(
             "UNSUPPORTED_OP",
             "thicken",

@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
+from contextlib import suppress
 from itertools import pairwise
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 from OCP.Bnd import Bnd_Box
-from OCP.BOPAlgo import BOPAlgo_GlueFull, BOPAlgo_GlueOff, BOPAlgo_GlueShift
+from OCP.BOPAlgo import (
+    BOPAlgo_ArgumentAnalyzer,
+    BOPAlgo_GlueFull,
+    BOPAlgo_GlueOff,
+    BOPAlgo_GlueShift,
+)
 from OCP.BRep import BRep_Builder, BRep_Tool
 from OCP.BRepAdaptor import BRepAdaptor_Curve, BRepAdaptor_Surface
 from OCP.BRepAlgoAPI import (
@@ -22,6 +28,7 @@ from OCP.BRepAlgoAPI import (
 )
 from OCP.BRepBndLib import BRepBndLib
 from OCP.BRepBuilderAPI import (
+    BRepBuilderAPI_Copy,
     BRepBuilderAPI_MakeEdge,
     BRepBuilderAPI_MakeFace,
     BRepBuilderAPI_MakeVertex,
@@ -47,6 +54,9 @@ from OCP.collections import (
     HSequence_TopoDS_Shape,
     List_TopoDS_Shape,
 )
+from OCP.collections import (
+    IndexedDataMap_TopoDS_Shape_List_TopoDS_Shape_TopTools_ShapeMapHasher as EdgeFaceMap,
+)
 from OCP.collections import IndexedMap_TopoDS_Shape_TopTools_ShapeMapHasher as ShapeMap
 from OCP.GCPnts import GCPnts_TangentialDeflection
 from OCP.Geom import Geom_CylindricalSurface, Geom_Line, Geom_TrimmedCurve
@@ -70,6 +80,7 @@ from OCP.ShapeFix import (
     ShapeFix_Solid,
 )
 from OCP.ShapeUpgrade import ShapeUpgrade_UnifySameDomain
+from OCP.Standard import Standard_Failure
 from OCP.TopAbs import (
     TopAbs_EDGE,
     TopAbs_FACE,
@@ -92,6 +103,7 @@ from .protocol import (
     Curve2D,
     Ellipse2D,
     FaceId,
+    FallbackRecord,
     GlueMode,
     KernelError,
     Line2D,
@@ -125,6 +137,9 @@ _BOOLEAN_BUILDERS = {
     "cut": BRepAlgoAPI_Cut,
     "intersect": BRepAlgoAPI_Common,
 }
+
+_OCCT_ERRORS = (ValueError, RuntimeError, Standard_Failure)
+_BOOLEAN_FUZZY_STAGES = (1e-5, 1e-4, 1e-3)
 
 
 def _require(condition, message: str) -> None:
@@ -348,6 +363,173 @@ def _planar_section_area(wires: Sequence, plane: Plane) -> float | None:
     return float(max(0.0, total))
 
 
+def _has_self_intersection(shape) -> bool:
+    analyzer = BOPAlgo_ArgumentAnalyzer()
+    analyzer.SetShape1(shape)
+    analyzer.SelfInterMode = True
+    analyzer.ArgumentTypeMode = False
+    analyzer.SmallEdgeMode = False
+    analyzer.RebuildFaceMode = False
+    analyzer.TangentMode = False
+    analyzer.MergeVertexMode = False
+    analyzer.MergeEdgeMode = False
+    analyzer.ContinuityMode = False
+    analyzer.CurveOnSurfaceMode = False
+    analyzer.StopOnFirstFaulty = True
+    analyzer.Perform()
+    return bool(analyzer.HasFaulty())
+
+
+def _check_boolean_shape(
+    shape,
+    expect_solid: bool,
+    *,
+    require_manifold: bool = False,
+    check_self_inter: bool = False,
+) -> tuple[bool, str]:
+    if shape is None or shape.IsNull():
+        return False, "Empty result"
+    faces = _subshapes(shape, "face")
+    if not faces:
+        return False, "Empty result"
+    if not BRepCheck_Analyzer(shape).IsValid():
+        return False, "Invalid B-Rep topology or geometry"
+    if expect_solid:
+        solids = _subshapes(shape, "solid")
+        shells = _subshapes(shape, "shell")
+        if not solids or not shells:
+            return False, "Boolean produced no valid solid"
+        if TopExp_Explorer(shape, TopAbs_FACE, TopAbs_SHELL).More():
+            return False, "Boolean produced face outside a shell"
+        for shell in shells:
+            if not BRep_Tool.IsClosed_s(shell):
+                return False, "Boolean produced open shell"
+        if require_manifold:
+            ef_map = EdgeFaceMap()
+            TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, ef_map)
+            for i in range(1, ef_map.Extent() + 1):
+                edge = TopoDS.Edge(ef_map.FindKey(i))
+                if BRep_Tool.Degenerated_s(edge):
+                    continue
+                if ef_map.FindFromIndex(i).Size() != 2:
+                    return False, "Boolean produced non-manifold edges"
+        total_vol = 0.0
+        for solid in solids:
+            vol = float(_props(solid, "solid").Mass())
+            if not (math.isfinite(vol) and vol > 0.0):
+                return False, f"Boolean produced non-positive solid volume ({vol})"
+            total_vol += vol
+        if not (math.isfinite(total_vol) and total_vol > 0.0):
+            return False, "Boolean produced non-positive volume"
+        if check_self_inter and _has_self_intersection(shape):
+            return False, "Self-intersecting geometry detected"
+    return True, ""
+
+
+def _run_boolean_once(
+    op: Literal["union", "cut", "intersect"],
+    base,
+    cutters: Sequence,
+    *,
+    fuzzy_tol: float,
+    glue_enum,
+    simplify: bool,
+    expect_solid: bool,
+    require_manifold: bool = False,
+    check_self_inter: bool = False,
+):
+    builder = _BOOLEAN_BUILDERS[op]()
+    builder.SetNonDestructive(True)
+    builder.SetRunParallel(True)
+    builder.SetGlue(glue_enum)
+    if fuzzy_tol > 0.0:
+        builder.SetFuzzyValue(fuzzy_tol)
+    builder.SetArguments(_shape_list([base]))
+    builder.SetTools(_shape_list(cutters))
+    builder.Build()
+    if not builder.IsDone():
+        return None, None, "Boolean operation did not complete"
+    if simplify:
+        builder.SimplifyResult(True, True, 1e-5)
+    result = builder.Shape()
+    ok, reason = _check_boolean_shape(
+        result,
+        expect_solid,
+        require_manifold=require_manifold,
+        check_self_inter=check_self_inter,
+    )
+    if not ok:
+        return builder, result, reason
+    return builder, result, ""
+
+
+def _pre_heal_for_boolean(
+    kernel: OcctKernel, shape, tol: float = 1e-4
+) -> tuple[object, dict[int, set[FaceId]]]:
+    """Return a healed copy of shape along with {healed_face_index: orig_face_ids}."""
+    orig_faces = _subshapes(shape, "face")
+    lineage: dict[int, set[FaceId]] = {}
+    for f in orig_faces:
+        fid = FaceId(kernel._register(kernel._faces, f))
+        lineage.setdefault(kernel._reverse.Add(f), set()).add(fid)
+
+    work = BRepBuilderAPI_Copy(shape, True).Shape()
+    # Map copied faces back to original lineage by positional order / geometric match.
+    copied_faces = _subshapes(work, "face")
+    if len(copied_faces) == len(orig_faces):
+        copied_lineage: dict[int, set[FaceId]] = {}
+        for cf, of in zip(copied_faces, orig_faces, strict=True):
+            anc = lineage.get(kernel._reverse.FindIndex(of))
+            if anc:
+                copied_lineage.setdefault(kernel._reverse.Add(cf), set()).update(anc)
+        lineage = copied_lineage
+
+    prev = work
+    fixer = ShapeFix_Shape(work)
+    fixer.SetPrecision(tol)
+    fixer.Perform()
+    work = fixer.Shape()
+    lineage = _advance_lineage_reshape(kernel, prev, work, lineage, fixer.Context())
+
+    prev = work
+    unify = ShapeUpgrade_UnifySameDomain(work, True, True, True)
+    unify.SetLinearTolerance(tol)
+    unify.Build()
+    work = unify.Shape()
+    lineage = _advance_lineage_history(kernel, prev, work, lineage, unify.History())
+    return work, lineage
+
+
+def _compose_boolean_history(
+    kernel: OcctKernel,
+    builder,
+    result,
+    healed_sources: Sequence[tuple[object, dict[int, set[FaceId]]]],
+) -> dict[FaceId, tuple[FaceId, ...]]:
+    faces = _subshapes(result, "face")
+    output: dict[FaceId, set[FaceId]] = {
+        FaceId(kernel._register(kernel._faces, f)): set() for f in faces
+    }
+    by_index = {kernel._reverse.FindIndex(kernel._faces[h]): h for h in output}
+
+    def record(item, ancestors: set[FaceId]) -> None:
+        if item.ShapeType() == TopAbs_FACE:
+            dest = by_index.get(kernel._reverse.FindIndex(item))
+            if dest is not None:
+                output[dest].update(ancestors)
+
+    for healed_shape, src_lineage in healed_sources:
+        for face in _subshapes(healed_shape, "face"):
+            anc = src_lineage.get(kernel._reverse.FindIndex(face))
+            if not anc:
+                continue
+            record(face, anc)
+            for items in (builder.Modified(face), builder.Generated(face)):
+                for item in items:
+                    record(item, anc)
+    return {k: tuple(sorted(v)) for k, v in output.items() if v}
+
+
 def boolean(
     kernel: OcctKernel,
     op: Literal["union", "cut", "intersect"],
@@ -357,6 +539,7 @@ def boolean(
     fuzzy_tol: float = 0.0,
     glue: GlueMode = "off",
     simplify: bool = False,
+    allow_fallback: bool = True,
 ) -> ShapeId:
     if op not in _BOOLEAN_BUILDERS:
         raise KernelError("INVALID_INPUT", "boolean", f"Unknown boolean op {op!r}")
@@ -366,19 +549,181 @@ def boolean(
 
     base = kernel._shapes[target]
     cutters = [kernel._shapes[t] for t in tools]
-    builder = _BOOLEAN_BUILDERS[op]()
-    builder.SetNonDestructive(True)
-    builder.SetRunParallel(True)
-    builder.SetGlue(glue_enum)
-    if fuzzy > 0.0:
-        builder.SetFuzzyValue(fuzzy)
-    builder.SetArguments(_shape_list([base]))
-    builder.SetTools(_shape_list(cutters))
-    builder.Build()
-    _require(builder.IsDone(), "Boolean operation did not complete")
-    if simplify:
-        builder.SimplifyResult(True, True, 1e-5)
-    return kernel._feature(builder, [base, *cutters])
+    expect_solid = (
+        bool(_subshapes(base, "solid"))
+        and all(bool(_subshapes(c, "solid")) for c in cutters)
+        and BRepCheck_Analyzer(base).IsValid()
+        and all(BRepCheck_Analyzer(c).IsValid() for c in cutters)
+    )
+
+    primary_reason = ""
+    primary_nonmanifold_fallback = None
+    try:
+        builder, result, primary_reason = _run_boolean_once(
+            op,
+            base,
+            cutters,
+            fuzzy_tol=fuzzy,
+            glue_enum=glue_enum,
+            simplify=simplify,
+            expect_solid=expect_solid,
+            require_manifold=True,
+        )
+        if builder is not None and result is not None and not primary_reason:
+            return kernel._feature(builder, [base, *cutters], result=result)
+        # If primary completed with a BRepCheck-valid closed-shell shape whose only
+        # issue is non-manifold contact (e.g. tangent solids), preserve it to return
+        # unchanged if all manifold recovery stages also fail.
+        if (
+            primary_reason == "Boolean produced non-manifold edges"
+            and allow_fallback
+            and builder is not None
+            and result is not None
+        ):
+            ok_nm, _ = _check_boolean_shape(
+                result, expect_solid, require_manifold=False
+            )
+            if ok_nm:
+                primary_nonmanifold_fallback = (builder, result)
+    except _OCCT_ERRORS as exc:
+        primary_reason = str(exc) or type(exc).__name__
+
+    if not allow_fallback:
+        raise KernelError("BOOLEAN_FAILED", "boolean", primary_reason)
+
+    original_params = {"fuzzy_tol": fuzzy, "glue": glue, "simplify": bool(simplify)}
+    attempted: list[str] = ["primary"]
+    all_empty = primary_reason == "Empty result"
+
+    # Stage 1: Fuzzy tolerance escalation.
+    for ft in _BOOLEAN_FUZZY_STAGES:
+        if ft <= fuzzy:
+            continue
+        strategy = f"fuzzy_tol_{ft:g}"
+        attempted.append(strategy)
+        try:
+            b, res, reason = _run_boolean_once(
+                op,
+                base,
+                cutters,
+                fuzzy_tol=ft,
+                glue_enum=glue_enum,
+                simplify=simplify,
+                expect_solid=expect_solid,
+                require_manifold=True,
+            )
+            if b is not None and res is not None and not reason:
+                kernel._record_fallback(
+                    FallbackRecord(
+                        op=f"boolean:{op}",
+                        strategy=strategy,
+                        reason=primary_reason,
+                        original_params=original_params,
+                        applied_params={
+                            "fuzzy_tol": ft,
+                            "glue": glue,
+                            "simplify": bool(simplify),
+                        },
+                        geometry_changed=False,
+                    )
+                )
+                return kernel._feature(b, [base, *cutters], result=res)
+            all_empty = all_empty and (reason == "Empty result")
+        except _OCCT_ERRORS:
+            all_empty = False
+
+    # Stage 2: Glue-shift mode for coplanar / touching solids.
+    # BOPAlgo_GlueShift assumes non-overlapping interiors (safe for union of touching
+    # solids, not for subtracting overlapping cutters), so only use it on union and
+    # verify no self-intersection.
+    if op == "union":
+        glue_ft = max(fuzzy, 1e-4)
+        attempted.append("glue_shift")
+        try:
+            b, res, reason = _run_boolean_once(
+                op,
+                base,
+                cutters,
+                fuzzy_tol=glue_ft,
+                glue_enum=BOPAlgo_GlueShift,
+                simplify=simplify,
+                expect_solid=expect_solid,
+                require_manifold=True,
+                check_self_inter=expect_solid,
+            )
+            if b is not None and res is not None and not reason:
+                kernel._record_fallback(
+                    FallbackRecord(
+                        op=f"boolean:{op}",
+                        strategy="glue_shift",
+                        reason=primary_reason,
+                        original_params=original_params,
+                        applied_params={
+                            "fuzzy_tol": glue_ft,
+                            "glue": "shift",
+                            "simplify": bool(simplify),
+                        },
+                        geometry_changed=False,
+                    )
+                )
+                return kernel._feature(b, [base, *cutters], result=res)
+            all_empty = all_empty and (reason == "Empty result")
+        except _OCCT_ERRORS:
+            all_empty = False
+
+    # Stage 3: Pre-heal copies + retry with simplify.
+    heal_ft = max(fuzzy, 1e-4)
+    attempted.append("pre_heal_and_simplify")
+    try:
+        healed_base, base_lin = _pre_heal_for_boolean(kernel, base, tol=1e-4)
+        healed_tools_pairs = [
+            _pre_heal_for_boolean(kernel, c, tol=1e-4) for c in cutters
+        ]
+        healed_cutters = [h for h, _ in healed_tools_pairs]
+        b, res, reason = _run_boolean_once(
+            op,
+            healed_base,
+            healed_cutters,
+            fuzzy_tol=heal_ft,
+            glue_enum=glue_enum,
+            simplify=True,
+            expect_solid=expect_solid,
+            require_manifold=True,
+        )
+        if b is not None and res is not None and not reason:
+            kernel._record_fallback(
+                FallbackRecord(
+                    op=f"boolean:{op}",
+                    strategy="pre_heal_and_simplify",
+                    reason=primary_reason,
+                    original_params=original_params,
+                    applied_params={
+                        "fuzzy_tol": heal_ft,
+                        "glue": glue,
+                        "simplify": True,
+                        "pre_healed": True,
+                    },
+                    geometry_changed=False,
+                )
+            )
+            history = _compose_boolean_history(
+                kernel, b, res, [(healed_base, base_lin), *healed_tools_pairs]
+            )
+            return kernel._store(res, history)
+        all_empty = all_empty and (reason == "Empty result")
+    except _OCCT_ERRORS:
+        all_empty = False
+
+    if primary_nonmanifold_fallback is not None:
+        b_nm, res_nm = primary_nonmanifold_fallback
+        return kernel._feature(b_nm, [base, *cutters], result=res_nm)
+
+    suffix = "Empty result" if all_empty else primary_reason
+    raise KernelError(
+        "BOOLEAN_FAILED",
+        "boolean",
+        f"Boolean '{op}' failed after strategies {attempted}: {suffix}",
+    )
 
 
 def split(
@@ -1046,6 +1391,163 @@ def wrap_cylinder(
     return kernel._store(solid)
 
 
+def _face_geom_info(face) -> tuple[str, Vec3 | None, Vec3, BBox]:
+    """Extract (geom_type, unit_normal_or_axis, centroid, bbox) for correspondence matching."""
+    surface = BRepAdaptor_Surface(face)
+    geom = surface.GetType().name.removeprefix("GeomAbs_").lower()
+    axis: Vec3 | None = None
+    if geom == "plane":
+        axis = tuple(float(c) for c in _normal(face).Coord())
+    elif geom in ("cylinder", "cone", "sphere", "torus"):
+        analytic = getattr(surface, geom.capitalize())()
+        axis = tuple(float(c) for c in analytic.Position().Direction().Coord())
+    else:
+        geom = "nurbs"
+        with suppress(*_OCCT_ERRORS):
+            u_mid = 0.5 * (surface.FirstUParameter() + surface.LastUParameter())
+            v_mid = 0.5 * (surface.FirstVParameter() + surface.LastVParameter())
+            sl = BRepLProp_SLProps(surface, u_mid, v_mid, 1, 1e-7)
+            if sl.IsNormalDefined():
+                n = sl.Normal()
+                if face.Orientation() == TopAbs_REVERSED:
+                    n.Reverse()
+                axis = tuple(float(c) for c in n.Coord())
+    centroid = tuple(float(c) for c in _props(face, "face").CentreOfMass().Coord())
+    return geom, axis, centroid, _bbox(face)
+
+
+def _bboxes_overlap(a: BBox, b: BBox, pad: float) -> bool:
+    return all(
+        a.min_pt[i] <= b.max_pt[i] + pad and b.min_pt[i] <= a.max_pt[i] + pad
+        for i in range(3)
+    )
+
+
+def _advance_lineage_reshape(
+    kernel: OcctKernel,
+    prev_shape,
+    next_shape,
+    lineage: dict[int, set[FaceId]],
+    context,
+) -> dict[int, set[FaceId]]:
+    next_faces = _subshapes(next_shape, "face")
+    next_indices = {kernel._reverse.Add(f) for f in next_faces}
+    updated: dict[int, set[FaceId]] = {}
+    for f in _subshapes(prev_shape, "face"):
+        anc = lineage.get(kernel._reverse.FindIndex(f))
+        if not anc:
+            continue
+        f_idx = kernel._reverse.FindIndex(f)
+        if f_idx in next_indices:
+            updated.setdefault(f_idx, set()).update(anc)
+        if context is not None:
+            with suppress(*_OCCT_ERRORS):
+                mapped = context.Apply(f)
+                if mapped is not None and not mapped.IsNull():
+                    for mf in _subshapes(mapped, "face"):
+                        m_idx = kernel._reverse.FindIndex(mf)
+                        if m_idx in next_indices:
+                            updated.setdefault(m_idx, set()).update(anc)
+    return updated
+
+
+def _advance_lineage_sewing(
+    kernel: OcctKernel,
+    prev_shape,
+    next_shape,
+    lineage: dict[int, set[FaceId]],
+    sewer: BRepBuilderAPI_Sewing,
+) -> dict[int, set[FaceId]]:
+    next_faces = _subshapes(next_shape, "face")
+    next_indices = {kernel._reverse.Add(f) for f in next_faces}
+    updated: dict[int, set[FaceId]] = {}
+    for f in _subshapes(prev_shape, "face"):
+        anc = lineage.get(kernel._reverse.FindIndex(f))
+        if not anc:
+            continue
+        f_idx = kernel._reverse.FindIndex(f)
+        if f_idx in next_indices:
+            updated.setdefault(f_idx, set()).update(anc)
+        for accessor in (sewer.ModifiedSubShape, sewer.Modified):
+            with suppress(*_OCCT_ERRORS):
+                mapped = accessor(f)
+                if mapped is not None and not mapped.IsNull():
+                    for mf in _subshapes(mapped, "face"):
+                        m_idx = kernel._reverse.FindIndex(mf)
+                        if m_idx in next_indices:
+                            updated.setdefault(m_idx, set()).update(anc)
+    return updated
+
+
+def _advance_lineage_history(
+    kernel: OcctKernel,
+    prev_shape,
+    next_shape,
+    lineage: dict[int, set[FaceId]],
+    history,
+) -> dict[int, set[FaceId]]:
+    next_faces = _subshapes(next_shape, "face")
+    next_indices = {kernel._reverse.Add(f) for f in next_faces}
+    updated: dict[int, set[FaceId]] = {}
+    for f in _subshapes(prev_shape, "face"):
+        anc = lineage.get(kernel._reverse.FindIndex(f))
+        if not anc:
+            continue
+        if history is not None:
+            with suppress(*_OCCT_ERRORS):
+                for items in (history.Modified(f), history.Generated(f)):
+                    for item in items:
+                        for mf in _subshapes(item, "face"):
+                            m_idx = kernel._reverse.FindIndex(mf)
+                            if m_idx in next_indices:
+                                updated.setdefault(m_idx, set()).update(anc)
+                if not history.IsRemoved(f):
+                    f_idx = kernel._reverse.FindIndex(f)
+                    if f_idx in next_indices:
+                        updated.setdefault(f_idx, set()).update(anc)
+        else:
+            f_idx = kernel._reverse.FindIndex(f)
+            if f_idx in next_indices:
+                updated.setdefault(f_idx, set()).update(anc)
+    return updated
+
+
+def _match_face_geometrically(
+    out_face,
+    input_meta: Sequence[tuple[FaceId, str, Vec3 | None, Vec3, BBox]],
+    tol: float,
+) -> tuple[FaceId, ...]:
+    """Resolve missing provenance by geometric correspondence."""
+    geom, axis, centroid, bbox = _face_geom_info(out_face)
+    pad = max(tol * 10.0, 1e-3)
+
+    def aligned(src_axis: Vec3 | None, *, oriented: bool) -> bool:
+        if axis is None or src_axis is None:
+            return True
+        dot = axis[0] * src_axis[0] + axis[1] * src_axis[1] + axis[2] * src_axis[2]
+        return dot >= 0.98 if oriented else abs(dot) >= 0.98
+
+    same_type = [m for m in input_meta if m[1] == geom]
+    oriented_matches = [
+        m for m in same_type if aligned(m[2], oriented=(geom == "plane"))
+    ]
+    if not oriented_matches and geom == "plane":
+        oriented_matches = [m for m in same_type if aligned(m[2], oriented=False)]
+
+    overlapping = [m for m in oriented_matches if _bboxes_overlap(bbox, m[4], pad)]
+    if overlapping:
+        return tuple(sorted(m[0] for m in overlapping))
+    if oriented_matches:
+        best = min(oriented_matches, key=lambda m: math.dist(centroid, m[3]))
+        return (best[0],)
+
+    # Final fallback: closest overlapping input face regardless of geom_type change.
+    any_overlap = [m for m in input_meta if _bboxes_overlap(bbox, m[4], pad)]
+    pool = any_overlap or list(input_meta)
+    best = min(pool, key=lambda m: math.dist(centroid, m[3]))
+    return (best[0],)
+
+
 def heal(
     kernel: OcctKernel,
     shape: ShapeId,
@@ -1060,33 +1562,52 @@ def heal(
         raise KernelError("INVALID_INPUT", "heal", f"Unknown shape handle {shape}")
     work = kernel._shapes[shape]
 
+    input_faces = _subshapes(work, "face")
+    input_meta: list[tuple[FaceId, str, Vec3 | None, Vec3, BBox]] = []
+    lineage: dict[int, set[FaceId]] = {}
+    for face in input_faces:
+        fid = FaceId(kernel._register(kernel._faces, face))
+        lineage.setdefault(kernel._reverse.Add(face), set()).add(fid)
+        input_meta.append((fid, *_face_geom_info(face)))
+
     if sew:
+        prev = work
         sewer = BRepBuilderAPI_Sewing(tol)
         sewer.Add(work)
         sewer.Perform()
         work = sewer.SewedShape()
+        lineage = _advance_lineage_sewing(kernel, prev, work, lineage, sewer)
 
+    prev = work
     fixer = ShapeFix_Shape(work)
     fixer.SetPrecision(tol)
     fixer.Perform()
     work = fixer.Shape()
+    lineage = _advance_lineage_reshape(kernel, prev, work, lineage, fixer.Context())
 
     if fix_small_faces:
+        prev = work
         small = ShapeFix_FixSmallFace()
         small.Init(work)
         small.SetPrecision(tol)
         small.Perform()
         work = small.Shape()
+        lineage = _advance_lineage_reshape(kernel, prev, work, lineage, small.Context())
 
     if unify_same_domain:
+        prev = work
         unify = ShapeUpgrade_UnifySameDomain(work, True, True, True)
         unify.SetLinearTolerance(tol)
         unify.Build()
         work = unify.Shape()
+        lineage = _advance_lineage_history(
+            kernel, prev, work, lineage, unify.History()
+        )
 
     solids = _subshapes(work, "solid")
     if solids:
         fixed_solids = []
+        solid_lineage: dict[int, set[FaceId]] = {}
         for solid in solids:
             sf = ShapeFix_Solid(solid)
             sf.SetPrecision(tol)
@@ -1094,6 +1615,11 @@ def heal(
             fixed = sf.Solid()
             if _props(fixed, "solid").Mass() < 0.0:
                 fixed = TopoDS.Solid(fixed.Reversed())
+            step_lin = _advance_lineage_reshape(
+                kernel, solid, fixed, lineage, sf.Context()
+            )
+            for idx, anc in step_lin.items():
+                solid_lineage.setdefault(idx, set()).update(anc)
             fixed_solids.append(fixed)
         if len(fixed_solids) == 1:
             work = fixed_solids[0]
@@ -1104,9 +1630,12 @@ def heal(
             for s in fixed_solids:
                 builder.Add(compound, s)
             work = compound
+        lineage = solid_lineage
     elif sew:
         closed_shells = [
-            s for s in _subshapes(work, "shell") if _occt_surfaces._is_closed_manifold_shell(s)
+            s
+            for s in _subshapes(work, "shell")
+            if _occt_surfaces._is_closed_manifold_shell(s)
         ]
         # Also wrap any standalone closed face (e.g. sphere unwrapped by Sewing).
         free_faces = TopExp_Explorer(work, TopAbs_FACE, TopAbs_SHELL)
@@ -1126,12 +1655,26 @@ def heal(
             free_faces.Next()
 
         all_shells = _subshapes(work, "shell")
-        if closed_shells and len(closed_shells) >= len(all_shells) and not open_free_faces:
+        if (
+            closed_shells
+            and len(closed_shells) >= len(all_shells)
+            and not open_free_faces
+        ):
             work = _occt_surfaces._build_solids_from_closed_shells(
                 closed_shells, tolerance=tol, op="heal"
             )
 
-    return kernel._store(work)
+    out_faces = _subshapes(work, "face")
+    history: dict[FaceId, tuple[FaceId, ...]] = {}
+    for out_face in out_faces:
+        out_fid = FaceId(kernel._register(kernel._faces, out_face))
+        anc = lineage.get(kernel._reverse.FindIndex(out_face))
+        if anc:
+            history[out_fid] = tuple(sorted(anc))
+        elif input_meta:
+            history[out_fid] = _match_face_geometrically(out_face, input_meta, tol)
+
+    return kernel._store(work, history if history else None)
 
 
 def defeature(

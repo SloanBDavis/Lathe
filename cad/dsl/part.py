@@ -422,19 +422,19 @@ class Part:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> Part:
         tools = [p.shape_id for p in others]
-        if fuzzy_tol != 0.0 or glue != "off" or simplify:
-            shape = _kernel().boolean(
-                op,
-                self.shape_id,
-                tools,
-                fuzzy_tol=fuzzy_tol,
-                glue=glue,
-                simplify=simplify,
-            )
-        else:
-            shape = _kernel().boolean(op, self.shape_id, tools)
+        kwargs: dict[str, object] = {}
+        if fuzzy_tol != 0.0:
+            kwargs["fuzzy_tol"] = fuzzy_tol
+        if glue != "off":
+            kwargs["glue"] = glue
+        if simplify:
+            kwargs["simplify"] = simplify
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        shape = _kernel().boolean(op, self.shape_id, tools, **kwargs)
         return self._modified(op, shape, tools)
 
     def union(
@@ -443,9 +443,15 @@ class Part:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> Part:
         return self._boolean(
-            "union", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+            "union",
+            others,
+            fuzzy_tol=fuzzy_tol,
+            glue=glue,
+            simplify=simplify,
+            allow_fallback=allow_fallback,
         )
 
     def cut(
@@ -454,9 +460,15 @@ class Part:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> Part:
         return self._boolean(
-            "cut", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+            "cut",
+            others,
+            fuzzy_tol=fuzzy_tol,
+            glue=glue,
+            simplify=simplify,
+            allow_fallback=allow_fallback,
         )
 
     def intersect(
@@ -465,9 +477,15 @@ class Part:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> Part:
         return self._boolean(
-            "intersect", others, fuzzy_tol=fuzzy_tol, glue=glue, simplify=simplify
+            "intersect",
+            others,
+            fuzzy_tol=fuzzy_tol,
+            glue=glue,
+            simplify=simplify,
+            allow_fallback=allow_fallback,
         )
 
     __or__ = union
@@ -567,13 +585,17 @@ class Part:
         radius: float,
         *,
         fillet_shape: FilletShape = "rational",
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> Part:
+        kwargs: dict[str, object] = {}
         if fillet_shape != "rational":
-            shape = _kernel().fillet(
-                self.shape_id, _ids(edges), radius, fillet_shape=fillet_shape
-            )
-        else:
-            shape = _kernel().fillet(self.shape_id, _ids(edges), radius)
+            kwargs["fillet_shape"] = fillet_shape
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        if allow_radius_fallback:
+            kwargs["allow_radius_fallback"] = allow_radius_fallback
+        shape = _kernel().fillet(self.shape_id, _ids(edges), radius, **kwargs)
         return self._modified("fillet", shape)
 
     def fillet_variable(
@@ -612,17 +634,17 @@ class Part:
         d2: float | None = None,
         *,
         ref_face: int | EntityDescriptor | None = None,
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> Part:
+        kwargs: dict[str, object] = {}
         if ref_face is not None:
-            shape = _kernel().chamfer(
-                self.shape_id,
-                _ids(edges),
-                d1,
-                d2,
-                ref_face=FaceId(_entity_id(ref_face)),
-            )
-        else:
-            shape = _kernel().chamfer(self.shape_id, _ids(edges), d1, d2)
+            kwargs["ref_face"] = FaceId(_entity_id(ref_face))
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        if allow_radius_fallback:
+            kwargs["allow_radius_fallback"] = allow_radius_fallback
+        shape = _kernel().chamfer(self.shape_id, _ids(edges), d1, d2, **kwargs)
         return self._modified("chamfer", shape)
 
     def chamfer_angle(
@@ -650,17 +672,16 @@ class Part:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> Part:
-        if join != "arc" or tolerance != 1e-5:
-            shape = _kernel().shell(
-                self.shape_id,
-                _ids(open_faces),
-                thickness,
-                join=join,
-                tolerance=tolerance,
-            )
-        else:
-            shape = _kernel().shell(self.shape_id, _ids(open_faces), thickness)
+        kwargs: dict[str, object] = {}
+        if join != "arc":
+            kwargs["join"] = join
+        if tolerance != 1e-5:
+            kwargs["tolerance"] = tolerance
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        shape = _kernel().shell(self.shape_id, _ids(open_faces), thickness, **kwargs)
         return self._modified("shell", shape)
 
     def offset_3d(
@@ -669,12 +690,14 @@ class Part:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> Part:
+        kwargs: dict[str, object] = {"join": join, "tolerance": tolerance}
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
         return self._modified(
             "offset_3d",
-            _kernel().offset_3d(
-                self.shape_id, distance, join=join, tolerance=tolerance
-            ),
+            _kernel().offset_3d(self.shape_id, distance, **kwargs),
         )
 
     def thicken(
@@ -684,16 +707,18 @@ class Part:
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> Part:
+        kwargs: dict[str, object] = {
+            "symmetric": symmetric,
+            "join": join,
+            "tolerance": tolerance,
+        }
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
         return self._modified(
             "thicken",
-            _kernel().thicken(
-                self.shape_id,
-                thickness,
-                symmetric=symmetric,
-                join=join,
-                tolerance=tolerance,
-            ),
+            _kernel().thicken(self.shape_id, thickness, **kwargs),
         )
 
     def draft(

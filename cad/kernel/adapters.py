@@ -38,6 +38,7 @@ from .protocol import (
     EntityDescriptor,
     ExportMeshOptions,
     FaceId,
+    FallbackRecord,
     FilletShape,
     FillingContinuity,
     GlueMode,
@@ -116,6 +117,15 @@ class _NativeAdapter:
         if hasattr(self._native, "last_face_history"):
             return self._native.last_face_history()
         return None
+
+    def fallbacks(self) -> list[FallbackRecord]:
+        if hasattr(self._native, "fallbacks"):
+            return list(self._native.fallbacks())
+        return []
+
+    def clear_fallbacks(self) -> None:
+        if hasattr(self._native, "clear_fallbacks"):
+            self._native.clear_fallbacks()
 
     def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId:
         return self._call("make_wire", curves, plane)
@@ -355,6 +365,7 @@ class _NativeAdapter:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         kwargs: dict[str, object] = {}
         if fuzzy_tol != 0.0:
@@ -363,6 +374,8 @@ class _NativeAdapter:
             kwargs["glue"] = glue
         if simplify:
             kwargs["simplify"] = simplify
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
         return self._call("boolean", op, target, tools, **kwargs)
 
     def split(
@@ -459,12 +472,17 @@ class _NativeAdapter:
         radius: float,
         *,
         fillet_shape: FilletShape = "rational",
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
+        kwargs: dict[str, object] = {}
         if fillet_shape != "rational":
-            return self._call(
-                "fillet", shape, edges, radius, fillet_shape=fillet_shape
-            )
-        return self._call("fillet", shape, edges, radius)
+            kwargs["fillet_shape"] = fillet_shape
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        if allow_radius_fallback:
+            kwargs["allow_radius_fallback"] = allow_radius_fallback
+        return self._call("fillet", shape, edges, radius, **kwargs)
 
     def fillet_variable(
         self,
@@ -485,10 +503,17 @@ class _NativeAdapter:
         d2: float | None = None,
         *,
         ref_face: FaceId | None = None,
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
+        kwargs: dict[str, object] = {}
         if ref_face is not None:
-            return self._call("chamfer", shape, edges, d1, d2, ref_face=ref_face)
-        return self._call("chamfer", shape, edges, d1, d2)
+            kwargs["ref_face"] = ref_face
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        if allow_radius_fallback:
+            kwargs["allow_radius_fallback"] = allow_radius_fallback
+        return self._call("chamfer", shape, edges, d1, d2, **kwargs)
 
     def chamfer_angle(
         self,
@@ -508,12 +533,15 @@ class _NativeAdapter:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         kwargs: dict[str, object] = {}
         if join != "arc":
             kwargs["join"] = join
         if tolerance != 1e-5:
             kwargs["tolerance"] = tolerance
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
         return self._call("shell", shape, open_faces, thickness, **kwargs)
 
     def offset_3d(
@@ -523,8 +551,12 @@ class _NativeAdapter:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
-        return self._call("offset_3d", shape, distance, join=join, tolerance=tolerance)
+        kwargs: dict[str, object] = {"join": join, "tolerance": tolerance}
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        return self._call("offset_3d", shape, distance, **kwargs)
 
     def thicken(
         self,
@@ -534,15 +566,16 @@ class _NativeAdapter:
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> ShapeId:
-        return self._call(
-            "thicken",
-            target,
-            thickness,
-            symmetric=symmetric,
-            join=join,
-            tolerance=tolerance,
-        )
+        kwargs: dict[str, object] = {
+            "symmetric": symmetric,
+            "join": join,
+            "tolerance": tolerance,
+        }
+        if not allow_fallback:
+            kwargs["allow_fallback"] = allow_fallback
+        return self._call("thicken", target, thickness, **kwargs)
 
     def draft(
         self,

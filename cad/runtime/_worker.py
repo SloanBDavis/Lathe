@@ -29,6 +29,7 @@ from .models import (
     BuildReport,
     BuildStageError,
     CameraSpec,
+    FallbackReport,
     InterferenceReport,
     SectionPlaneSpec,
 )
@@ -563,6 +564,18 @@ def main():
             with build_context(kernel, model_file=report.model_path) as ctx:
                 value = _execute(ctx, config, report)
         finally:
+            if hasattr(kernel, "fallbacks"):
+                report.fallbacks = [
+                    FallbackReport(
+                        op=rec.op,
+                        strategy=rec.strategy,
+                        reason=rec.reason,
+                        original_params=dict(rec.original_params),
+                        applied_params=dict(rec.applied_params),
+                        geometry_changed=bool(rec.geometry_changed),
+                    )
+                    for rec in kernel.fallbacks()
+                ]
             kernel.close()
     # A script can also raise SystemExit. Preserve its location for the caller.
     except BaseException as exc:  # noqa: BLE001

@@ -72,6 +72,7 @@ from .protocol import (
     EntityDescriptor,
     ExportMeshOptions,
     FaceId,
+    FallbackRecord,
     FilletShape,
     FillingContinuity,
     GlueMode,
@@ -285,6 +286,7 @@ class OcctKernel:
         self._reverse = ShapeMap()
         self._ids = {}
         self._history = None
+        self._fallbacks: list[FallbackRecord] = []
 
     def close(self) -> None:
         for arena in (
@@ -299,6 +301,16 @@ class OcctKernel:
             arena.clear()
         self._reverse.Clear()
         self._history = None
+        self._fallbacks.clear()
+
+    def _record_fallback(self, record: FallbackRecord) -> None:
+        self._fallbacks.append(record)
+
+    def fallbacks(self) -> list[FallbackRecord]:
+        return list(self._fallbacks)
+
+    def clear_fallbacks(self) -> None:
+        self._fallbacks.clear()
 
     def capabilities(self) -> KernelCapabilities:
         return KernelCapabilities(
@@ -690,6 +702,7 @@ class OcctKernel:
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         return _occt_bop.boolean(
             self,
@@ -699,6 +712,7 @@ class OcctKernel:
             fuzzy_tol=fuzzy_tol,
             glue=glue,
             simplify=simplify,
+            allow_fallback=allow_fallback,
         )
 
     @_operation("BOOLEAN_FAILED")
@@ -817,9 +831,17 @@ class OcctKernel:
         radius: float,
         *,
         fillet_shape: FilletShape = "rational",
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
         return _occt_features.fillet(
-            self, shape, edges, radius, fillet_shape=fillet_shape
+            self,
+            shape,
+            edges,
+            radius,
+            fillet_shape=fillet_shape,
+            allow_fallback=allow_fallback,
+            allow_radius_fallback=allow_radius_fallback,
         )
 
     @_operation("FILLET_FAILED")
@@ -843,8 +865,19 @@ class OcctKernel:
         d2: float | None = None,
         *,
         ref_face: FaceId | None = None,
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId:
-        return _occt_features.chamfer(self, shape, edges, d1, d2, ref_face=ref_face)
+        return _occt_features.chamfer(
+            self,
+            shape,
+            edges,
+            d1,
+            d2,
+            ref_face=ref_face,
+            allow_fallback=allow_fallback,
+            allow_radius_fallback=allow_radius_fallback,
+        )
 
     @_operation("FILLET_FAILED")
     def chamfer_angle(
@@ -868,10 +901,17 @@ class OcctKernel:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         """Positive wall thickness offsets inward, negative outward."""
         return _occt_features.shell(
-            self, shape, open_faces, thickness, join=join, tolerance=tolerance
+            self,
+            shape,
+            open_faces,
+            thickness,
+            join=join,
+            tolerance=tolerance,
+            allow_fallback=allow_fallback,
         )
 
     @_operation("SHELL_FAILED")
@@ -882,9 +922,15 @@ class OcctKernel:
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         return _occt_features.offset_3d(
-            self, shape, distance, join=join, tolerance=tolerance
+            self,
+            shape,
+            distance,
+            join=join,
+            tolerance=tolerance,
+            allow_fallback=allow_fallback,
         )
 
     @_operation("SHELL_FAILED")
@@ -896,6 +942,7 @@ class OcctKernel:
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> ShapeId:
         return _occt_features.thicken(
             self,
@@ -904,6 +951,7 @@ class OcctKernel:
             symmetric=symmetric,
             join=join,
             tolerance=tolerance,
+            allow_fallback=allow_fallback,
         )
 
     @_operation()

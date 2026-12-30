@@ -6,7 +6,7 @@ import hashlib
 import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import Literal, NewType, Protocol
+from typing import Any, Literal, NewType, Protocol
 
 import numpy as np
 
@@ -376,6 +376,16 @@ KernelErrorCode = Literal[
 ]
 
 
+@dataclass(frozen=True)
+class FallbackRecord:
+    op: str
+    strategy: str
+    reason: str
+    original_params: dict[str, Any] = field(default_factory=dict)
+    applied_params: dict[str, Any] = field(default_factory=dict)
+    geometry_changed: bool = False
+
+
 class KernelError(Exception):
     def __init__(
         self,
@@ -383,12 +393,14 @@ class KernelError(Exception):
         op: str,
         message: str,
         entity_ids: Sequence[int] = (),
+        details: Mapping[str, Any] | None = None,
     ):
         super().__init__(f"[{code}] {op}: {message}")
         self.code = code
         self.op = op
         self.message = message
         self.entity_ids = tuple(entity_ids)
+        self.details: dict[str, Any] = dict(details or {})
 
 
 class Kernel(Protocol):
@@ -396,6 +408,8 @@ class Kernel(Protocol):
 
     def capabilities(self) -> KernelCapabilities: ...
     def close(self) -> None: ...  # frees native arena
+    def fallbacks(self) -> list[FallbackRecord]: ...
+    def clear_fallbacks(self) -> None: ...
 
     # 1. 2D & 3D Wire / Face Construction
     def make_wire(self, curves: Sequence[Curve2D], plane: Plane) -> WireId: ...
@@ -537,6 +551,7 @@ class Kernel(Protocol):
         fuzzy_tol: float = 0.0,
         glue: GlueMode = "off",
         simplify: bool = False,
+        allow_fallback: bool = True,
     ) -> ShapeId: ...
     def split(
         self,
@@ -608,6 +623,8 @@ class Kernel(Protocol):
         radius: float,
         *,
         fillet_shape: FilletShape = "rational",
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId: ...
     def fillet_variable(
         self,
@@ -626,6 +643,8 @@ class Kernel(Protocol):
         d2: float | None = None,
         *,
         ref_face: FaceId | None = None,
+        allow_fallback: bool = True,
+        allow_radius_fallback: bool = False,
     ) -> ShapeId: ...
     def chamfer_angle(
         self,
@@ -643,6 +662,7 @@ class Kernel(Protocol):
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId: ...
     def offset_3d(
         self,
@@ -651,6 +671,7 @@ class Kernel(Protocol):
         *,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-5,
+        allow_fallback: bool = True,
     ) -> ShapeId: ...
     def thicken(
         self,
@@ -660,6 +681,7 @@ class Kernel(Protocol):
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> ShapeId: ...
     def draft(
         self,
