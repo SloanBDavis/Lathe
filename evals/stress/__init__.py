@@ -8,6 +8,7 @@ from .schema import (
     StressCategory,
     StressCategorySummary,
     StressKernelSummary,
+    StressKind,
     StressScorecard,
     StressStatus,
 )
@@ -19,6 +20,7 @@ __all__ = [
     "StressCategory",
     "StressCategorySummary",
     "StressKernelSummary",
+    "StressKind",
     "StressScorecard",
     "StressStatus",
     "diff_stress_scorecards",

@@ -437,6 +437,20 @@ def _has_non_topological_edge_contact(
     return False
 
 
+def _pierces_face(body, mesh, eps=1e-7):
+    """Use Manifold's spatial index to test open edge segments against triangles."""
+    segments = mesh.vertices[mesh.edges_unique]
+    lengths = np.linalg.norm(segments[:, 1] - segments[:, 0], axis=1)
+    for (start, end), length in zip(segments, lengths):
+        # RayHit.distance is fractional. Ignore the incident vertex fans and
+        # numerical hits on faces containing the full edge.
+        for hit in body.ray_cast(start, end):
+            if (min(hit.distance, 1 - hit.distance) * length > eps
+                    and abs(np.dot(hit.normal, end - start)) > eps):
+                return True
+    return False
+
+
 def _loop_normal(points):
     centered = points - points.mean(axis=0)
     return np.cross(centered, np.roll(centered, -1, axis=0)).sum(axis=0)
@@ -1371,7 +1385,7 @@ class ManifoldKernel:
         issues = []
         if not closed:
             issues.append(f"Mesh is not closed ({body.status()})")
-        if not body.volume() > 0:
+        if not math.isfinite(body.volume()) or not body.volume() > 0:
             issues.append("Nonpositive volume")
         if len(mesh.vertices) > 0:
             pts = np.round(mesh.vertices, 7) + 0.0
@@ -1386,6 +1400,9 @@ class ManifoldKernel:
                 closed = False
             elif _has_non_topological_edge_contact(mesh):
                 issues.append("Non-manifold edge contact detected")
+                closed = False
+            elif _pierces_face(body, mesh):
+                issues.append("Self-intersection: edge pierces face")
                 closed = False
         if count == 0:
             issues.append("No solids")
