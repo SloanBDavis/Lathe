@@ -9,7 +9,7 @@ reported and gated.
 import difflib
 import itertools
 import os
-from math import atan2, degrees, hypot
+from math import atan2, degrees, hypot, isfinite
 from pathlib import Path
 from typing import Any
 
@@ -73,6 +73,9 @@ def _load_shapes(model_path: Path, overrides=None):
             else:
                 parts = {}
             shapes = {n: p.shape_id for n, p in parts.items()}
+    except Exception:
+        kernel.close()
+        raise
     finally:
         os.chdir(cwd)
     return kernel, shapes
@@ -109,6 +112,36 @@ def _changed_lines(before, after):
     return sum(line.startswith(("+", "-")) for line in list(diff)[2:])
 
 
+def _distance(kernel, shapes, a, b):
+    value = kernel.min_distance(shapes[a], shapes[b]).distance
+    if not isfinite(value) or value < 0:
+        raise ValueError(f"Invalid distance {a}|{b}: {value}")
+    return value
+
+
+def _axis_gap(kernel, shape, x, y, lo, hi):
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+
+    axis = BRepBuilderAPI_MakeEdge(gp_Pnt(x, y, lo), gp_Pnt(x, y, hi)).Edge()
+    query = BRepExtrema_DistShapeShape(kernel._shapes[shape], axis)
+    if not query.IsDone() or not isfinite(query.Value()):
+        raise ValueError(f"Axis distance failed at {(x, y)}")
+    return query.Value()
+
+
+def _pins(bodies, planet, gear_z0, gear_z1):
+    x, y = _xy_center(bodies[planet])
+    return [
+        n for n, b in bodies.items() if n != planet
+        and hypot(b.center_of_mass[0]-x, b.center_of_mass[1]-y) < 0.5
+        and b.bbox.max_pt[0]-b.bbox.min_pt[0] <= 12
+        and b.bbox.min_pt[2] <= gear_z0 + 0.5 and b.bbox.max_pt[2] >= gear_z1 - 0.5
+        and b.hole_summary
+    ]
+
+
 def _is_carrier_candidate(
     name, body, *, planets, bodies, gear_z0, gear_z1, output_shafts, ring, housing, kernel, shapes
 ) -> bool:
@@ -124,20 +157,23 @@ def _is_carrier_candidate(
     if not all(x0 - 0.5 <= x <= x1 + 0.5 and y0 - 0.5 <= y <= y1 + 0.5 for x, y in centers):
         return False
     if not any(
-        shaft in shapes and kernel.min_distance(shapes[name], shapes[shaft]).distance <= 2.5
+        _distance(kernel, shapes, name, shaft) <= 2.5
         for shaft in output_shafts
     ):
         return False
 
-    # Measure the whole pin segment to accommodate plates at different heights.
-    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
-    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
-    from OCP.gp import gp_Pnt
-
-    for x, y in centers:
-        pin = BRepBuilderAPI_MakeEdge(gp_Pnt(x, y, gear_z0), gp_Pnt(x, y, top)).Edge()
-        distance = BRepExtrema_DistShapeShape(kernel._shapes[shapes[name]], pin)
-        if not distance.IsDone() or distance.Value() > 6.0:
+    for planet, (x, y) in zip(planets, centers):
+        if any(
+            h.get("axis") and abs(h["axis"][2]) > 0.99
+            and hypot(h["centroid"][0]-x, h["centroid"][1]-y) <= 2
+            for h in body.hole_summary
+        ):
+            continue
+        pins = _pins(bodies, planet, gear_z0, gear_z1)
+        if pins:
+            if not any(_distance(kernel, shapes, name, pin) <= 0.3 for pin in pins):
+                return False
+        elif _axis_gap(kernel, shapes[name], x, y, gear_z0, gear_z1) > 6:
             return False
     return True
 
@@ -332,25 +368,35 @@ def run_checks(
         "input shaft dia 10 below the gears and output shaft dia 12 above, both on axis",
     )
 
-    # housing: the two largest bodies that are not gears
-    others = sorted((n for n in bodies if n not in gear_names), key=lambda n: -bodies[n].volume)
-    housing = others[:2]
+    def housing_evidence(n):
+        radii = cyl_radii(n)
+        bolts = sum(_close(r, BOLT_HOLE_R, 0.3) for r in radii)
+        seat = any(_close(r, 13, .5) or _close(r, 14, .5) for r in radii)
+        return bolts >= BOLT_COUNT, seat, bodies[n].volume
+
+    outer = [n for n, b in bodies.items() if n not in gear_names and on_axis(n, 3)
+             and b.bbox.max_pt[0]-b.bbox.min_pt[0] > 2*(spec["bolt_circle_r"]-12)]
+    housing = sorted(outer, key=housing_evidence, reverse=True)[:2]
     metrics["housing_candidates"] = housing
 
+    kernel = None
     try:
         kernel, shapes = _load_shapes(model_path)
+        if set(shapes) != set(bodies):
+            raise ValueError(f"Placed shape mismatch {sorted(set(bodies)^set(shapes))}")
+        carriers = [
+            n for n, b in bodies.items()
+            if n not in gear_names and n not in input_shafts and n not in output_shafts
+            and _is_carrier_candidate(
+                n, b, planets=planets, bodies=bodies, gear_z0=gear_z0, gear_z1=gear_z1,
+                output_shafts=output_shafts, ring=ring, housing=housing, kernel=kernel, shapes=shapes,
+            )
+        ]
     except Exception as exc:  # noqa: BLE001
-        kernel, shapes = None, {}
-        metrics["shape_load_error"] = str(exc)
-
-    carriers = [
-        n for n, b in bodies.items()
-        if n not in gear_names and n not in input_shafts and n not in output_shafts
-        and _is_carrier_candidate(
-            n, b, planets=planets, bodies=bodies, gear_z0=gear_z0, gear_z1=gear_z1,
-            output_shafts=output_shafts, ring=ring, housing=housing, kernel=kernel, shapes=shapes,
-        )
-    ]
+        if kernel is not None:
+            kernel.close()
+        gate("verification", False, str(exc), "complete shapes and carrier distances")
+        return result()
     metrics["carrier_candidates"] = carriers
     gate("carrier", bool(carriers), carriers, "a carrier spanning the three planet centers")
 
@@ -455,46 +501,62 @@ def run_checks(
 
     # ---- distances: meshing and running clearance --------------------------
     def dist(a, b):
-        return kernel.min_distance(shapes[a], shapes[b]).distance
+        return _distance(kernel, shapes, a, b)
 
-    mesh_ok = False
-    mesh_detail = {}
-    if kernel and sun in shapes and ring in shapes and planets and all(p in shapes for p in planets):
-        sp = {p: dist(sun, p) for p in planets}
-        pr = {p: dist(p, ring) for p in planets}
-        mesh_detail = {"sun_planet": {k: round(v, 3) for k, v in sp.items()}, "planet_ring": {k: round(v, 3) for k, v in pr.items()}}
-        mesh_ok = all(v <= MESH_GAP_MAX for v in sp.values()) and all(v <= MESH_GAP_MAX for v in pr.values())
-    metrics["mesh_gaps"] = mesh_detail
-    gate("meshing_contact", mesh_ok, mesh_detail, f"each planet within {MESH_GAP_MAX} mm of the sun and the ring")
+    try:
+        mesh_ok = False
+        mesh_detail = {}
+        if kernel and sun in shapes and ring in shapes and planets and all(p in shapes for p in planets):
+            sp = {p: dist(sun, p) for p in planets}
+            pr = {p: dist(p, ring) for p in planets}
+            mesh_detail = {"sun_planet": {k: round(v, 3) for k, v in sp.items()}, "planet_ring": {k: round(v, 3) for k, v in pr.items()}}
+            mesh_ok = all(v <= MESH_GAP_MAX for v in sp.values()) and all(v <= MESH_GAP_MAX for v in pr.values())
+        metrics["mesh_gaps"] = mesh_detail
+        gate("meshing_contact", mesh_ok, mesh_detail, f"each planet within {MESH_GAP_MAX} mm of the sun and the ring")
 
-    moving = set(([sun] if sun else []) + planets + input_shafts + output_shafts)
-    # planets ride on pins that move with the carrier; include carrier bodies
-    moving |= set(carriers)
-    static = set(([ring] if ring else []) + housing)
-    clear_detail = {}
-    clear_ok = False
-    min_clear = None
-    if kernel and moving and static:
-        clear_ok = True
-        for mname, sname in itertools.product(sorted(moving), sorted(static)):
-            if mname == sname or mname not in shapes or sname not in shapes:
-                continue
-            # planets mesh with the ring; that gap is checked by meshing_contact
-            if sname == ring and mname in planets:
-                continue
-            d = dist(mname, sname)
-            clear_detail[f"{mname}|{sname}"] = round(d, 3)
-            min_clear = d if min_clear is None else min(min_clear, d)
-            if d < RUNNING_CLEARANCE_MIN:
-                clear_ok = False
-    metrics["running_clearances"] = clear_detail
-    metrics["min_running_clearance"] = min_clear
-    gate(
-        "running_clearance",
-        clear_ok,
-        {k: v for k, v in clear_detail.items() if v < RUNNING_CLEARANCE_MIN} or min_clear,
-        f"moving parts at least {RUNNING_CLEARANCE_MIN} mm from ring and housing",
-    )
+        moving = set(([sun] if sun else []) + planets + input_shafts + output_shafts)
+        # planets ride on pins that move with the carrier; include carrier bodies
+        moving |= set(carriers)
+        static = set(([ring] if ring else []) + housing)
+        for planet in planets:
+            moving.update(_pins(bodies, planet, gear_z0, gear_z1))
+        clamps = []
+        for n in sorted(set(bodies)-static-moving):
+            b = bodies[n]
+            if (on_axis(n, 3) and b.bbox.max_pt[0]-axis[0] > cd_expected
+                    and _axis_gap(kernel, shapes[n], *axis, b.bbox.min_pt[2], b.bbox.max_pt[2]) > cd_expected
+                    and any(dist(n, h) <= 1e-5 for h in static)):
+                clamps.append(n)
+        static.update(clamps)
+        metrics["stationary_clamps"] = clamps
+        clear_detail = {}
+        clear_ok = False
+        min_clear = None
+        if kernel and moving and static:
+            clear_ok = True
+            for mname, sname in itertools.product(sorted(moving), sorted(static)):
+                # planets mesh with the ring; that gap is checked by meshing_contact
+                if sname == ring and mname in planets:
+                    continue
+                d = dist(mname, sname)
+                clear_detail[f"{mname}|{sname}"] = round(d, 3)
+                min_clear = d if min_clear is None else min(min_clear, d)
+                if d < RUNNING_CLEARANCE_MIN:
+                    clear_ok = False
+        metrics["running_clearances"] = clear_detail
+        metrics["min_running_clearance"] = min_clear
+        gate(
+            "running_clearance",
+            clear_ok,
+            {k: v for k, v in clear_detail.items() if v < RUNNING_CLEARANCE_MIN} or min_clear,
+            f"moving parts at least {RUNNING_CLEARANCE_MIN} mm from ring and housing",
+        )
+
+    except Exception as exc:  # noqa: BLE001
+        gate("verification", False, str(exc), "all mesh and running distances")
+        return result()
+    finally:
+        kernel.close()
 
     # ---- mass ----------------------------------------------------------------
     volume = sum(b.volume for b in report.bodies)

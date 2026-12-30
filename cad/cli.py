@@ -564,6 +564,9 @@ def _cmd_eval(args: argparse.Namespace) -> int:
             run_stress_eval,
         )
 
+        for label, raw in (("cases", args.cases), ("category", args.category)):
+            if raw is not None and any(not v.strip() for v in raw.split(",")):
+                raise ValueError(f"Empty token in --{label}")
         card = run_stress_eval(
             kernels=_parse_csv(args.kernels) or ["occt"],
             categories=_parse_csv(args.category),
