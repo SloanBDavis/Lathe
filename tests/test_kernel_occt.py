@@ -395,7 +395,13 @@ def test_validate_multi_solid_disjoint_and_split_bar(k):
 def test_validate_non_manifold_edge_and_vertex_touch(k, offset, expected_issue):
     b1 = k.make_box(10, 10, 10, Plane.xy())
     b2 = k.transform(b1, mat4_translate(*offset))
-    union = k.boolean("union", b1, [b2])
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+
+    with pytest.raises(KernelError) as exc:
+        k.boolean("union", b1, [b2])
+    assert exc.value.code == "BOOLEAN_FAILED"
+    # Exercise validation independently on the rejected native shape.
+    union = k._store(BRepAlgoAPI_Fuse(k._shapes[b1], k._shapes[b2]).Shape())
     for allow_multi in (False, True):
         rep = k.validate(union, allow_multi_solid=allow_multi)
         assert not rep.valid and not rep.is_closed_manifold

@@ -220,13 +220,17 @@ class Surface:
         symmetric: bool = False,
         join: OffsetJoin = "arc",
         tolerance: float = 1e-4,
+        allow_fallback: bool = True,
     ) -> Part:
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         shape = _kernel().thicken(
             self.shape_id,
             thickness,
             symmetric=symmetric,
             join=join,
             tolerance=tolerance,
+            allow_fallback=allow_fallback,
         )
         current_context().record_op("thicken", shape, (self.shape_id,))
         return Part(shape)

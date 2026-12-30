@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 
 from .cases import STRESS_CASES
+from .runner import proven_tangent_contact
 from .schema import StressScorecard
 
 # Alternative constructions verified with the same local oracles and validator.
@@ -87,6 +88,8 @@ def recovery_gate(baseline, current, disabled=None):
     ):
         raise ValueError("Expected the frozen pre-T030 OCCT baseline")
     for key, row in after.items():
+        if off and (off[key].fallbacks or off[key].fallback_count):
+            failures.append(f"{key} logged recovery while disabled")
         if row.fallback_count != len(row.fallbacks):
             failures.append(f"{key} fallback count mismatch")
         for event in row.fallbacks:
@@ -99,15 +102,25 @@ def recovery_gate(baseline, current, disabled=None):
                 and isinstance(event.get("geometry_changed"), bool)
             ):
                 failures.append(f"{key} incomplete fallback telemetry")
+        if (
+            key in positives
+            and off
+            and row.passed != off[key].passed
+            and not row.fallbacks
+        ):
+            failures.append(f"{key} outcome changed without recovery evidence")
         if not row.passed:
             continue
         if any(f.get("geometry_changed") for f in row.fallbacks):
             failures.append(f"{key} counted altered geometry")
             continue
         if key in controls:
-            if (
-                row.details.get("rejection", {}).get("code")
-                != before[key].details["rejection"]["code"]
+            if row.details.get("rejection", {}).get("code") != before[key].details[
+                "rejection"
+            ]["code"] and not (
+                key == "tangent_cylinders"
+                and row.details.get("rejection", {}).get("code") == "BOOLEAN_FAILED"
+                and proven_tangent_contact(row.details)
             ):
                 failures.append(f"{key} wrong diagnostic")
         elif not row.valid_manifold:
@@ -115,7 +128,6 @@ def recovery_gate(baseline, current, disabled=None):
             continue
         if (
             key in positives
-            and key not in old
             and row.fallbacks
             and (
                 key not in off

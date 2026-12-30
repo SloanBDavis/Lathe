@@ -475,6 +475,8 @@ class Part:
             kwargs["glue"] = glue
         if simplify:
             kwargs["simplify"] = simplify
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
         shape = _kernel().boolean(op, self.shape_id, tools, **kwargs)
@@ -634,8 +636,12 @@ class Part:
         kwargs: dict[str, object] = {}
         if fillet_shape != "rational":
             kwargs["fillet_shape"] = fillet_shape
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
+        if not isinstance(allow_radius_fallback, bool):
+            raise TypeError("allow_radius_fallback must be a bool")
         if allow_radius_fallback:
             kwargs["allow_radius_fallback"] = allow_radius_fallback
         shape = _kernel().fillet(self.shape_id, _ids(edges), radius, **kwargs)
@@ -683,8 +689,12 @@ class Part:
         kwargs: dict[str, object] = {}
         if ref_face is not None:
             kwargs["ref_face"] = FaceId(_entity_id(ref_face))
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
+        if not isinstance(allow_radius_fallback, bool):
+            raise TypeError("allow_radius_fallback must be a bool")
         if allow_radius_fallback:
             kwargs["allow_radius_fallback"] = allow_radius_fallback
         shape = _kernel().chamfer(self.shape_id, _ids(edges), d1, d2, **kwargs)
@@ -722,6 +732,8 @@ class Part:
             kwargs["join"] = join
         if tolerance != 1e-5:
             kwargs["tolerance"] = tolerance
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
         shape = _kernel().shell(self.shape_id, _ids(open_faces), thickness, **kwargs)
@@ -736,6 +748,8 @@ class Part:
         allow_fallback: bool = True,
     ) -> Part:
         kwargs: dict[str, object] = {"join": join, "tolerance": tolerance}
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
         return self._modified(
@@ -757,6 +771,8 @@ class Part:
             "join": join,
             "tolerance": tolerance,
         }
+        if not isinstance(allow_fallback, bool):
+            raise TypeError("allow_fallback must be a bool")
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
         return self._modified(
