@@ -1,0 +1,3 @@
+Edit fixture.step (body "stock") in place using Part.import_step. Preserve all unspecified geometry. Dimensions in mm relative to the bottom face (nominal Z=0). Derive this datum from the imported stock so edits follow a change in its Z position.
+
+Z-axis flange Ø120 × 12 with Ø50 hub to Z=54, Ø30 through and four Ø10 bolts on Ø96 PCD at 45° + n×90°. Add four triangular radial ribs 6 thick at cardinal angles from radius 24 to 44 on Z=12 rising 20 at R24. Add Ø16 radial sensor boss on +X centered Y=0 Z=42 from X=22 to 38. Tap M6×1 (model Ø5 tap drill to main bore, omit threads). C1.5 both ends of main bore.

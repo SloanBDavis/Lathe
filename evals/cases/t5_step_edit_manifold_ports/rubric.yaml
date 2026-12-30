@@ -1,0 +1,7 @@
+checks:
+- id: port
+  question: Is the right port stepped and aligned with the gallery?
+  required: true
+- id: slot
+  question: Is the bottom slot open at both ends?
+  required: true

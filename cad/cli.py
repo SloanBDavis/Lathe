@@ -586,8 +586,14 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     )
     from evals.schema import AgentScorecard, KernelComparisonScorecard
 
-    matched = discover_cases(tiers=tiers, case_ids=case_ids)
-    if not matched:
+    categories = _parse_csv(args.category)
+    external = args.cadgenbench_dir is not None or args.cadgenbench_fetch
+    if external and args.mode != "agent":
+        raise ValueError("CADGenBench requires --mode agent")
+    matched = discover_cases(
+        tiers=tiers, case_ids=case_ids, categories=categories, suite=args.suite
+    )
+    if not external and not matched:
         print(
             "Error: no eval cases matched the provided --tier / --cases filters.",
             file=sys.stderr,
@@ -599,7 +605,7 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         scorecard = run_kernel_eval(
             kernels=kernels,
             tiers=tiers,
-            case_ids=case_ids,
+            case_ids=[case.id for case in matched],
             output_json=output_path,
         )
         print(format_scorecard_markdown(scorecard))
@@ -616,6 +622,12 @@ def _cmd_eval(args: argparse.Namespace) -> int:
         tiers=tiers,
         case_ids=case_ids,
         use_golden_oracle=args.oracle,
+        backend=args.backend,
+        categories=categories,
+        suite=args.suite,
+        timeout_per_case=args.timeout_per_case,
+        cadgenbench_dir=args.cadgenbench_dir,
+        cadgenbench_fetch=args.cadgenbench_fetch,
         max_iterations=args.max_iterations,
         output_json=output_path,
     )
@@ -1053,9 +1065,30 @@ def build_parser() -> argparse.ArgumentParser:
         "eval",
         help="Run Agent Eval Mode or Head-to-Head Kernel Comparison Mode.",
     )
-    p_eval.add_argument("--stress", action="store_true", help="Shorthand for --suite stress.")
-    p_eval.add_argument("--suite", choices=("default", "stress"), default="default")
-    p_eval.add_argument("--category", help="Comma-separated stress categories.")
+    p_eval.add_argument(
+        "--stress", action="store_true", help="Shorthand for --suite stress."
+    )
+    p_eval.add_argument(
+        "--suite", choices=("default", "stress", "realworld", "all"), default="default"
+    )
+    p_eval.add_argument("--category", help="Comma-separated eval categories.")
+    p_eval.add_argument(
+        "--backend", choices=("lathe", "astra", "neon", "oracle"), default="lathe"
+    )
+    p_eval.add_argument(
+        "--timeout-per-case",
+        type=float,
+        default=600.0,
+        help="Agent time budget per case in seconds.",
+    )
+    p_eval.add_argument(
+        "--cadgenbench-dir", type=Path, help="Evaluate a local CADGenBench checkout."
+    )
+    p_eval.add_argument(
+        "--cadgenbench-fetch",
+        action="store_true",
+        help="Download CADGenBench into the specified directory or local cache.",
+    )
     p_eval.add_argument(
         "--mode",
         choices=("agent", "kernel"),

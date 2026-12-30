@@ -1,0 +1,14 @@
+id: t5_draw_stepped_bracket
+title: Stepped Bracket
+tier: 5
+category: drawing_to_3d
+reference_images:
+- drawing.png
+reference_svg: drawing.svg
+drawing_notes:
+- Base X=0..90, Y=±30, Z=0..10
+- Upright X=0..10 full width to Z=80
+- Round the inside heel and outside upper rear edge R3 along Y
+- Center web 6 thick, right triangle in XZ from (10,10) to (55,10) and (10,48)
+- Two vertical Ø6.6 through at X=72 Y=±18 with Ø12 seats 5 deep from top
+- Through slot along X centered Y=0 with R5 ends at Z=57 and 69

@@ -1,0 +1,7 @@
+checks:
+- id: shaft
+  question: Is there an annular relief on the long journal?
+  required: true
+- id: pattern
+  question: Does the flange carry six equally spaced holes?
+  required: true

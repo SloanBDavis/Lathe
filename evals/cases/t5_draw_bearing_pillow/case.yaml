@@ -1,0 +1,14 @@
+id: t5_draw_bearing_pillow
+title: Bearing Pillow
+tier: 5
+category: drawing_to_3d
+reference_images:
+- drawing.png
+reference_svg: drawing.svg
+drawing_notes:
+- Base centered on origin in XY, 140 × 64 × 12 above Z=0 with 2 × 45° top chamfer
+- Four Ø9 through at X=±55 Y=±20
+- Centered housing 64 wide × 36 deep from base top to Z=44 with semicircular R32 roof
+- Axis parallel Y at X=0 Z=44
+- Ø30 through with Ø44 bearing seat 14 deep from negative Y
+- Two triangular ribs 8 thick centered on Y=0 from X=±32 out to ±50 on base, rising 26 against housing

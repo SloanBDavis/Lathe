@@ -1,0 +1,6 @@
+id: t5_step_edit_bracket_lightening
+title: Bracket Lightening
+tier: 5
+category: step_edit
+starter_model: starter_model.py
+fixture_module: fixture.py

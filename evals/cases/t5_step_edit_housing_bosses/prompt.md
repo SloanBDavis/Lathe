@@ -1,0 +1,3 @@
+Edit fixture.step (body "stock") in place using Part.import_step. Preserve all unspecified geometry. Dimensions in mm relative to the bottom face (nominal Z=0). Derive this datum from the imported stock so edits follow a change in its Z position.
+
+Open housing spans X=0..100 Y=0..70 Z=0..50 with 10 walls and floor, R5 outside corners. Add Ø18 bosses projecting 10 from Y=0 toward -Y at X=25 and 75, Z=25. Fillet both roots R2. Drill ISO M5 normal clearance Ø5.5 through each wall and boss with Ø10 counterbore 5.5 deep from boss end. Recess top for a gasket with a centered 90 × 60 rectangular cut 3 deep opening into cavity.

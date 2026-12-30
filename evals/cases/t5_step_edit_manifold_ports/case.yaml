@@ -1,0 +1,6 @@
+id: t5_step_edit_manifold_ports
+title: Manifold Ports
+tier: 5
+category: step_edit
+starter_model: starter_model.py
+fixture_module: fixture.py

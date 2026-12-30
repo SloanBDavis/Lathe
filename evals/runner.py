@@ -22,16 +22,13 @@ import numpy as np
 import yaml
 
 from cad.agent.llm import (
-    HeuristicVisualCritic,
     LLMClient,
     OpenAICompatibleClient,
-    ScriptedLLMClient,
 )
-from cad.agent.loop import AgentLoop, AgentLoopConfig
-from cad.agent.tools import CadToolset
 from cad.kernel import get_kernel
 from cad.runtime import BuildOptions, build_model
 from cad.runtime.models import BuildReport, SelectionContext
+from evals.backends import AgentBackend, AgentBackendName, get_backend
 from evals.schema import (
     AgentScorecard,
     CaseEvalResult,
@@ -103,8 +100,8 @@ class _DisabledFallbackCritic:
 
 
 try:
-    use_golden_oracle = bool(payload.get("use_golden_oracle", False))
-    if use_golden_oracle:
+    use_heuristic = bool(payload.get("use_heuristic", False))
+    if use_heuristic:
         critic = HeuristicVisualCritic()
     else:
         api_key = (
@@ -321,7 +318,7 @@ def _run_visual_rubric_subprocess(
     contact_sheet_path: Path,
     report: BuildReport,
     rubric_checks: list[dict[str, Any]],
-    use_golden_oracle: bool = False,
+    use_heuristic: bool = False,
     timeout_s: float = 30.0,
 ) -> tuple[bool, float, str | None]:
     """Run independent visual rubric verification on contact_sheet.png in a subprocess."""
@@ -330,7 +327,7 @@ def _run_visual_rubric_subprocess(
         "image_path": str(contact_sheet_path.resolve()),
         "report_summary": _summarize_report_for_visual(report),
         "rubric": rubric_checks,
-        "use_golden_oracle": bool(use_golden_oracle),
+        "use_heuristic": bool(use_heuristic),
         "timeout_s": float(timeout_s),
     }
     with TemporaryDirectory() as tmp:
@@ -391,8 +388,12 @@ def discover_cases(
     cases_dir: Path | None = None,
     tiers: Sequence[int] | None = None,
     case_ids: Sequence[str] | None = None,
+    categories: Sequence[str] | None = None,
+    suite: str = "default",
 ) -> list[EvalCaseSpec]:
-    """Discover and filter versioned eval cases from evals/cases/."""
+    """Keep unfiltered default runs on tiers 1–4. Explicit filters can select tier 5."""
+    if suite not in {"default", "realworld", "all"}:
+        raise ValueError(f"Unknown agent or kernel suite: {suite}")
     root = Path(cases_dir).resolve() if cases_dir is not None else _DEFAULT_CASES_DIR
     tier_filter = set(tiers) if tiers is not None else None
     id_filter = set(case_ids) if case_ids is not None else None
@@ -413,6 +414,9 @@ def discover_cases(
             tier=int(raw["tier"]),
             title=str(raw["title"]),
             path=entry.resolve(),
+            category=raw.get("category", "general"),
+            reference_images=raw.get("reference_images", []),
+            reference_svg=raw.get("reference_svg"),
             tags=[str(t) for t in (raw.get("tags") or [])],
             starter_model=raw.get("starter_model"),
             selection_file=raw.get("selection_file"),
@@ -422,6 +426,18 @@ def discover_cases(
         if tier_filter is not None and spec.tier not in tier_filter:
             continue
         if id_filter is not None and spec.id not in id_filter:
+            continue
+        if categories is not None and spec.category not in categories:
+            continue
+        if suite == "realworld" and spec.category not in ("drawing_to_3d", "step_edit"):
+            continue
+        if (
+            suite == "default"
+            and tiers is None
+            and case_ids is None
+            and categories is None
+            and spec.tier == 5
+        ):
             continue
         specs.append(spec)
 
@@ -651,6 +667,7 @@ def run_kernel_eval(
                         elapsed_ms=0.0,
                         error=f"Kernel '{kernel_name}' is unavailable",
                     )
+                    res.category = case.category
                     per_case[case.id][kernel_name] = res
                     kernel_results.append(res)
             else:
@@ -660,6 +677,7 @@ def run_kernel_eval(
                         kernel_name=kernel_name,
                         fixture_step=fixtures.get(case.id),
                     )
+                    res.category = case.category
                     per_case[case.id][kernel_name] = res
                     kernel_results.append(res)
 
@@ -689,79 +707,37 @@ def run_kernel_eval(
 def _evaluate_agent_case(
     case: EvalCaseSpec,
     kernel_name: str,
-    llm_client: LLMClient | None,
-    use_golden_oracle: bool,
+    backend: AgentBackend,
     max_iterations: int,
-    fixture_step: Path | None,
+    timeout_s: float,
 ) -> CaseEvalResult:
-    """Run AgentLoop + independent checks.py + rubric.yaml visual check for one case."""
-    brief = (case.path / "prompt.md").read_text(encoding="utf-8")
-    rubric_raw = yaml.safe_load((case.path / "rubric.yaml").read_text(encoding="utf-8"))
+    """Produce a model in isolation, then grade it independently."""
+    reference = getattr(case, "reference_step", None)
+    brief = case.brief if reference else (case.path / "prompt.md").read_text()
+    rubric_raw = (
+        {} if reference else yaml.safe_load((case.path / "rubric.yaml").read_text())
+    )
     rubric_checks = list((rubric_raw or {}).get("checks") or [])
-
     with TemporaryDirectory() as tmp:
         work_dir = Path(tmp)
-        model_path = work_dir / "model.py"
-
-        starter_copy: Path | None = None
-        if case.starter_model:
-            starter_src = case.path / case.starter_model
-            starter_copy = work_dir / case.starter_model
-            shutil.copyfile(starter_src, starter_copy)
-            shutil.copyfile(starter_src, model_path)
-
-        if fixture_step is not None and fixture_step.is_file():
-            shutil.copyfile(fixture_step, work_dir / "fixture.step")
-
-        selection: SelectionContext | None = None
+        selection = None
         if case.selection_file:
-            sel_src = case.path / case.selection_file
-            shutil.copyfile(sel_src, work_dir / case.selection_file)
             selection = SelectionContext.model_validate_json(
-                sel_src.read_text(encoding="utf-8")
+                (case.path / case.selection_file).read_text()
             )
-
-        toolset = CadToolset(
-            workspace=work_dir,
-            default_model="model.py",
-            default_kernel=kernel_name,
-        )
-        if selection is not None:
-            toolset.selection_store.set_selection(selection)
-
-        if use_golden_oracle:
-            golden_src = (case.path / "golden_model.py").read_text(encoding="utf-8")
-            fenced = f"```python\n{golden_src.rstrip()}\n```\n"
-            active_llm: LLMClient = ScriptedLLMClient(
-                revisions=[fenced],
-                visual_critiques=None,
-                fallback_critic=HeuristicVisualCritic(),
-                model="golden_oracle",
-            )
-        else:
-            assert llm_client is not None
-            active_llm = llm_client
-
-        loop = AgentLoop(
-            toolset=toolset,
-            llm=active_llm,
-            config=AgentLoopConfig(
-                max_iterations=max_iterations,
-                run_sweep=True,
-                enable_visual_critic=True,
-                git_guard=True,
-                kernel=kernel_name,
-                rubric=rubric_checks,
-            ),
-        )
         start = time.monotonic()
         try:
-            agent_result = loop.run(
-                model_path=model_path,
+            agent_result = backend.run_case(
+                case=case,
+                work_dir=work_dir,
                 brief=brief,
+                kernel_name=kernel_name,
+                max_iterations=max_iterations,
+                timeout_s=timeout_s,
                 selection=selection,
-                kernel=kernel_name,
+                rubric=rubric_checks,
             )
+            model_path = agent_result.model_path
         except Exception as exc:  # noqa: BLE001
             return CaseEvalResult(
                 case_id=case.id,
@@ -785,12 +761,17 @@ def _evaluate_agent_case(
             if agent_result.elapsed_ms > 0
             else (time.monotonic() - start) * 1000.0
         )
-        iters = max(1, len(agent_result.iterations))
-        tokens = agent_result.total_tokens
-        report = agent_result.final_report
+        iters = agent_result.iterations
+        tokens = agent_result.tokens
+        report = agent_result.report
 
-        if not agent_result.ok or report is None or not report.ok or not model_path.is_file():
-            err_msg = agent_result.summary
+        if (
+            not agent_result.ok
+            or report is None
+            or not report.ok
+            or not model_path.is_file()
+        ):
+            err_msg = agent_result.error
             if report is not None and report.errors:
                 err_msg = _format_report_errors(report) or err_msg
             return CaseEvalResult(
@@ -804,7 +785,9 @@ def _evaluate_agent_case(
                 gates=[],
                 sweep_passed=(
                     report.sweep.passed
-                    if report is not None and report.sweep is not None and report.sweep.ran
+                    if report is not None
+                    and report.sweep is not None
+                    and report.sweep.ran
                     else False
                 ),
                 visual_score=0.0,
@@ -814,38 +797,45 @@ def _evaluate_agent_case(
                 error=err_msg,
             )
 
-        check_data, check_err = _run_checks_subprocess(
-            checks_path=case.path / "checks.py",
-            model_path=model_path,
-            report=report,
-            kernel_name=kernel_name,
-            starter_model_path=starter_copy,
-        )
+        if reference:
+            from evals.cadgenbench import grade_against_reference_step
 
-        contact_sheet_str = report.artifacts.get("contact_sheet", "")
-        contact_sheet_path = Path(contact_sheet_str) if contact_sheet_str else None
-        visual_ok = False
-        visual_score = 0.0
-        visual_err: str | None = None
-        if contact_sheet_path is not None and contact_sheet_path.is_file():
-            visual_ok, visual_score, visual_err = _run_visual_rubric_subprocess(
-                brief=brief,
-                contact_sheet_path=contact_sheet_path,
-                report=report,
-                rubric_checks=rubric_checks,
-                use_golden_oracle=use_golden_oracle,
-            )
-            last_critique = (
-                agent_result.iterations[-1].visual_critique
-                if agent_result.iterations
-                else None
-            )
-            if last_critique is not None and not last_critique.passed:
-                visual_ok = False
-                visual_score = 0.0
-                visual_err = last_critique.summary
+            check_data = grade_against_reference_step(model_path, reference, report)
+            check_err = None
         else:
-            visual_err = "Missing contact_sheet.png artifact"
+            check_data, check_err = _run_checks_subprocess(
+                checks_path=case.path / "checks.py",
+                model_path=model_path,
+                report=report,
+                kernel_name=kernel_name,
+                starter_model_path=case.path / case.starter_model
+                if case.starter_model
+                else None,
+                timeout_s=min(180, timeout_s),
+            )
+
+        visual_ok = True
+        visual_score = None
+        visual_err = None
+        if rubric_checks:
+            sheet = Path(report.artifacts.get("contact_sheet", ""))
+            if sheet.is_file():
+                visual_ok, visual_score, visual_err = _run_visual_rubric_subprocess(
+                    brief=brief,
+                    contact_sheet_path=sheet,
+                    report=report,
+                    rubric_checks=rubric_checks,
+                    # Use the same offline render checks across Tier 5 backends.
+                    # Legacy Lathe tasks retain their independent VLM judge.
+                    use_heuristic=case.tier == 5 or backend.name != "lathe",
+                    timeout_s=min(30, timeout_s),
+                )
+            else:
+                visual_ok, visual_score, visual_err = (
+                    False,
+                    0.0,
+                    "Missing contact_sheet.png artifact",
+                )
 
         if check_err is not None or check_data is None:
             return CaseEvalResult(
@@ -877,7 +867,10 @@ def _evaluate_agent_case(
             else None
         )
         overall_passed = agent_result.ok and checks_passed and visual_ok
-        error_msg = None if overall_passed else (visual_err if not visual_ok else None)
+        error_msg = visual_err
+        if not checks_passed and not error_msg:
+            failed = [g["name"] for g in gates if not g["passed"]]
+            error_msg = "Failed gates: " + ", ".join(failed) if failed else "Checks failed"
 
         return CaseEvalResult(
             case_id=case.id,
@@ -944,34 +937,62 @@ def run_agent_eval(
     max_iterations: int = 5,
     output_json: Path | None = None,
     cases_dir: Path | None = None,
+    backend: AgentBackendName = "lathe",
+    categories: Sequence[str] | None = None,
+    suite: str = "default",
+    timeout_per_case: float = 600.0,
+    cadgenbench_dir: Path | None = None,
+    cadgenbench_fetch: bool = False,
 ) -> AgentScorecard:
-    """Run AgentLoop across selected eval cases and emit an AgentScorecard."""
-    cases = discover_cases(cases_dir=cases_dir, tiers=tiers, case_ids=case_ids)
+    """Run the selected producer and grade each output in a fresh workspace."""
+    if not 0 < timeout_per_case < math.inf:
+        raise ValueError("timeout_per_case must be positive and finite")
+    if cadgenbench_dir is not None or cadgenbench_fetch:
+        from evals.cadgenbench import load_cadgenbench_cases
 
-    active_client: LLMClient | None = llm_client
-    if use_golden_oracle:
-        model_name = "golden_oracle"
-    else:
-        if active_client is None:
-            active_client = OpenAICompatibleClient()
-        model_name = str(
-            getattr(active_client, "model", None) or type(active_client).__name__
-        )
-
-    results: list[CaseEvalResult] = []
-    with TemporaryDirectory() as fixture_tmp:
-        fixtures = _prepare_fixtures(cases, Path(fixture_tmp))
-        for case in cases:
-            res = _evaluate_agent_case(
-                case=case,
-                kernel_name=kernel,
-                llm_client=active_client,
-                use_golden_oracle=use_golden_oracle,
-                max_iterations=max_iterations,
-                fixture_step=fixtures.get(case.id),
+        root = cadgenbench_dir or Path.home() / ".cache" / "lathe" / "cadgenbench"
+        cases = [
+            c
+            for c in load_cadgenbench_cases(
+                root, task_types=categories, download=cadgenbench_fetch
             )
-            results.append(res)
+            if (case_ids is None or c.id in case_ids)
+            and (tiers is None or c.tier in tiers)
+        ]
+        if not cases:
+            raise ValueError("No matching CADGenBench cases")
+    else:
+        cases = discover_cases(cases_dir, tiers, case_ids, categories, suite)
+    if use_golden_oracle:
+        backend = "oracle"
+    if backend == "lathe" and llm_client is None:
+        llm_client = OpenAICompatibleClient(timeout_s=min(120, timeout_per_case))
+    producer = get_backend(backend, llm_client=llm_client)
+    model_name = "golden_oracle" if backend == "oracle" else backend
+    if backend == "lathe":
+        model_name = str(
+            getattr(llm_client, "model", None) or type(llm_client).__name__
+        )
+    results = []
+    for case in cases:
+        res = _evaluate_agent_case(
+            case, kernel, producer, max_iterations, timeout_per_case
+        )
+        res.category = case.category
+        results.append(res)
 
+    breakdown = {}
+    for category in sorted({r.category for r in results}):
+        group = [r for r in results if r.category == category]
+        count = sum(r.passed for r in group)
+        times = [r.elapsed_ms for r in group]
+        breakdown[category] = {
+            "total": len(group),
+            "passed": count,
+            "pass_rate": count / len(group),
+            "p50_ms": _percentile(times, 50),
+            "p95_ms": _percentile(times, 95),
+        }
     total = len(results)
     passed = sum(1 for r in results if r.passed)
     pass_rate = passed / total if total else 0.0
@@ -1006,6 +1027,8 @@ def run_agent_eval(
 
     scorecard = AgentScorecard(
         mode="agent",
+        backend=backend,
+        category_breakdown=breakdown,
         kernel=kernel,
         model_name=model_name,
         timestamp=_utc_timestamp(),
@@ -1151,6 +1174,23 @@ def format_scorecard_markdown(
         ]
     )
 
+    lines.append(f"- **Backend:** `{scorecard.backend}`")
+    if scorecard.category_breakdown:
+        lines.extend(
+            [
+                "",
+                "## Category Breakdown",
+                "",
+                "| Category | Passed | Pass Rate | p50 (ms) | p95 (ms) |",
+                "| :--- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for category, stats in scorecard.category_breakdown.items():
+            lines.append(
+                f"| `{category}` | {stats['passed']}/{stats['total']} | "
+                f"{_fmt_pct(stats['pass_rate'])} | {stats['p50_ms']:.1f} | {stats['p95_ms']:.1f} |"
+            )
+
     if scorecard.tier_breakdown:
         lines.extend(
             [
@@ -1197,4 +1237,9 @@ def format_scorecard_markdown(
                 f"{r.gates_passed}/{r.gates_total} | {sweep} | {visual} | "
                 f"{r.iterations} | {r.tokens} | {r.elapsed_ms:.1f} |"
             )
+    errors = [r for r in scorecard.results if r.error]
+    if errors:
+        lines.extend(["", "## Case Errors", ""])
+        for r in errors:
+            lines.append(f"- `{r.case_id}` — {r.error}")
     return "\n".join(lines)

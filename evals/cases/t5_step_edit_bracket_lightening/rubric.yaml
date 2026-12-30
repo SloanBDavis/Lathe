@@ -1,0 +1,7 @@
+checks:
+- id: windows
+  question: Are there two symmetric rounded windows flanking the bore?
+  required: true
+- id: holes
+  question: Are four mounting holes clear of the chamfer?
+  required: true

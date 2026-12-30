@@ -1,0 +1,7 @@
+checks:
+- id: seat
+  question: Does the bore have a recessed bearing seat?
+  required: true
+- id: ribs
+  question: Are there two lateral ribs and four bolt holes?
+  required: true

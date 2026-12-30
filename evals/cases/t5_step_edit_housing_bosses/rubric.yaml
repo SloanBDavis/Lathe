@@ -1,0 +1,7 @@
+checks:
+- id: bosses
+  question: Are there two blended counterbored front bosses?
+  required: true
+- id: gasket
+  question: Is the rim stepped around the opening?
+  required: true
