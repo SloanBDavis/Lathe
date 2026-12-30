@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from math import inf, isclose, isfinite, radians, tan
 
 import numpy as np
 
-from .part import Part, Plane
+from .part import Part, Plane, _scoped_identity
 
 
 @dataclass(frozen=True)
@@ -83,8 +84,12 @@ def make_hole_cutter(
     depth: float | None = None,
     plane: Plane | None = None,
     center: tuple[float, float] = (0.0, 0.0),
+    *,
+    feature: str | None = None,
+    tags: Sequence[str] = (),
 ) -> Part:
-    return _shank(part, diameter, depth, _cutter_plane(part, plane, center))
+    with _scoped_identity(feature, tags):
+        return _shank(part, diameter, depth, _cutter_plane(part, plane, center))
 
 
 def _shank(part: Part, diameter: float, depth: float | None, frame: Plane) -> Part:
@@ -102,14 +107,18 @@ def make_counterbore_cutter(
     depth: float | None = None,
     plane: Plane | None = None,
     center: tuple[float, float] = (0.0, 0.0),
+    *,
+    feature: str | None = None,
+    tags: Sequence[str] = (),
 ) -> Part:
     if not (0 < diameter < cbore_diameter < inf and 0 < cbore_depth < inf):
         raise ValueError("Expected a wider counterbore and positive dimensions")
     if depth is not None and depth <= cbore_depth:
         raise ValueError("Hole depth must exceed counterbore depth")
-    frame = _cutter_plane(part, plane, center)
-    shank = _shank(part, diameter, depth, frame)
-    return shank.union(Part.cylinder(cbore_diameter / 2, cbore_depth + 1, frame))
+    with _scoped_identity(feature, tags):
+        frame = _cutter_plane(part, plane, center)
+        shank = _shank(part, diameter, depth, frame)
+        return shank.union(Part.cylinder(cbore_diameter / 2, cbore_depth + 1, frame))
 
 
 def make_countersink_cutter(
@@ -120,6 +129,9 @@ def make_countersink_cutter(
     depth: float | None = None,
     plane: Plane | None = None,
     center: tuple[float, float] = (0.0, 0.0),
+    *,
+    feature: str | None = None,
+    tags: Sequence[str] = (),
 ) -> Part:
     if not 0 < diameter < csink_diameter or not isfinite(csink_diameter):
         raise ValueError("Expected countersink diameter > hole diameter > 0")
@@ -133,14 +145,15 @@ def make_countersink_cutter(
         and not isclose(depth, height, rel_tol=1e-14)
     ):
         raise ValueError("Hole depth is too short for the countersink")
-    frame = _cutter_plane(part, plane, center)
-    shank = _shank(part, diameter, depth, frame)
-    # Only the cylindrical rim extends above the entry face.
-    rim = Part.cylinder(csink_diameter / 2, 1, frame)
-    entry = Plane(
-        tuple((np.asarray(frame.origin) + frame.normal).tolist()),
-        frame.normal,
-        frame.x_dir,
-    )
-    bevel = Part.cone(csink_diameter / 2, diameter / 2, height, entry)
-    return shank.union(rim).union(bevel)
+    with _scoped_identity(feature, tags):
+        frame = _cutter_plane(part, plane, center)
+        shank = _shank(part, diameter, depth, frame)
+        # Only the cylindrical rim extends above the entry face.
+        rim = Part.cylinder(csink_diameter / 2, 1, frame)
+        entry = Plane(
+            tuple((np.asarray(frame.origin) + frame.normal).tolist()),
+            frame.normal,
+            frame.x_dir,
+        )
+        bevel = Part.cone(csink_diameter / 2, diameter / 2, height, entry)
+        return shank.union(rim).union(bevel)

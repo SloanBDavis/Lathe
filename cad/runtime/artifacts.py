@@ -162,32 +162,51 @@ def write_glb(
 
 
 def write_pick_map(
-    bodies: Sequence[tuple[str, Tessellation, Mapping[int, str]]],
+    bodies: Sequence[
+        tuple[str, Tessellation, Mapping[int, Any]]
+        | tuple[str, Tessellation, Mapping[int, Any], Mapping[int, Any]]
+    ],
     content_hash: str,
     output_path: Path,
 ) -> PickMap:
     def summary(
-        entity: EntityDescriptor, provenance: Mapping[int, str]
+        entity: EntityDescriptor, provenance: Mapping[int, Any]
     ) -> EntitySummary:
         result = EntitySummary.model_validate(entity, from_attributes=True)
-        result.provenance = provenance.get(entity.id)
+        entry = provenance.get(entity.id)
+        if isinstance(entry, str):
+            result.provenance = entry
+        elif entry is not None:
+            source = getattr(entry, "source", None)
+            result.provenance = source or None
+            features = getattr(entry, "features", ())
+            if features:
+                result.features = list(features)
+            tags = getattr(entry, "tags", ())
+            if tags:
+                result.tags = list(tags)
         return result
 
-    result = PickMap(
-        content_hash=content_hash,
-        bodies=[
+    pick_bodies: list[PickMapBody] = []
+    for i, item in enumerate(bodies):
+        if len(item) == 4:
+            name, mesh, face_prov, edge_prov = item
+        else:
+            name, mesh, face_prov = item
+            edge_prov = face_prov
+        pick_bodies.append(
             PickMapBody(
                 name=name,
                 mesh_index=i,
                 face_tri_ranges=mesh.face_tri_ranges.tolist(),
                 edge_seg_ranges=mesh.edge_seg_ranges.tolist(),
                 edge_positions=mesh.edge_positions.ravel().tolist(),
-                faces=[summary(face, provenance) for face in mesh.faces],
-                edges=[summary(edge, provenance) for edge in mesh.edges],
+                faces=[summary(face, face_prov) for face in mesh.faces],
+                edges=[summary(edge, edge_prov) for edge in mesh.edges],
             )
-            for i, (name, mesh, provenance) in enumerate(bodies)
-        ],
-    )
+        )
+
+    result = PickMap(content_hash=content_hash, bodies=pick_bodies)
     output_path.parent.mkdir(parents=True, exist_ok=True)
     output_path.write_text(result.model_dump_json(), encoding="utf-8")
     return result

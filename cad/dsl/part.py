@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from dataclasses import dataclass, field, replace
 from inspect import Parameter, signature
 from math import isfinite, radians
 from pathlib import Path
@@ -42,6 +43,8 @@ from cad.kernel.protocol import (
 )
 
 from .context import current_context
+from .context import feature as _feature_scope
+from .context import tag as _tag_scope
 from .materials import Material
 from .selectors import EdgeSelector, EntitySet, FaceSelector, SolidSelector, Z
 
@@ -108,6 +111,20 @@ def _validate_shape(
     return kernel.validate(shape, allow_multi_solid=allow_multi_solid)
 
 
+@contextmanager
+def _scoped_identity(
+    feat: str | None = None, tags: Sequence[str] = ()
+) -> Iterator[None]:
+    if feat is not None:
+        with _feature_scope(feat, tags=tags):
+            yield
+    elif tags:
+        with _tag_scope(*(tags if not isinstance(tags, str) else (tags,))):
+            yield
+    else:
+        yield
+
+
 @dataclass(frozen=True)
 class Part:
     shape_id: ShapeId
@@ -116,15 +133,41 @@ class Part:
     allow_multi_solid: bool = False
     material: Material | None = None
     mesh_options: MeshOptions | None = None
+    _prov_id: int | None = field(default=None, repr=False, compare=False)
 
     @classmethod
     def _new(cls, op: str, shape: ShapeId) -> Part:
-        current_context().record_op(op, shape)
-        return cls(shape)
+        prov_id = current_context().record_op(op, shape)
+        return cls(shape, _prov_id=prov_id)
 
-    def _modified(self, op: str, shape: ShapeId, tools: Sequence[ShapeId] = ()) -> Part:
-        current_context().record_op(op, shape, (self.shape_id, *tools))
-        return replace(self, shape_id=shape)
+    def _modified(
+        self, op: str, shape: ShapeId, tools: Sequence[Part] = ()
+    ) -> Part:
+        prov_id = current_context().record_op(
+            op,
+            shape,
+            (self.shape_id,),
+            tool_shape_ids=tuple(t.shape_id for t in tools),
+            self_prov_ids=(self._prov_id,),
+            tool_prov_ids=tuple(t._prov_id for t in tools),
+        )
+        return replace(self, shape_id=shape, _prov_id=prov_id)
+
+    def tag(self, *tags: str) -> Part:
+        """Attach one or more semantic tags to this part's faces for downstream selection."""
+        if not tags:
+            return self
+        prov_id = current_context().add_tags(
+            self.shape_id, tags, prov_id=self._prov_id
+        )
+        return replace(self, _prov_id=prov_id)
+
+    def with_feature(self, name: str) -> Part:
+        """Attach a semantic feature name to this part's faces for downstream selection."""
+        prov_id = current_context().add_feature(
+            self.shape_id, name, prov_id=self._prov_id
+        )
+        return replace(self, _prov_id=prov_id)
 
     @classmethod
     def box(
@@ -435,7 +478,7 @@ class Part:
         if not allow_fallback:
             kwargs["allow_fallback"] = allow_fallback
         shape = _kernel().boolean(op, self.shape_id, tools, **kwargs)
-        return self._modified(op, shape, tools)
+        return self._modified(op, shape, others)
 
     def union(
         self,
@@ -501,7 +544,7 @@ class Part:
         tool_args: list[ShapeId | Plane] = [
             t if isinstance(t, Plane) else t.shape_id for t in tools
         ]
-        shape_tools = [t.shape_id for t in tools if not isinstance(t, Plane)]
+        shape_tools = [t for t in tools if not isinstance(t, Plane)]
         results = _kernel().split(
             self.shape_id, tool_args, fuzzy_tol=fuzzy_tol, keep_merged=keep_merged
         )
@@ -750,11 +793,14 @@ class Part:
         *,
         plane: Plane | None = None,
         center: tuple[float, float] = (0.0, 0.0),
+        feature: str | None = None,
+        tags: Sequence[str] = (),
     ) -> Part:
         """Drill along the negative plane normal, through all by default."""
         from .features import make_hole_cutter
 
-        return self.cut(make_hole_cutter(self, diameter, depth, plane, center))
+        with _scoped_identity(feature, tags):
+            return self.cut(make_hole_cutter(self, diameter, depth, plane, center))
 
     def counterbore_hole(
         self,
@@ -765,14 +811,17 @@ class Part:
         *,
         plane: Plane | None = None,
         center: tuple[float, float] = (0.0, 0.0),
+        feature: str | None = None,
+        tags: Sequence[str] = (),
     ) -> Part:
         from .features import make_counterbore_cutter
 
-        return self.cut(
-            make_counterbore_cutter(
-                self, diameter, cbore_diameter, cbore_depth, depth, plane, center
+        with _scoped_identity(feature, tags):
+            return self.cut(
+                make_counterbore_cutter(
+                    self, diameter, cbore_diameter, cbore_depth, depth, plane, center
+                )
             )
-        )
 
     def countersink_hole(
         self,
@@ -783,14 +832,17 @@ class Part:
         *,
         plane: Plane | None = None,
         center: tuple[float, float] = (0.0, 0.0),
+        feature: str | None = None,
+        tags: Sequence[str] = (),
     ) -> Part:
         from .features import make_countersink_cutter
 
-        return self.cut(
-            make_countersink_cutter(
-                self, diameter, csink_diameter, csink_angle_deg, depth, plane, center
+        with _scoped_identity(feature, tags):
+            return self.cut(
+                make_countersink_cutter(
+                    self, diameter, csink_diameter, csink_angle_deg, depth, plane, center
+                )
             )
-        )
 
     def metric_clearance_hole(
         self,
@@ -801,6 +853,8 @@ class Part:
         depth: float | None = None,
         plane: Plane | None = None,
         center: tuple[float, float] = (0.0, 0.0),
+        feature: str | None = None,
+        tags: Sequence[str] = (),
     ) -> Part:
         from .features import metric_spec
 
@@ -814,14 +868,29 @@ class Part:
             raise ValueError(f"Unknown clearance fit: {fit}")
         d = fits[fit]
         if head == "none":
-            return self.hole(d, depth, plane=plane, center=center)
+            return self.hole(
+                d, depth, plane=plane, center=center, feature=feature, tags=tags
+            )
         if head == "cbore":
             return self.counterbore_hole(
-                d, size.cbore_d, size.cbore_depth, depth, plane=plane, center=center
+                d,
+                size.cbore_d,
+                size.cbore_depth,
+                depth,
+                plane=plane,
+                center=center,
+                feature=feature,
+                tags=tags,
             )
         if head == "csink":
             return self.countersink_hole(
-                d, size.csink_d, depth=depth, plane=plane, center=center
+                d,
+                size.csink_d,
+                depth=depth,
+                plane=plane,
+                center=center,
+                feature=feature,
+                tags=tags,
             )
         raise ValueError(f"Unknown head style: {head}")
 
@@ -832,16 +901,32 @@ class Part:
         *,
         plane: Plane | None = None,
         center: tuple[float, float] = (0.0, 0.0),
+        feature: str | None = None,
+        tags: Sequence[str] = (),
     ) -> Part:
         """Cut the coarse tap drill only, leaving threads unmodeled."""
         from .features import metric_spec
 
         return self.hole(
-            metric_spec(spec).tap_drill_d, depth, plane=plane, center=center
+            metric_spec(spec).tap_drill_d,
+            depth,
+            plane=plane,
+            center=center,
+            feature=feature,
+            tags=tags,
         )
 
-    def rib(self, sketch: Sketch, thickness: float, symmetric: bool = True) -> Part:
-        return self.union(sketch.extrude(thickness, symmetric=symmetric))
+    def rib(
+        self,
+        sketch: Sketch,
+        thickness: float,
+        symmetric: bool = True,
+        *,
+        feature: str | None = None,
+        tags: Sequence[str] = (),
+    ) -> Part:
+        with _scoped_identity(feature, tags):
+            return self.union(sketch.extrude(thickness, symmetric=symmetric))
 
     def pattern_grid(
         self, nx: int, ny: int, dx: float, dy: float, *, plane: Plane | None = None
@@ -882,19 +967,39 @@ class Part:
             for i in range(1, count)
         ]
 
-    def faces(self) -> FaceSelector:
-        return FaceSelector(
-            _kernel().entities(self.shape_id, "face"), shape_id=self.shape_id
+    def faces(
+        self, *, feature: str | None = None, tag: str | None = None
+    ) -> FaceSelector:
+        selector = FaceSelector(
+            _kernel().entities(self.shape_id, "face"),
+            shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
+        if feature is not None:
+            selector = selector.from_feature(feature)
+        if tag is not None:
+            selector = selector.tagged(tag)
+        return selector
 
-    def edges(self) -> EdgeSelector:
-        return EdgeSelector(
-            _kernel().entities(self.shape_id, "edge"), shape_id=self.shape_id
+    def edges(
+        self, *, feature: str | None = None, tag: str | None = None
+    ) -> EdgeSelector:
+        selector = EdgeSelector(
+            _kernel().entities(self.shape_id, "edge"),
+            shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
+        if feature is not None:
+            selector = selector.from_feature(feature)
+        if tag is not None:
+            selector = selector.tagged(tag)
+        return selector
 
     def solids(self) -> SolidSelector:
         return SolidSelector(
-            _kernel().entities(self.shape_id, "solid"), shape_id=self.shape_id
+            _kernel().entities(self.shape_id, "solid"),
+            shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
 
     def adjacent_faces(
@@ -903,6 +1008,7 @@ class Part:
         return FaceSelector(
             _kernel().adjacent_faces(self.shape_id, FaceId(_entity_id(face))),
             shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
 
     def edges_of_face(
@@ -911,6 +1017,7 @@ class Part:
         return EdgeSelector(
             _kernel().face_edges(self.shape_id, FaceId(_entity_id(face))),
             shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
 
     def faces_of_edge(
@@ -919,6 +1026,7 @@ class Part:
         return FaceSelector(
             _kernel().edge_faces(self.shape_id, EdgeId(_entity_id(edge))),
             shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
 
     def tangent_edges(
@@ -933,6 +1041,7 @@ class Part:
                 angle_tol_rad=radians(angle_tol_deg),
             ),
             shape_id=self.shape_id,
+            prov_id=self._prov_id,
         )
 
     def bbox(self) -> BBox:

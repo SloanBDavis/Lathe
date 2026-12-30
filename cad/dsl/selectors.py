@@ -61,6 +61,14 @@ def _resolve_shape(
     )
 
 
+def _resolve_prov_id(
+    bound_prov_id: int | None, part_or_shape: object | None = None
+) -> int | None:
+    if part_or_shape is not None:
+        return getattr(part_or_shape, "_prov_id", None)
+    return bound_prov_id
+
+
 class _DualMethod:
     """Dispatch a selector query whether called on the class or on a bound instance."""
 
@@ -80,9 +88,11 @@ class EntitySet(Sequence[EntityDescriptor]):
         entities: Iterable[EntityDescriptor],
         *,
         shape_id: ShapeId | None = None,
+        prov_id: int | None = None,
     ):
         self._items = tuple(entities)
         self._shape_id = shape_id
+        self._prov_id = prov_id
 
     def __len__(self):
         return len(self._items)
@@ -91,10 +101,14 @@ class EntitySet(Sequence[EntityDescriptor]):
         return self._items[index]
 
     def filter(self, predicate: Callable[[EntityDescriptor], bool]) -> Self:
-        return type(self)(filter(predicate, self), shape_id=self._shape_id)
+        return type(self)(
+            filter(predicate, self), shape_id=self._shape_id, prov_id=self._prov_id
+        )
 
     def sort_by(self, key) -> Self:
-        return type(self)(sorted(self, key=key), shape_id=self._shape_id)
+        return type(self)(
+            sorted(self, key=key), shape_id=self._shape_id, prov_id=self._prov_id
+        )
 
     def first(self) -> EntityDescriptor:
         return self[0]
@@ -211,27 +225,82 @@ class EntitySet(Sequence[EntityDescriptor]):
             )
         )
 
+    def _filter_provenance(
+        self, attr: str, value: str, *, strict: bool = False
+    ) -> Self:
+        shape_id = _resolve_shape(self._shape_id)
+        if not self._items:
+            return type(self)((), shape_id=shape_id, prov_id=self._prov_id)
+        ctx = current_context()
+        face_info = ctx.face_provenance_info(shape_id, prov_id=self._prov_id)
+        if not face_info:
+            return type(self)((), shape_id=shape_id, prov_id=self._prov_id)
+        inc_map: dict[int, tuple[int, ...]] | None = None
+        matched: list[EntityDescriptor] = []
+        for entity in self._items:
+            if entity.kind == "face":
+                ep = face_info.get(entity.id)
+                if ep is not None and value in getattr(ep, attr):
+                    matched.append(entity)
+            elif entity.kind == "edge":
+                if inc_map is None:
+                    inc_map = ctx._edge_face_ids(shape_id)
+                fids = inc_map.get(entity.id, ())
+                if not fids:
+                    continue
+                inc_provs = [face_info.get(fid) for fid in fids]
+                if strict:
+                    if all(
+                        ep is not None and value in getattr(ep, attr)
+                        for ep in inc_provs
+                    ):
+                        matched.append(entity)
+                elif any(
+                    ep is not None and value in getattr(ep, attr) for ep in inc_provs
+                ):
+                    matched.append(entity)
+            else:
+                if strict:
+                    if all(value in getattr(ep, attr) for ep in face_info.values()):
+                        matched.append(entity)
+                elif any(value in getattr(ep, attr) for ep in face_info.values()):
+                    matched.append(entity)
+        return type(self)(matched, shape_id=shape_id, prov_id=self._prov_id)
+
+    def from_feature(self, name: str, *, strict: bool = False) -> Self:
+        """Filter entities originating from feature `name`."""
+        return self._filter_provenance("features", name, strict=strict)
+
+    def tagged(self, tag: str, *, strict: bool = False) -> Self:
+        """Filter entities carrying semantic `tag`."""
+        return self._filter_provenance("tags", tag, strict=strict)
+
 
 def _face_adjacent_to_instance(
     self: FaceSelector, face_or_part, face=None
 ) -> FaceSelector:
     if face is None:
         shape_id = _resolve_shape(self._shape_id)
+        prov_id = self._prov_id
         target = face_or_part
     else:
         shape_id = _resolve_shape(self._shape_id, face_or_part)
+        prov_id = _resolve_prov_id(self._prov_id, face_or_part)
         target = face
     adj = current_context().kernel.adjacent_faces(shape_id, FaceId(_single_id(target)))
     allowed = {f.id for f in self}
-    return FaceSelector([f for f in adj if f.id in allowed], shape_id=shape_id)
+    return FaceSelector(
+        [f for f in adj if f.id in allowed], shape_id=shape_id, prov_id=prov_id
+    )
 
 
 def _face_adjacent_to_class(
     cls: type[FaceSelector], part, face
 ) -> FaceSelector:
     shape_id = _resolve_shape(None, part)
+    prov_id = _resolve_prov_id(None, part)
     adj = current_context().kernel.adjacent_faces(shape_id, FaceId(_single_id(face)))
-    return cls(adj, shape_id=shape_id)
+    return cls(adj, shape_id=shape_id, prov_id=prov_id)
 
 
 def _edge_of_face_instance(
@@ -239,19 +308,24 @@ def _edge_of_face_instance(
 ) -> EdgeSelector:
     if face is None:
         shape_id = _resolve_shape(self._shape_id)
+        prov_id = self._prov_id
         target = face_or_part
     else:
         shape_id = _resolve_shape(self._shape_id, face_or_part)
+        prov_id = _resolve_prov_id(self._prov_id, face_or_part)
         target = face
     f_edges = current_context().kernel.face_edges(shape_id, FaceId(_single_id(target)))
     allowed = {e.id for e in self}
-    return EdgeSelector([e for e in f_edges if e.id in allowed], shape_id=shape_id)
+    return EdgeSelector(
+        [e for e in f_edges if e.id in allowed], shape_id=shape_id, prov_id=prov_id
+    )
 
 
 def _edge_of_face_class(cls: type[EdgeSelector], part, face) -> EdgeSelector:
     shape_id = _resolve_shape(None, part)
+    prov_id = _resolve_prov_id(None, part)
     f_edges = current_context().kernel.face_edges(shape_id, FaceId(_single_id(face)))
-    return cls(f_edges, shape_id=shape_id)
+    return cls(f_edges, shape_id=shape_id, prov_id=prov_id)
 
 
 def _edge_shared_by_instance(
@@ -259,9 +333,11 @@ def _edge_shared_by_instance(
 ) -> EdgeSelector:
     if face_b is None:
         shape_id = _resolve_shape(self._shape_id)
+        prov_id = self._prov_id
         fa, fb = face_a_or_part, face_b_or_face_a
     else:
         shape_id = _resolve_shape(self._shape_id, face_a_or_part)
+        prov_id = _resolve_prov_id(self._prov_id, face_a_or_part)
         fa, fb = face_b_or_face_a, face_b
     kernel = current_context().kernel
     edges_a = kernel.face_edges(shape_id, FaceId(_single_id(fa)))
@@ -270,6 +346,7 @@ def _edge_shared_by_instance(
     return EdgeSelector(
         [e for e in edges_a if e.id in ids_b and e.id in allowed],
         shape_id=shape_id,
+        prov_id=prov_id,
     )
 
 
@@ -277,10 +354,13 @@ def _edge_shared_by_class(
     cls: type[EdgeSelector], part, face_a, face_b
 ) -> EdgeSelector:
     shape_id = _resolve_shape(None, part)
+    prov_id = _resolve_prov_id(None, part)
     kernel = current_context().kernel
     edges_a = kernel.face_edges(shape_id, FaceId(_single_id(face_a)))
     ids_b = {e.id for e in kernel.face_edges(shape_id, FaceId(_single_id(face_b)))}
-    return cls([e for e in edges_a if e.id in ids_b], shape_id=shape_id)
+    return cls(
+        [e for e in edges_a if e.id in ids_b], shape_id=shape_id, prov_id=prov_id
+    )
 
 
 def _edge_tangent_chain_instance(
@@ -293,19 +373,20 @@ def _edge_tangent_chain_instance(
         EdgeId(_single_id(target)),
         angle_tol_rad=math.radians(angle_tol_deg),
     )
-    return EdgeSelector(chain, shape_id=shape_id)
+    return EdgeSelector(chain, shape_id=shape_id, prov_id=self._prov_id)
 
 
 def _edge_tangent_chain_class(
     cls: type[EdgeSelector], part, seed_edge, angle_tol_deg: float = 1.0
 ) -> EdgeSelector:
     shape_id = _resolve_shape(None, part)
+    prov_id = _resolve_prov_id(None, part)
     chain = current_context().kernel.tangent_edges(
         shape_id,
         EdgeId(_single_id(seed_edge)),
         angle_tol_rad=math.radians(angle_tol_deg),
     )
-    return cls(chain, shape_id=shape_id)
+    return cls(chain, shape_id=shape_id, prov_id=prov_id)
 
 
 class FaceSelector(EntitySet):
@@ -325,7 +406,7 @@ class FaceSelector(EntitySet):
                 if neighbor.id not in excluded and neighbor.id not in seen:
                     seen.add(neighbor.id)
                     result.append(neighbor)
-        return FaceSelector(result, shape_id=shape_id)
+        return FaceSelector(result, shape_id=shape_id, prov_id=self._prov_id)
 
     def edges(self) -> EdgeSelector:
         """Edges bounding any face in this selection."""
@@ -338,7 +419,7 @@ class FaceSelector(EntitySet):
                 if edge.id not in seen:
                     seen.add(edge.id)
                     result.append(edge)
-        return EdgeSelector(result, shape_id=shape_id)
+        return EdgeSelector(result, shape_id=shape_id, prov_id=self._prov_id)
 
 
 class EdgeSelector(EntitySet):
@@ -361,7 +442,32 @@ class EdgeSelector(EntitySet):
                 if face.id not in seen:
                     seen.add(face.id)
                     result.append(face)
-        return FaceSelector(result, shape_id=shape_id)
+        return FaceSelector(result, shape_id=shape_id, prov_id=self._prov_id)
+
+    def between_features(self, feature_a: str, feature_b: str) -> EdgeSelector:
+        """Select intersection edges whose incident faces include both features."""
+        shape_id = _resolve_shape(self._shape_id)
+        if not self._items:
+            return EdgeSelector((), shape_id=shape_id, prov_id=self._prov_id)
+        ctx = current_context()
+        face_info = ctx.face_provenance_info(shape_id, prov_id=self._prov_id)
+        if not face_info:
+            return EdgeSelector((), shape_id=shape_id, prov_id=self._prov_id)
+        inc_map = ctx._edge_face_ids(shape_id)
+        matched: list[EntityDescriptor] = []
+        for edge in self._items:
+            fids = inc_map.get(edge.id, ())
+            inc_features = [face_info[fid].features for fid in fids if fid in face_info]
+            if len(inc_features) < 2:
+                continue
+            if any(
+                feature_a in inc_features[i] and feature_b in inc_features[j]
+                for i in range(len(inc_features))
+                for j in range(len(inc_features))
+                if i != j
+            ):
+                matched.append(edge)
+        return EdgeSelector(matched, shape_id=shape_id, prov_id=self._prov_id)
 
 
 class SolidSelector(EntitySet):

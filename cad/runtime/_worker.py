@@ -433,10 +433,17 @@ def _artifacts(
     meshes = _meshes(
         ctx.kernel, parts, config, assembly=assembly, entity_cache=entity_cache
     )
-    pick_entries = [
-        (name, mesh, ctx.face_provenance(parts[name].shape_id))
-        for name, mesh, _ in meshes
-    ]
+    pick_entries = []
+    for name, mesh, _ in meshes:
+        part = parts[name]
+        face_info = ctx.face_provenance_info(part.shape_id, prov_id=part._prov_id)
+        has_identity = any(ep.features or ep.tags for ep in face_info.values())
+        edge_info = (
+            ctx.edge_provenance_info(part.shape_id, prov_id=part._prov_id)
+            if has_identity
+            else {}
+        )
+        pick_entries.append((name, mesh, face_info, edge_info))
     should_render = config["render"] if render is None else render
     if should_render:
         report.stage_reached = 3
@@ -661,12 +668,31 @@ def _execute(ctx, config, report):
         return result
     if action == "inspect":
         _prime_entities(kernel, parts)
-        shape = parts[args["body"]].shape_id
-        provenance = ctx.face_provenance(shape) if args["kind"] == "face" else {}
-        return [
-            dict(**asdict(e), provenance=provenance.get(e.id))
-            for e in kernel.entities(shape, args["kind"])
-        ]
+        part = parts[args["body"]]
+        shape = part.shape_id
+        if args["kind"] == "face":
+            prov_info = ctx.face_provenance_info(shape, prov_id=part._prov_id)
+        elif args["kind"] == "edge":
+            face_info = ctx.face_provenance_info(shape, prov_id=part._prov_id)
+            prov_info = (
+                ctx.edge_provenance_info(shape, prov_id=part._prov_id)
+                if any(ep.features or ep.tags for ep in face_info.values())
+                else {}
+            )
+        else:
+            prov_info = {}
+        entries = []
+        for e in kernel.entities(shape, args["kind"]):
+            ep = prov_info.get(e.id)
+            entries.append(
+                dict(
+                    **asdict(e),
+                    provenance=(ep.source or None) if ep is not None else None,
+                    features=list(ep.features) if ep is not None else [],
+                    tags=list(ep.tags) if ep is not None else [],
+                )
+            )
+        return entries
     if action == "measure":
         a, b = args["body_a"], args["body_b"]
         first = parts[a].shape_id

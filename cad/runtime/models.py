@@ -23,6 +23,8 @@ class EntitySummary(BaseModel):
     radius: float | None = None
     signature: str = ""
     provenance: str | None = None
+    features: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
 
 
 class BodyReport(BaseModel):
@@ -147,6 +149,8 @@ class SelectionContext(BaseModel):
     normal_or_axis: Vec3Model | None = None
     hit_point: Vec3Model = (0.0, 0.0, 0.0)
     provenance: str | None = None
+    features: list[str] = Field(default_factory=list)
+    tags: list[str] = Field(default_factory=list)
     timestamp: str = ""
 
 
