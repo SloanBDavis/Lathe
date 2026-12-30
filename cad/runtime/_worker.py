@@ -5,9 +5,12 @@ import json
 import os
 import sys
 import traceback
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict
 from pathlib import Path
 from types import ModuleType
+
+import numpy as np
 
 from cad.dsl import (
     Assembly,
@@ -20,11 +23,19 @@ from cad.dsl import (
 )
 from cad.dsl.part import _validate_shape
 from cad.kernel import get_kernel
-from cad.kernel.protocol import MeshOptions, Plane, ValidationResult
+from cad.kernel.protocol import (
+    EntityDescriptor,
+    Mat4,
+    MeshOptions,
+    Plane,
+    Tessellation,
+    ValidationResult,
+)
 
 from .artifacts import write_glb, write_pick_map
 from .models import (
     AssertionResult,
+    BBoxModel,
     BodyReport,
     BuildReport,
     BuildStageError,
@@ -89,26 +100,16 @@ def _valid_body(check: ValidationResult, allow_multi_solid: bool) -> bool:
     )
 
 
-def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
-    kernel = ctx.kernel
-    report.stage_reached = 1
-    shapes = {name: p.shape_id for name, p in parts.items()}
-    checks = {
-        name: _validate_shape(kernel, part.shape_id, part.allow_multi_solid)
-        for name, part in parts.items()
-    }
-    for name, check in checks.items():
-        if not _valid_body(check, parts[name].allow_multi_solid):
-            report.errors.append(
-                BuildStageError(
-                    stage=1,
-                    code="NON_MANIFOLD",
-                    message=f"{name}: {check}",
-                )
-            )
-
-    if not report.errors:
-        report.stage_reached = 2
+def _populate_bodies(
+    kernel,
+    parts: dict[str, Part],
+    shapes: dict[str, int],
+    checks: dict[str, ValidationResult],
+    report: BuildReport,
+) -> dict[str, tuple[tuple[EntityDescriptor, ...], tuple[EntityDescriptor, ...]]]:
+    entity_cache: dict[
+        str, tuple[tuple[EntityDescriptor, ...], tuple[EntityDescriptor, ...]]
+    ] = {}
     for name, shape in shapes.items():
         check = checks[name]
         invalid = not _valid_body(check, parts[name].allow_multi_solid)
@@ -124,27 +125,31 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
             if not invalid:
                 raise
             edges = []
+        entity_cache[name] = (tuple(faces), tuple(edges))
         try:
-            bbox = asdict(kernel.bounding_box(shape))
+            bb = kernel.bounding_box(shape)
+            bbox = BBoxModel(min_pt=bb.min_pt, max_pt=bb.max_pt)
         except KernelError:
             if not invalid:
                 raise
-            bbox = {"min_pt": (0.0, 0.0, 0.0), "max_pt": (0.0, 0.0, 0.0)}
+            bbox = BBoxModel(min_pt=(0.0, 0.0, 0.0), max_pt=(0.0, 0.0, 0.0))
         try:
-            mass = asdict(kernel.mass_properties(shape))
+            mp = kernel.mass_properties(shape)
+            volume = mp.volume
+            surface_area = mp.surface_area
+            center_of_mass = mp.center_of_mass
+            inertia_tensor = mp.inertia_tensor
         except KernelError:
             if not invalid:
                 raise
-            mass = {
-                "volume": 0.0,
-                "surface_area": 0.0,
-                "center_of_mass": (0.0, 0.0, 0.0),
-                "inertia_tensor": (
-                    (0.0, 0.0, 0.0),
-                    (0.0, 0.0, 0.0),
-                    (0.0, 0.0, 0.0),
-                ),
-            }
+            volume = 0.0
+            surface_area = 0.0
+            center_of_mass = (0.0, 0.0, 0.0)
+            inertia_tensor = (
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+                (0.0, 0.0, 0.0),
+            )
         holes = [
             {
                 "radius": f.radius,
@@ -158,16 +163,29 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
         report.bodies.append(
             BodyReport(
                 name=name,
-                **asdict(check),
+                valid=check.valid,
+                is_closed_manifold=check.is_closed_manifold,
+                solid_count=check.solid_count,
+                issues=list(check.issues),
                 bbox=bbox,
-                **mass,
+                volume=volume,
+                surface_area=surface_area,
+                center_of_mass=center_of_mass,
+                inertia_tensor=inertia_tensor,
                 face_count=len(faces),
                 edge_count=len(edges),
                 hole_summary=holes,
             )
         )
-    if report.errors:
-        return
+    return entity_cache
+
+
+def _finalize_stage2(
+    ctx: BuildContext,
+    parts: dict[str, Part],
+    shapes: dict[str, int],
+    report: BuildReport,
+) -> None:
     if len(parts) > 1:
         # Record collisions independently of the model's fit/clearance policy.
         report.interferences = [
@@ -187,26 +205,198 @@ def _verify(ctx: BuildContext, parts: dict[str, Part], report: BuildReport):
             )
 
 
-def _meshes(kernel, parts, config):
-    result = []
+def _verify(
+    ctx: BuildContext,
+    parts: dict[str, Part],
+    report: BuildReport,
+    *,
+    mesh_config=None,
+    assembly: Assembly | None = None,
+):
+    kernel = ctx.kernel
+    report.stage_reached = 1
+    shapes = {name: p.shape_id for name, p in parts.items()}
+    precheck_si = getattr(kernel, "_precheck_self_intersections", None)
+    if precheck_si is not None and len(parts) > 1:
+        precheck_si(list(shapes.values()))
+    checks = {
+        name: _validate_shape(kernel, part.shape_id, part.allow_multi_solid)
+        for name, part in parts.items()
+    }
+    for name, check in checks.items():
+        if not _valid_body(check, parts[name].allow_multi_solid):
+            report.errors.append(
+                BuildStageError(
+                    stage=1,
+                    code="NON_MANIFOLD",
+                    message=f"{name}: {check}",
+                )
+            )
+
+    if not report.errors:
+        report.stage_reached = 2
+        premesh = getattr(kernel, "_premesh_batch", None)
+        if premesh is not None and mesh_config is not None:
+            batch = []
+            for name, part in parts.items():
+                proto = (
+                    assembly.nodes[name].part
+                    if assembly is not None and name in assembly.nodes
+                    else part
+                )
+                batch.append((proto.shape_id, _effective_mesh_options(proto, mesh_config)))
+            premesh(batch)
+    entity_cache = _populate_bodies(kernel, parts, shapes, checks, report)
+    if report.errors:
+        return entity_cache
+    _finalize_stage2(ctx, parts, shapes, report)
+    return entity_cache
+
+
+def _transform_tessellation(
+    proto: Tessellation,
+    matrix: Mat4,
+    placed_faces: tuple[EntityDescriptor, ...],
+    placed_edges: tuple[EntityDescriptor, ...],
+) -> Tessellation:
+    if matrix == mat4_identity():
+        return Tessellation(
+            proto.positions,
+            proto.normals,
+            proto.indices,
+            proto.edge_positions,
+            proto.face_tri_ranges,
+            proto.edge_seg_ranges,
+            placed_faces,
+            placed_edges,
+        )
+    m = np.asarray(matrix, dtype=np.float32).reshape(4, 4)
+    rot_t = np.ascontiguousarray(m[:3, :3].T)
+    trans = m[:3, 3]
+    positions = (
+        proto.positions @ rot_t + trans
+        if len(proto.positions)
+        else proto.positions
+    )
+    normals = (
+        proto.normals @ rot_t
+        if len(proto.normals)
+        else proto.normals
+    )
+    edge_positions = (
+        proto.edge_positions @ rot_t + trans
+        if len(proto.edge_positions)
+        else proto.edge_positions
+    )
+    return Tessellation(
+        positions,
+        normals,
+        proto.indices,
+        edge_positions,
+        proto.face_tri_ranges,
+        proto.edge_seg_ranges,
+        placed_faces,
+        placed_edges,
+    )
+
+
+def _effective_mesh_options(part: Part, config) -> MeshOptions:
+    default_linear = float(config["linear"])
+    default_angular = float(config["angular"])
+    default_relative = bool(config.get("relative", False))
+    override_mesh = bool(config.get("override_mesh", False))
+    if part.mesh_options is not None and not override_mesh:
+        return part.mesh_options
+    return MeshOptions(
+        linear_deflection=default_linear,
+        angular_deflection=default_angular,
+        relative=default_relative,
+    )
+
+
+def _tessellate_shape(
+    kernel, shape_id, part: Part, config, *, geometry_only: bool = False
+) -> Tessellation:
     default_linear = config["linear"]
     default_angular = config["angular"]
     default_relative = bool(config.get("relative", False))
     override_mesh = bool(config.get("override_mesh", False))
+    fn = (
+        getattr(kernel, "_tessellate_geometry", kernel.tessellate)
+        if geometry_only
+        else kernel.tessellate
+    )
+    if part.mesh_options is not None and not override_mesh:
+        return fn(shape_id, options=part.mesh_options)
+    if default_relative:
+        return fn(
+            shape_id,
+            options=MeshOptions(
+                linear_deflection=default_linear,
+                angular_deflection=default_angular,
+                relative=True,
+            ),
+        )
+    return fn(shape_id, default_linear, default_angular)
+
+
+def _meshes(kernel, parts, config, *, assembly: Assembly | None = None, entity_cache=None):
+    result = []
+    use_prototypes = (
+        assembly is not None and kernel.capabilities().name == "occt"
+    )
+    proto_meshes: dict[tuple[int, MeshOptions], Tessellation] = {}
     for name, part in parts.items():
-        if part.mesh_options is not None and not override_mesh:
-            mesh = kernel.tessellate(part.shape_id, options=part.mesh_options)
-        elif default_relative:
-            mesh = kernel.tessellate(
-                part.shape_id,
-                options=MeshOptions(
-                    linear_deflection=default_linear,
-                    angular_deflection=default_angular,
-                    relative=True,
-                ),
-            )
-        else:
-            mesh = kernel.tessellate(part.shape_id, default_linear, default_angular)
+        mesh = None
+        if use_prototypes and name in assembly.nodes:
+            node = assembly.nodes[name]
+            eff_opts = _effective_mesh_options(node.part, config)
+            proto_key = (node.part.shape_id, eff_opts)
+            proto_mesh = proto_meshes.get(proto_key)
+            if proto_mesh is None:
+                proto_mesh = _tessellate_shape(
+                    kernel,
+                    node.part.shape_id,
+                    node.part,
+                    config,
+                    geometry_only=True,
+                )
+                proto_meshes[proto_key] = proto_mesh
+            if entity_cache is not None and name in entity_cache:
+                placed_faces, placed_edges = entity_cache[name]
+            else:
+                placed_faces = tuple(kernel.entities(part.shape_id, "face"))
+                placed_edges = tuple(kernel.entities(part.shape_id, "edge"))
+            if len(placed_faces) == len(proto_mesh.face_tri_ranges) and len(
+                placed_edges
+            ) == len(proto_mesh.edge_seg_ranges):
+                mesh = _transform_tessellation(
+                    proto_mesh,
+                    assembly.world_transform(name),
+                    placed_faces,
+                    placed_edges,
+                )
+        if mesh is None:
+            if entity_cache is not None and name in entity_cache and use_prototypes:
+                raw_mesh = _tessellate_shape(
+                    kernel, part.shape_id, part, config, geometry_only=True
+                )
+                placed_faces, placed_edges = entity_cache[name]
+                if len(placed_faces) == len(raw_mesh.face_tri_ranges) and len(
+                    placed_edges
+                ) == len(raw_mesh.edge_seg_ranges):
+                    mesh = Tessellation(
+                        raw_mesh.positions,
+                        raw_mesh.normals,
+                        raw_mesh.indices,
+                        raw_mesh.edge_positions,
+                        raw_mesh.face_tri_ranges,
+                        raw_mesh.edge_seg_ranges,
+                        placed_faces,
+                        placed_edges,
+                    )
+            if mesh is None:
+                mesh = _tessellate_shape(kernel, part.shape_id, part, config)
         result.append((name, mesh, part.color))
     return result
 
@@ -228,32 +418,61 @@ def _export_obj(meshes, output_path: Path) -> None:
 
 
 def _artifacts(
-    ctx, parts, config, report, *, body_groups=None, render: bool | None = None
+    ctx,
+    parts,
+    config,
+    report,
+    *,
+    body_groups=None,
+    render: bool | None = None,
+    assembly: Assembly | None = None,
+    entity_cache=None,
 ):
     directory = Path(config["args"]["directory"])
-    meshes = _meshes(ctx.kernel, parts, config)
-    write_glb(meshes, directory / "model.glb")
-    write_pick_map(
-        [
-            (name, mesh, ctx.face_provenance(parts[name].shape_id))
-            for name, mesh, _ in meshes
-        ],
-        report.content_hash,
-        directory / "pick_map.json",
+    meshes = _meshes(
+        ctx.kernel, parts, config, assembly=assembly, entity_cache=entity_cache
     )
-    report.artifacts.update(glb="model.glb", pick_map="pick_map.json")
-    if config["render"] if render is None else render:
+    pick_entries = [
+        (name, mesh, ctx.face_provenance(parts[name].shape_id))
+        for name, mesh, _ in meshes
+    ]
+    should_render = config["render"] if render is None else render
+    if should_render:
         report.stage_reached = 3
         from .renderer import render_contact_sheet
 
         sheet = "views/contact_sheet.png"
-        render_contact_sheet(
-            meshes,
-            directory / sheet,
-            title=Path(report.model_path).name,
-            body_groups=body_groups or None,
+
+        def _write_files():
+            write_glb(meshes, directory / "model.glb")
+            write_pick_map(
+                pick_entries,
+                report.content_hash,
+                directory / "pick_map.json",
+            )
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            writer_fut = pool.submit(_write_files)
+            try:
+                render_contact_sheet(
+                    meshes,
+                    directory / sheet,
+                    title=Path(report.model_path).name,
+                    body_groups=body_groups or None,
+                )
+            finally:
+                writer_fut.result()
+        report.artifacts.update(
+            glb="model.glb", pick_map="pick_map.json", contact_sheet=sheet
         )
-        report.artifacts["contact_sheet"] = sheet
+    else:
+        write_glb(meshes, directory / "model.glb")
+        write_pick_map(
+            pick_entries,
+            report.content_hash,
+            directory / "pick_map.json",
+        )
+        report.artifacts.update(glb="model.glb", pick_map="pick_map.json")
 
 
 def _export(kernel, parts, output, verify, *, assembly=None):
@@ -313,20 +532,43 @@ def _execute(ctx, config, report):
     else:
         parts = model
     kernel = ctx.kernel
+    assembly_model = model if isinstance(model, Assembly) else None
     if action in ("build", "sample"):
-        _verify(ctx, parts, report)
+        entity_cache = _verify(
+            ctx,
+            parts,
+            report,
+            mesh_config=config if action == "build" else None,
+            assembly=assembly_model,
+        )
         if action == "build" and not report.errors:
             if config["sweep"]:
-                _artifacts(ctx, parts, config, report, render=False)
+                _artifacts(
+                    ctx,
+                    parts,
+                    config,
+                    report,
+                    render=False,
+                    assembly=assembly_model,
+                    entity_cache=entity_cache,
+                )
                 samples = cls.sweep_samples(initial=report.params_values)
                 return [[label, params] for label, params in samples]
-            _artifacts(ctx, parts, config, report, body_groups=body_groups)
+            _artifacts(
+                ctx,
+                parts,
+                config,
+                report,
+                body_groups=body_groups,
+                assembly=assembly_model,
+                entity_cache=entity_cache,
+            )
         return None
     if action == "contact_sheet":
         from .renderer import render_contact_sheet
 
         directory = Path(args["directory"])
-        meshes = _meshes(kernel, parts, config)
+        meshes = _meshes(kernel, parts, config, assembly=assembly_model)
         report.stage_reached = 3
         sheet = "views/contact_sheet.png"
         render_contact_sheet(
@@ -399,7 +641,9 @@ def _execute(ctx, config, report):
                     mesh_cfg["angular"] = mesh_opts.angular_deflection
                     mesh_cfg["relative"] = mesh_opts.relative
                     mesh_cfg["override_mesh"] = True
-                _export_obj(_meshes(kernel, parts, mesh_cfg), out_path)
+                _export_obj(
+                    _meshes(kernel, parts, mesh_cfg, assembly=assembly_model), out_path
+                )
             return {
                 "ok": True,
                 "output_path": str(out_path),
@@ -440,7 +684,7 @@ def _execute(ctx, config, report):
         selection = {n: parts[n] for n in args["bodies"]} if args["bodies"] else parts
         _prime_entities(kernel, parts if args["highlights"] else selection)
         render_custom_view(
-            _meshes(kernel, selection, config),
+            _meshes(kernel, selection, config, assembly=assembly_model),
             Path(args["output"]),
             CameraSpec.model_validate(args["camera"]),
             SectionPlaneSpec.model_validate(args["plane"]) if args["plane"] else None,
@@ -547,13 +791,24 @@ def _error(exc, report):
     )
 
 
-def main():
+def main(*, fast_exit: bool = False):
     # Hand the session ID to the parent before any model code runs, then
     # disconnect the descriptor so native output cannot corrupt the ID.
     os.write(1, f"{os.getpid()}\n".encode())
     os.dup2(2, 1)
-    output = Path(sys.argv[1])
-    config = json.load(sys.stdin)
+    standby = len(sys.argv) > 1 and sys.argv[1] == "--standby"
+    if standby:
+        # Pre-import OCCT before blocking for one isolated job.
+        import cad.kernel.occt  # noqa: F401
+
+        raw = sys.stdin.read()
+        if not raw:
+            return
+        config = json.loads(raw)
+        output = Path(config.pop("_result_path"))
+    else:
+        output = Path(sys.argv[1])
+        config = json.load(sys.stdin)
     report = BuildReport.model_validate(config["report"])
     value = None
     try:
@@ -563,16 +818,21 @@ def main():
             with build_context(kernel, model_file=report.model_path) as ctx:
                 value = _execute(ctx, config, report)
         finally:
-            kernel.close()
+            if not fast_exit:
+                kernel.close()
     # A script can also raise SystemExit. Preserve its location for the caller.
     except BaseException as exc:  # noqa: BLE001
         report.errors.append(_error(exc, report))
     report.ok = not report.errors
     output.write_text(
-        json.dumps({"report": report.model_dump(mode="json"), "value": value}),
+        f'{{"report":{report.model_dump_json()},"value":{json.dumps(value)}}}',
         encoding="utf-8",
     )
+    if fast_exit:
+        # Single-use worker: all files are flushed and closed; skip native
+        # C++ static teardown (~220 ms for OCP.so) and let the OS reclaim memory.
+        os._exit(0)
 
 
 if __name__ == "__main__":
-    main()
+    main(fast_exit=True)

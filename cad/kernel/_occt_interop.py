@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import array
 import json
 import math
 from collections import defaultdict
@@ -31,7 +32,7 @@ from OCP.collections import (
     Sequence_TDF_Label,
 )
 from OCP.GCPnts import GCPnts_TangentialDeflection
-from OCP.GeomAbs import GeomAbs_Sphere
+from OCP.GeomAbs import GeomAbs_Line, GeomAbs_Sphere
 from OCP.gp import gp_Trsf, gp_Vec
 from OCP.GProp import GProp_GProps
 from OCP.IFSelect import IFSelect_RetDone
@@ -211,6 +212,47 @@ def build_mesh_parameters(opts: MeshOptions) -> IMeshTools_Parameters:
     return params
 
 
+def premesh_batch(
+    kernel: OcctKernel,
+    items: list[tuple[ShapeId, MeshOptions]] | tuple[tuple[ShapeId, MeshOptions], ...],
+) -> None:
+    """Batch-mesh unmeshed unique prototype TShapes grouped by MeshOptions in parallel."""
+    groups: dict[MeshOptions, list[tuple[int, TopoDS_Shape]]] = defaultdict(list)
+    seen: set[tuple[int, MeshOptions]] = set()
+    for shape_id, raw_opts in items:
+        opts = resolve_mesh_options(options=raw_opts)
+        raw_shape = kernel._shapes[shape_id]
+        tidx = kernel._tshape_index(raw_shape)
+        if kernel._meshed_options.get(tidx) == opts or (tidx, opts) in seen:
+            continue
+        seen.add((tidx, opts))
+        groups[opts].append((tidx, raw_shape.Located(TopLoc_Location())))
+
+    # Only batch shapes whose TShape is requested with a single MeshOptions here;
+    # shapes with multiple conflicting MeshOptions are meshed on demand in tessellate().
+    tidx_counts: dict[int, int] = defaultdict(int)
+    for entries in groups.values():
+        for tidx, _ in entries:
+            tidx_counts[tidx] += 1
+
+    builder = BRep_Builder()
+    for opts, entries in groups.items():
+        clean_entries = [(tidx, sh) for tidx, sh in entries if tidx_counts[tidx] == 1]
+        if not clean_entries:
+            continue
+        comp = TopoDS_Compound()
+        builder.MakeCompound(comp)
+        for tidx, sh in clean_entries:
+            if tidx in kernel._meshed_options:
+                BRepTools.Clean_s(sh)
+            builder.Add(comp, sh)
+        params = build_mesh_parameters(opts)
+        mesher = BRepMesh_IncrementalMesh(comp, params)
+        if mesher.IsDone():
+            for tidx, _ in clean_entries:
+                kernel._meshed_options[tidx] = opts
+
+
 def tessellate(
     kernel: OcctKernel,
     shape: ShapeId,
@@ -218,61 +260,146 @@ def tessellate(
     angular_deflection: float = 0.25,
     *,
     options: MeshOptions | None = None,
+    include_descriptors: bool = True,
 ) -> Tessellation:
     opts = resolve_mesh_options(linear_deflection, angular_deflection, options)
     params = build_mesh_parameters(opts)
     raw_shape = kernel._shapes[shape]
-    # Clear cached face triangulations so differing MeshOptions always take effect.
-    BRepTools.Clean_s(raw_shape)
-    mesher = BRepMesh_IncrementalMesh(raw_shape, params)
-    _require(mesher.IsDone(), "Meshing failed")
+    tshape_idx = kernel._tshape_index(raw_shape)
+    if kernel._meshed_options.get(tshape_idx) != opts:
+        # Clear cached face triangulations so differing MeshOptions always take effect.
+        BRepTools.Clean_s(raw_shape)
+        mesher = BRepMesh_IncrementalMesh(raw_shape, params)
+        _require(mesher.IsDone(), "Meshing failed")
+        kernel._meshed_options[tshape_idx] = opts
 
-    positions, normals, indices, lines = [], [], [], []
-    face_ranges, edge_ranges = [], []
-    faces, edges = [], []
+    pos_buf = array.array("f")
+    norm_buf = array.array("f")
+    idx_buf = array.array("I")
+    pos_ext = pos_buf.extend
+    norm_ext = norm_buf.extend
+    idx_ext = idx_buf.extend
+    face_ranges: list[tuple[int, int]] = []
+    faces = []
+    vert_total = 0
+    tri_total = 0
 
     for face in kernel._items(shape, "face"):
-        faces.append(kernel._descriptor(face, "face"))
+        if include_descriptors:
+            faces.append(kernel._descriptor(face, "face"))
         loc = TopLoc_Location()
         mesh = BRep_Tool.Triangulation_s(face, loc)
+        if mesh is None or not mesh.NbTriangles():
+            BRepTools.Clean_s(raw_shape)
+            mesher = BRepMesh_IncrementalMesh(raw_shape, params)
+            _require(mesher.IsDone(), "Meshing failed")
+            kernel._meshed_options[tshape_idx] = opts
+            loc = TopLoc_Location()
+            mesh = BRep_Tool.Triangulation_s(face, loc)
         _require(mesh is not None and mesh.NbTriangles(), "Missing face triangulation")
-        BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, mesh)
-        tr = loc.Transformation()
+        if not mesh.HasNormals():
+            BRepLib_ToolTriangulatedShape.ComputeNormals_s(face, mesh)
+
+        nb_nodes = mesh.NbNodes()
+        nb_tris = mesh.NbTriangles()
+        node_fn = mesh.Node
+        norm_fn = mesh.Normal
+        tri_fn = mesh.Triangle
         reverse = face.Orientation() == TopAbs_REVERSED
-        offset = len(positions) - 1
-        for i in range(1, mesh.NbNodes() + 1):
-            positions.append(mesh.Node(i).Transformed(tr).Coord())
-            normal = mesh.Normal(i).Transformed(tr)
+        offset = vert_total - 1
+
+        if loc.IsIdentity():
             if reverse:
-                normal.Reverse()
-            normals.append(normal.Coord())
-        face_ranges.append((len(indices), mesh.NbTriangles()))
-        for i in range(1, mesh.NbTriangles() + 1):
-            a, b, c = mesh.Triangle(i).Get()
+                for i in range(1, nb_nodes + 1):
+                    pos_ext(node_fn(i).Coord())
+                    nx, ny, nz = norm_fn(i).Coord()
+                    norm_ext((-nx, -ny, -nz))
+            else:
+                for i in range(1, nb_nodes + 1):
+                    pos_ext(node_fn(i).Coord())
+                    norm_ext(norm_fn(i).Coord())
+        else:
+            tr = loc.Transformation()
             if reverse:
-                b, c = c, b
-            indices.append((a + offset, b + offset, c + offset))
+                for i in range(1, nb_nodes + 1):
+                    pos_ext(node_fn(i).Transformed(tr).Coord())
+                    nx, ny, nz = norm_fn(i).Transformed(tr).Coord()
+                    norm_ext((-nx, -ny, -nz))
+            else:
+                for i in range(1, nb_nodes + 1):
+                    pos_ext(node_fn(i).Transformed(tr).Coord())
+                    norm_ext(norm_fn(i).Transformed(tr).Coord())
+
+        if reverse:
+            for i in range(1, nb_tris + 1):
+                a, b, c = tri_fn(i).Get()
+                idx_ext((a + offset, c + offset, b + offset))
+        else:
+            for i in range(1, nb_tris + 1):
+                a, b, c = tri_fn(i).Get()
+                idx_ext((a + offset, b + offset, c + offset))
+
+        face_ranges.append((tri_total, nb_tris))
+        vert_total += nb_nodes
+        tri_total += nb_tris
+
+    positions = (
+        np.frombuffer(pos_buf, dtype=np.float32).copy().reshape(-1, 3)
+        if pos_buf
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    normals = (
+        np.frombuffer(norm_buf, dtype=np.float32).copy().reshape(-1, 3)
+        if norm_buf
+        else np.empty((0, 3), dtype=np.float32)
+    )
+    indices = (
+        np.frombuffer(idx_buf, dtype=np.uint32).copy().reshape(-1, 3)
+        if idx_buf
+        else np.empty((0, 3), dtype=np.uint32)
+    )
+
+    line_buf = array.array("f")
+    line_ext = line_buf.extend
+    edge_ranges: list[tuple[int, int]] = []
+    edges = []
+    seg_total = 0
+    ang_defl = float(opts.angular_deflection)
+    lin_defl = float(opts.linear_deflection)
 
     for edge in kernel._items(shape, "edge"):
-        edges.append(kernel._descriptor(edge, "edge"))
-        poly = GCPnts_TangentialDeflection(
-            BRepAdaptor_Curve(edge),
-            float(opts.angular_deflection),
-            float(opts.linear_deflection),
-        )
-        _require(poly.NbPoints() >= 2, "Missing edge polyline")
-        edge_ranges.append((len(lines) // 2, poly.NbPoints() - 1))
-        previous = poly.Value(1).Coord()
-        for i in range(2, poly.NbPoints() + 1):
-            current = poly.Value(i).Coord()
-            lines.extend((previous, current))
-            previous = current
+        if include_descriptors:
+            edges.append(kernel._descriptor(edge, "edge"))
+        curve = BRepAdaptor_Curve(edge)
+        if curve.GetType() == GeomAbs_Line:
+            line_ext(curve.Value(curve.FirstParameter()).Coord())
+            line_ext(curve.Value(curve.LastParameter()).Coord())
+            edge_ranges.append((seg_total, 1))
+            seg_total += 1
+            continue
+        poly = GCPnts_TangentialDeflection(curve, ang_defl, lin_defl)
+        nb_pts = poly.NbPoints()
+        _require(nb_pts >= 2, "Missing edge polyline")
+        val_fn = poly.Value
+        prev_pt = val_fn(1).Coord()
+        for i in range(2, nb_pts + 1):
+            curr_pt = val_fn(i).Coord()
+            line_ext(prev_pt)
+            line_ext(curr_pt)
+            prev_pt = curr_pt
+        edge_ranges.append((seg_total, nb_pts - 1))
+        seg_total += nb_pts - 1
 
+    lines = (
+        np.frombuffer(line_buf, dtype=np.float32).copy().reshape(-1, 3)
+        if line_buf
+        else np.empty((0, 3), dtype=np.float32)
+    )
     return Tessellation(
-        np.asarray(positions, np.float32).reshape(-1, 3),
-        np.asarray(normals, np.float32).reshape(-1, 3),
-        np.asarray(indices, np.uint32).reshape(-1, 3),
-        np.asarray(lines, np.float32).reshape(-1, 3),
+        positions,
+        normals,
+        indices,
+        lines,
         np.asarray(face_ranges, np.uint32).reshape(-1, 2),
         np.asarray(edge_ranges, np.uint32).reshape(-1, 2),
         tuple(faces),

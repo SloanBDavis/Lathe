@@ -1,11 +1,13 @@
 """Process isolation and caching for CAD builds and exact kernel queries."""
 
+import atexit
 import json
 import math
 import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from collections.abc import Sequence
 from contextlib import suppress
@@ -62,8 +64,104 @@ def _report(path: Path, options: BuildOptions, key: str) -> BuildReport:
     )
 
 
+_WORKER_CWD = Path(__file__).resolve().parents[2]
+_STANDBY_LOCK = threading.Lock()
+_STANDBY_PROC: tuple[subprocess.Popen[bytes], tuple[tuple[str, str], ...]] | None = None
+
+
+def _standby_env_key(env: dict[str, str]) -> tuple[tuple[str, str], ...]:
+    """Stable subset of env vars affecting worker execution (ignores PYTEST_CURRENT_TEST)."""
+    return tuple(
+        sorted(
+            (k, v)
+            for k, v in env.items()
+            if k != "PYTEST_CURRENT_TEST"
+        )
+    )
+
+
+def _worker_env() -> dict[str, str]:
+    lp_threads = str(min(8, os.cpu_count() or 4))
+    return dict(
+        os.environ,
+        OPENBLAS_NUM_THREADS="1",
+        OMP_NUM_THREADS="1",
+        LP_NUM_THREADS=lp_threads,
+        PYTHONHASHSEED="0",
+    )
+
+
+def _kill_proc_group(proc: subprocess.Popen[bytes] | None, pid: int | None = None) -> None:
+    target = pid if pid is not None else (proc.pid if proc is not None else None)
+    if os.name == "posix" and target is not None and target > 1:
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(target, signal.SIGKILL)
+    if proc is not None and proc.returncode is None:
+        with suppress(OSError, subprocess.SubprocessError):
+            proc.kill()
+            proc.wait(timeout=1.0)
+
+
+def _cleanup_standby() -> None:
+    global _STANDBY_PROC
+    with _STANDBY_LOCK:
+        entry = _STANDBY_PROC
+        _STANDBY_PROC = None
+    if entry is not None:
+        _kill_proc_group(entry[0])
+
+
+atexit.register(_cleanup_standby)
+
+
+def _spawn_standby_occt(env: dict[str, str]) -> None:
+    global _STANDBY_PROC
+    env_key = _standby_env_key(env)
+    with _STANDBY_LOCK:
+        if _STANDBY_PROC is not None:
+            proc, prev_key = _STANDBY_PROC
+            if proc.poll() is None and prev_key == env_key:
+                return
+            _STANDBY_PROC = None
+            _kill_proc_group(proc)
+        try:
+            proc = subprocess.Popen(
+                [sys.executable, "-m", "cad.runtime._worker", "--standby"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                cwd=_WORKER_CWD,
+                env=env,
+            )
+            _STANDBY_PROC = (proc, env_key)
+        except OSError:
+            _STANDBY_PROC = None
+
+
+def _take_standby_occt(env: dict[str, str]) -> subprocess.Popen[bytes] | None:
+    global _STANDBY_PROC
+    env_key = _standby_env_key(env)
+    with _STANDBY_LOCK:
+        entry = _STANDBY_PROC
+        _STANDBY_PROC = None
+    if entry is None:
+        return None
+    proc, prev_key = entry
+    if proc.poll() is not None or prev_key != env_key:
+        _kill_proc_group(proc)
+        return None
+    return proc
+
+
 def _invoke(
-    report: BuildReport, source: str, options: BuildOptions, action: str, **args
+    report: BuildReport,
+    source: str,
+    options: BuildOptions,
+    action: str,
+    *,
+    spawn_standby: bool = True,
+    **args,
 ):
     """Keep IPC separate from model and native-library stdout/stderr."""
     config = {
@@ -78,8 +176,48 @@ def _invoke(
         "render": options.render_views,
         "sweep": options.run_sweep,
     }
+    env = _worker_env()
+    standby = _take_standby_occt(env) if options.kernel == "occt" else None
     with TemporaryDirectory(dir=args.get("directory")) as tmp, TemporaryFile() as group:
         result = Path(tmp) / "result.json"
+        if standby is not None:
+            payload = json.dumps({**config, "_result_path": str(result)}).encode()
+            pid = standby.pid
+            returncode: int | None = None
+            try:
+                stdout_bytes, _ = standby.communicate(
+                    input=payload, timeout=options.timeout_s
+                )
+                first_line = stdout_bytes.split(b"\n", 1)[0].strip()
+                if first_line.isdigit():
+                    pid = int(first_line)
+                returncode = standby.returncode
+            except subprocess.TimeoutExpired:
+                _kill_proc_group(standby, pid)
+                report.errors.append(
+                    BuildStageError(
+                        stage=0,
+                        code="TIMEOUT",
+                        message=f"Build exceeded {options.timeout_s:g}s",
+                    )
+                )
+                return report, None
+            finally:
+                _kill_proc_group(standby, pid)
+            if returncode or not result.is_file():
+                report.errors.append(
+                    BuildStageError(
+                        stage=0,
+                        code="WORKER_FAILED",
+                        message=f"Worker exited without a result (status {returncode})",
+                    )
+                )
+                return report, None
+            data = json.loads(result.read_bytes())
+            if spawn_standby and options.kernel == "occt":
+                _spawn_standby_occt(env)
+            return BuildReport.model_validate(data["report"]), data["value"]
+
         try:
             proc = subprocess.run(
                 [sys.executable, "-m", "cad.runtime._worker", str(result)],
@@ -87,16 +225,10 @@ def _invoke(
                 stdout=group,
                 stderr=subprocess.DEVNULL,
                 start_new_session=True,
-                cwd=Path(__file__).resolve().parents[2],
+                cwd=_WORKER_CWD,
                 timeout=options.timeout_s,
                 check=False,
-                env=dict(
-                    os.environ,
-                    OPENBLAS_NUM_THREADS="1",
-                    OMP_NUM_THREADS="1",
-                    LP_NUM_THREADS="2",
-                    PYTHONHASHSEED="0",
-                ),
+                env=env,
             )
         except subprocess.TimeoutExpired:
             report.errors.append(
@@ -124,6 +256,8 @@ def _invoke(
             )
             return report, None
         data = json.loads(result.read_bytes())
+        if spawn_standby and options.kernel == "occt":
+            _spawn_standby_occt(env)
         return BuildReport.model_validate(data["report"]), data["value"]
 
 
@@ -228,7 +362,12 @@ def build_model(
 
     with TemporaryDirectory(dir=entry) as tmp:
         report, sweep_specs = _invoke(
-            _report(path, opts, key), source, opts, "build", directory=tmp
+            _report(path, opts, key),
+            source,
+            opts,
+            "build",
+            spawn_standby=opts.run_sweep,
+            directory=tmp,
         )
         if opts.run_sweep and not report.errors:
             report.sweep = _run_sweep_samples(
@@ -280,6 +419,8 @@ def build_model(
             pending = Path(tmp) / "build_report.json"
             pending.write_text(report.model_dump_json(), encoding="utf-8")
             pending.replace(entry / "build_report.json")
+    if opts.kernel == "occt" and not opts.run_sweep:
+        _spawn_standby_occt(_worker_env())
     return report
 
 
