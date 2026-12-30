@@ -1,8 +1,8 @@
 # Implementation Tickets Index
 
-Complete end-to-end breakdown of Lathe (the Agent-Native CAD system specified in [ARCHITECTURE.md](../ARCHITECTURE.md)) and its OCCT 8.0 kernel expansion ([COVERAGE.md](../COVERAGE.md)). All 26 feature tickets (`T001`–`T026`) and 21 review/hardening fix tickets (`F001`–`F021`) are complete.
+Complete end-to-end breakdown of Lathe (the Agent-Native CAD system specified in [ARCHITECTURE.md](../ARCHITECTURE.md)) and its OCCT 8.0 kernel expansion ([COVERAGE.md](../COVERAGE.md)). All 32 feature tickets (`T001`–`T032`) and 29 review/hardening fix tickets (`F001`–`F029`) are complete.
 
-## Feature Tickets (`T001`–`T026`)
+## Feature Tickets (`T001`–`T032`)
 
 | ID | Title | Status | Commit | Dependencies | File |
 | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -32,8 +32,14 @@ Complete end-to-end breakdown of Lathe (the Agent-Native CAD system specified in
 | T024 | Principal Inertia, Point-in-Solid Classification, Surface/Curve Curvature & Topology Adjacency Queries | Done | `b3e2cde` | T019 | [T024-geometric-queries-curvature-classification-and-adjacency.md](T024-geometric-queries-curvature-classification-and-adjacency.md) |
 | T025 | 2D Hidden Line Removal (HLR) Projections & Pure-Python SVG / DXF Technical Drawing Export | Done | `24f3aa1` | T023 | [T025-hlr-2d-projections-and-svg-dxf-drawing-export.md](T025-hlr-2d-projections-and-svg-dxf-drawing-export.md) |
 | T026 | Multi-Format Interop (IGES, BREP, STL, glTF, OBJ, AP242 Materials) & Adaptive Meshing Controls | Done | `e087aff` | T017, T019 | [T026-multi-format-interop-xcaf-metadata-and-meshing-controls.md](T026-multi-format-interop-xcaf-metadata-and-meshing-controls.md) |
+| T027 | Kernel Stress Corpus & Planetary Gearbox Grader Fix | Done | `f65cd5d` (merged `45a1890`) | T026 | [T027-kernel-stress-corpus-and-gearbox-grader-fix.md](T027-kernel-stress-corpus-and-gearbox-grader-fix.md) |
+| T028 | Real-World Agent Evals: Drawing-to-3D, STEP-Edit & CADGenBench Adapter | Done | `58d6d69` (merged `acf7f56`) | T027 | [T028-real-world-agent-evals-drawing-and-step-edit.md](T028-real-world-agent-evals-drawing-and-step-edit.md) |
+| T029 | Build, Verification & Rendering Performance Optimization | Done | `8954bc7` (merged `862dc05`) | T027 | [T029-build-and-verification-performance-optimization.md](T029-build-and-verification-performance-optimization.md) |
+| T030 | Kernel Robustness, Logged Recovery & History-Preserving Healing | Done | `2710975` (merged `c40faa9`) | T027, T029 | [T030-kernel-robustness-and-logged-recovery.md](T030-kernel-robustness-and-logged-recovery.md) |
+| T031 | Persistent Feature Identity & Feature-Tagged Selectors | Done | `bb61d54` (merged `59dd3cb`) | T029, T030 | [T031-persistent-feature-identity-and-selectors.md](T031-persistent-feature-identity-and-selectors.md) |
+| T032 | Agent Surface Refresh, Multimodal Image Inputs & 12 MCP Tools | Done | `644d73e` (merged `fb67a15`) | T028, T030, T031 | [T032-agent-surface-and-mcp-expansion.md](T032-agent-surface-and-mcp-expansion.md) |
 
-## Fix Tickets (`F001`–`F021`)
+## Fix Tickets (`F001`–`F029`)
 
 | ID | Description | Status | Commit | Fixes | File |
 | :--- | :--- | :---: | :---: | :--- | :--- |
@@ -58,6 +64,14 @@ Complete end-to-end breakdown of Lathe (the Agent-Native CAD system specified in
 | F019 | Fix Wave 3B–5A & server review findings: sweep defaults, BOM densities, fillet stations, ellipse closure, legacy keywords & param revert | Done | `b1f8b09` | F017, T017, T020, T021 | [F019-wave3b-5a-review-and-server-fixes.md](F019-wave3b-5a-review-and-server-fixes.md) |
 | F020 | Fix 16 Wave 6–7 review findings across freeform surfaces, BOP/healing/defeaturing, geometric queries & HLR drawings | Done | `f721189` (merged `b35dfc7`) | T022, T023, T024, T025 | [F020-wave6-7-review-fixes.md](F020-wave6-7-review-fixes.md) |
 | F021 | Fix 13 T026 interop & meshing review findings: glTF sidecar/source path safety, multi-body BREP, cavity nesting, sphere STL, per-part mesh quality & Manifold parity | Done | `0c57e73` (merged `48e2269`) | T026 | [F021-t026-interop-meshing-review-fixes.md](F021-t026-interop-meshing-review-fixes.md) |
+| F022 | Harden stress corpus v2 (72 cases + negative controls), stricter invariants, gearbox grader & Manifold fixes | Done | `c42a38a` (merged `bcd2c9e`) | T027 | review-driven |
+| F023 | Fix T028 review findings: area-weighted face types, fixture isolation, disjoint guard & external backend CLI | Done | `d604fc1` (merged `b37a979`) | T028 | review-driven |
+| F024 | Fix T029 review findings: restore exact collision verification, mesh isolation & worker/renderer lifecycle | Done | `119931d` (merged `a194fbc`) | T029 | review-driven |
+| F025 | Fix T030 review findings: verify OCCT recovery geometry, preserve feature history, reject singular contacts & clean-boolean fast path | Done | `21f2b77` (merged `226bb7f`) | T030 | review-driven |
+| F026 | Fix 12 T031 & F024 review findings: hollow-body collision checks, Q*P^-1 assembly transforms, VTK cache safety, persistent lineage & <=3.8 s cold hand build | Done | `5696369` (merged `9b94813`) | T031, F024 | review-driven |
+| F027 | Fix F025 review findings: blind-bore floor protection, disconnected vertex fan rejection & complete pre-heal face ancestry | Done | `d01c01d` (merged `fdafa2e`) | F025 | review-driven |
+| F028 | Fix T032 review findings: JSON joint pose tuple normalization, inward-facing STEP hole detection, MCP output guard on all 4 writers & JPEG load() | Done | `cdcb567` (merged `4b3cd42`) | T032 | review-driven |
+| F029 | Fix F026 review finding: split Manifold smooth face clusters at provenance boundaries | Done | `9e39c5d` (merged `2b2c004`) | F026 | review-driven |
 
 ## Dependency Graph & Parallel Waves
 
