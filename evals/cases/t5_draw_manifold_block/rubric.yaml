@@ -1,0 +1,7 @@
+checks:
+- id: ports
+  question: Are three recessed ports on perpendicular faces visible?
+  required: true
+- id: mounts
+  question: Are the four corner holes and edge bevels present?
+  required: true

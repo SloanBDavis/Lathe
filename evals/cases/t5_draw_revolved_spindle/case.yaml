@@ -1,0 +1,14 @@
+id: t5_draw_revolved_spindle
+title: Revolved Spindle
+tier: 5
+category: drawing_to_3d
+reference_images:
+- drawing.png
+reference_svg: drawing.svg
+drawing_notes:
+- Turn about Z from Z=0
+- OD by Z interval is Ø36 at 0..25, Ø90 flange at 25..37, Ø44 at 37..65, Ø30 at 65..110
+- Relief groove Ø26 from 80..85
+- C1 on both outer shaft ends
+- Ø14 through axial bore
+- Six Ø7 through on Ø70 PCD starting at +X

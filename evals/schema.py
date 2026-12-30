@@ -14,6 +14,9 @@ class EvalCaseSpec(BaseModel):
     id: str
     tier: int
     title: str
+    category: str = "general"
+    reference_images: list[str] = Field(default_factory=list)
+    reference_svg: str | None = None
     path: Path
     tags: list[str] = Field(default_factory=list)
     starter_model: str | None = None
@@ -36,6 +39,7 @@ class CaseEvalResult(BaseModel):
     """Per-case evaluation outcome for either agent or kernel mode."""
 
     case_id: str
+    category: str = "general"
     tier: int
     kernel: str
     passed: bool
@@ -57,6 +61,8 @@ class AgentScorecard(BaseModel):
     """Aggregate scorecard for Agent Eval Mode."""
 
     mode: Literal["agent"] = "agent"
+    backend: str = "lathe"
+    category_breakdown: dict[str, dict[str, Any]] = Field(default_factory=dict)
     kernel: str
     model_name: str
     timestamp: str

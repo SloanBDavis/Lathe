@@ -1,0 +1,7 @@
+checks:
+- id: sensor
+  question: Is a drilled radial boss above the ribs?
+  required: true
+- id: webs
+  question: Are four webs spaced between the original bolt holes?
+  required: true

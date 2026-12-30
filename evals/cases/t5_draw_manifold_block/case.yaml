@@ -1,0 +1,12 @@
+id: t5_draw_manifold_block
+title: Manifold Block
+tier: 5
+category: drawing_to_3d
+reference_images:
+- drawing.png
+reference_svg: drawing.svg
+drawing_notes:
+- Stock 100 × 70 × 50 with minimum corner at origin and C2 on all twelve edges
+- Vertical Ø7 mounting holes 10 from each adjacent side at all four corners
+- Three orthogonal Ø12 through galleries meet at (50,35,25)
+- Add Ø22 counterbores 6 deep at the +X, -Y and +Z entries only

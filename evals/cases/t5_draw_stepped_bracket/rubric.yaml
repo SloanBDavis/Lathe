@@ -1,0 +1,7 @@
+checks:
+- id: web
+  question: Is a diagonal central gusset visible below the slot?
+  required: true
+- id: seats
+  question: Are both recessed holes visible on the foot?
+  required: true
