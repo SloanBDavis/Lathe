@@ -124,3 +124,74 @@ def test_published_layout_and_reference_oracle(tmp_path, monkeypatch):
     assert "Trim 2 mm" in case.brief and "Edit the stock" in case.brief
     card = run_agent_eval(backend="oracle", cadgenbench_dir=tmp_path)
     assert card.passed_cases == 1, card.results
+
+
+def test_split_cylinder_faces_pass_area_weighted_distribution(tmp_path):
+    """[M2] 180-degree-split cylindrical STEP faces must not false-fail exact solids."""
+    from contextlib import closing
+
+    from cad.kernel.occt import OcctKernel
+
+    split_ref_model = tmp_path / "split_ref.py"
+    split_ref_model.write_text(
+        """from cad.dsl import Params, Part, Plane, Sketch
+
+class PARAMS(Params):
+    pass
+
+def build(params: PARAMS) -> Part:
+    outer = (
+        Sketch(Plane.xy(0))
+        .move_to(20, 0)
+        .arc_to((0, 20), (-20, 0))
+        .arc_to((0, -20), (20, 0))
+        .close()
+        .extrude(30)
+    )
+    inner = (
+        Sketch(Plane.xy(-1))
+        .move_to(10, 0)
+        .arc_to((0, 10), (-10, 0))
+        .arc_to((0, -10), (10, 0))
+        .close()
+        .extrude(32)
+    )
+    return outer.cut(inner)
+""",
+        encoding="utf-8",
+    )
+    reference = tmp_path / "split_hollow_cyl.step"
+    export_model_step(split_ref_model, reference)
+
+    candidate = tmp_path / "candidate.py"
+    candidate.write_text(
+        """from cad.dsl import Params, Part
+
+class PARAMS(Params):
+    pass
+
+def build(params: PARAMS) -> Part:
+    return Part.cylinder(20, 30).cut(Part.cylinder(10, 32).translate(0, 0, -1))
+""",
+        encoding="utf-8",
+    )
+    cand_step = tmp_path / "cand.step"
+    export_model_step(candidate, cand_step)
+
+    # Confirm the reference genuinely has split 180-deg cylindrical faces (4 vs 2)
+    with closing(OcctKernel()) as kernel:
+        (ref_shape,) = kernel.import_step(str(reference)).values()
+        (cand_shape,) = kernel.import_step(str(cand_step)).values()
+        ref_cyls = sum(
+            1 for f in kernel.entities(ref_shape, "face") if f.geom_type == "cylinder"
+        )
+        cand_cyls = sum(
+            1 for f in kernel.entities(cand_shape, "face") if f.geom_type == "cylinder"
+        )
+    assert ref_cyls == 4 and cand_cyls == 2
+
+    report = build_model(candidate, BuildOptions(render_views=False, use_cache=False))
+    assert report.ok
+    grade = grade_against_reference_step(candidate, reference, report)
+    assert grade["passed"], grade
+    assert grade["metrics"]["face_type_distribution"] < 1e-6

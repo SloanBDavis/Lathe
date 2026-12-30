@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import runpy
 import shutil
 import statistics
@@ -28,7 +29,12 @@ from cad.agent.llm import (
 from cad.kernel import get_kernel
 from cad.runtime import BuildOptions, build_model
 from cad.runtime.models import BuildReport, SelectionContext
-from evals.backends import AgentBackend, AgentBackendName, get_backend
+from evals.backends import (
+    AgentBackend,
+    AgentBackendName,
+    get_backend,
+    restore_canonical_fixture,
+)
 from evals.schema import (
     AgentScorecard,
     CaseEvalResult,
@@ -68,6 +74,35 @@ try:
         report,
         kernel_name=payload["kernel_name"],
         starter_model_path=starter,
+    )
+    output_path.write_text(
+        json.dumps({"ok": True, "result": result}, default=str),
+        encoding="utf-8",
+    )
+except BaseException as exc:
+    output_path.write_text(
+        json.dumps({"ok": False, "error": f"{type(exc).__name__}: {exc}"}),
+        encoding="utf-8",
+    )
+"""
+
+_CADGENBENCH_GRADE_SUBPROCESS_CODE = """\
+import json
+import sys
+from pathlib import Path
+
+from cad.runtime.models import BuildReport
+from evals.cadgenbench import grade_against_reference_step
+
+payload = json.loads(sys.stdin.read())
+output_path = Path(sys.argv[1])
+
+try:
+    report = BuildReport.model_validate(payload["report"])
+    result = grade_against_reference_step(
+        Path(payload["model_path"]),
+        Path(payload["reference_step_path"]),
+        report,
     )
     output_path.write_text(
         json.dumps({"ok": True, "result": result}, default=str),
@@ -291,6 +326,64 @@ def _run_checks_subprocess(
         if not data.get("ok"):
             return None, str(data.get("error") or "checks.py failed")
         return data.get("result"), None
+
+
+def _run_cadgenbench_grade_subprocess(
+    model_path: Path,
+    reference_step_path: Path,
+    report: BuildReport,
+    timeout_s: float = 180.0,
+) -> tuple[dict[str, Any] | None, str | None]:
+    """Run CADGenBench STEP grading in an isolated timed subprocess."""
+    payload = {
+        "model_path": str(model_path.resolve()),
+        "reference_step_path": str(reference_step_path.resolve()),
+        "report": report.model_dump(mode="json"),
+    }
+    with TemporaryDirectory() as tmp:
+        out_file = Path(tmp) / "grade_result.json"
+        try:
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-c",
+                    _CADGENBENCH_GRADE_SUBPROCESS_CODE,
+                    str(out_file),
+                ],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                cwd=str(_REPO_ROOT),
+                env=_subprocess_env(),
+                timeout=timeout_s,
+                check=False,
+            )
+        except subprocess.TimeoutExpired:
+            return None, f"CADGenBench grading timed out after {timeout_s:g}s"
+
+        if not out_file.is_file():
+            stderr_tail = (proc.stderr or "").strip().splitlines()[-3:]
+            detail = " | ".join(stderr_tail) if stderr_tail else f"exit {proc.returncode}"
+            return None, f"CADGenBench grading subprocess produced no output ({detail})"
+
+        try:
+            data = json.loads(out_file.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return None, f"Failed to parse CADGenBench grading result: {exc}"
+
+        if not data.get("ok"):
+            return None, str(data.get("error") or "CADGenBench grading failed")
+        return data.get("result"), None
+
+
+def _normalize_step_bytes(data: bytes) -> bytes:
+    """Ignore OCCT STEP header timestamps when checking fixture immutability."""
+    return re.sub(
+        rb"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}",
+        b"2000-01-01T00:00:00",
+        data,
+        count=1,
+    )
 
 
 def _summarize_report_for_visual(report: BuildReport) -> dict[str, Any]:
@@ -719,7 +812,14 @@ def _evaluate_agent_case(
     )
     rubric_checks = list((rubric_raw or {}).get("checks") or [])
     with TemporaryDirectory() as tmp:
-        work_dir = Path(tmp)
+        tmp_root = Path(tmp)
+        work_dir = tmp_root / "work"
+        work_dir.mkdir(parents=True, exist_ok=True)
+        canonical_dir = tmp_root / "canonical"
+        canonical_dir.mkdir(parents=True, exist_ok=True)
+        canonical_fixture = restore_canonical_fixture(case, canonical_dir)
+        if canonical_fixture is not None:
+            shutil.copyfile(canonical_fixture, work_dir / "fixture.step")
         selection = None
         if case.selection_file:
             selection = SelectionContext.model_validate_json(
@@ -766,6 +866,35 @@ def _evaluate_agent_case(
         report = agent_result.report
 
         if (
+            canonical_fixture is not None
+            and agent_result.ok
+            and model_path.is_file()
+        ):
+            work_fixture = model_path.with_name("fixture.step")
+            canonical_bytes = _normalize_step_bytes(canonical_fixture.read_bytes())
+            tampered = (
+                not work_fixture.is_file()
+                or work_fixture.is_symlink()
+                or _normalize_step_bytes(work_fixture.read_bytes()) != canonical_bytes
+            )
+            if tampered:
+                if work_fixture.is_symlink() or work_fixture.is_file():
+                    work_fixture.unlink()
+                elif work_fixture.is_dir():
+                    shutil.rmtree(work_fixture)
+                shutil.copyfile(canonical_fixture, work_fixture)
+                report = build_model(
+                    model_path,
+                    BuildOptions(
+                        kernel=kernel_name,
+                        use_cache=False,
+                        run_sweep=True,
+                        timeout_s=min(180, timeout_s),
+                        cache_root=work_dir / ".cad-cache",
+                    ),
+                )
+
+        if (
             not agent_result.ok
             or report is None
             or not report.ok
@@ -798,10 +927,12 @@ def _evaluate_agent_case(
             )
 
         if reference:
-            from evals.cadgenbench import grade_against_reference_step
-
-            check_data = grade_against_reference_step(model_path, reference, report)
-            check_err = None
+            check_data, check_err = _run_cadgenbench_grade_subprocess(
+                model_path=model_path,
+                reference_step_path=reference,
+                report=report,
+                timeout_s=min(180, timeout_s),
+            )
         else:
             check_data, check_err = _run_checks_subprocess(
                 checks_path=case.path / "checks.py",
@@ -825,9 +956,9 @@ def _evaluate_agent_case(
                     contact_sheet_path=sheet,
                     report=report,
                     rubric_checks=rubric_checks,
-                    # Use the same offline render checks across Tier 5 backends.
-                    # Legacy Lathe tasks retain their independent VLM judge.
-                    use_heuristic=case.tier == 5 or backend.name != "lathe",
+                    # Use the same offline render checks across Tier 5 backends
+                    # and oracle runs; Tiers 1-4 retain the independent VLM judge.
+                    use_heuristic=case.tier == 5 or backend.name == "oracle",
                     timeout_s=min(30, timeout_s),
                 )
             else:

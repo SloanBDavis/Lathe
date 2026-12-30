@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import math
-from collections import Counter
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
@@ -176,7 +175,7 @@ def fetch_cadgenbench_fixtures(
         info = listing.json()
         revision = info.get("sha", "main")
         groups = {}
-        for entry in info["siblings"]:
+        for entry in info.get("siblings", []):
             path = Path(entry["rfilename"])
             if path.is_absolute() or ".." in path.parts:
                 raise ValueError("Unsafe CADGenBench file path")
@@ -185,6 +184,7 @@ def fetch_cadgenbench_fixtures(
                 ".md",
                 ".txt",
                 ".yaml",
+                ".yml",
             }:
                 groups.setdefault(path.parent, []).append(path)
         count = 0
@@ -240,7 +240,12 @@ def _measure(kernel, path):
         [p.center_of_mass for p in props], axis=0, weights=[p.volume for p in props]
     )
     box = bounds_from_boxes([kernel.bounding_box(s) for s in shapes])
-    faces = Counter(f.geom_type for s in shapes for f in kernel.entities(s, "face"))
+    face_areas: dict[str, float] = {}
+    for shape in shapes:
+        for face in kernel.entities(shape, "face"):
+            face_areas[face.geom_type] = face_areas.get(face.geom_type, 0.0) + max(
+                0.0, float(face.area_or_length)
+            )
     meshes = []
     for shape in shapes:
         mesh = kernel.tessellate(shape, linear_deflection=0.02)
@@ -249,7 +254,7 @@ def _measure(kernel, path):
         volume,
         centroid,
         box,
-        faces,
+        face_areas,
         pv.merge(meshes) if len(meshes) > 1 else meshes[0],
     )
 
@@ -292,17 +297,26 @@ def grade_against_reference_step(
             export_model_step(
                 produced_model_path,
                 produced,
-                BuildOptions(kernel=report.kernel, use_cache=False, render_views=False),
+                BuildOptions(
+                    kernel=report.kernel,
+                    use_cache=False,
+                    render_views=False,
+                    cache_root=Path(tmp) / ".cad-cache",
+                ),
             )
             v, c, b, f, m = _measure(kernel, produced)
             rv, rc, rb, rf, rm = _measure(kernel, reference_step_path)
             delta("volume_delta_pct", 100 * abs(v - rv) / rv, volume_tol_pct)
             delta("bbox_delta_mm", max(abs(x - y) for x, y in zip(b, rb)), bbox_tol_mm)
             delta("centroid_delta_mm", math.dist(c, rc), bbox_tol_mm)
+            f_total = sum(f.values())
+            rf_total = sum(rf.values())
+            if f_total <= 0 or rf_total <= 0:
+                raise ValueError("Zero total face surface area")
             delta(
                 "face_type_distribution",
                 sum(
-                    abs(f[k] / f.total() - rf[k] / rf.total())
+                    abs(f.get(k, 0.0) / f_total - rf.get(k, 0.0) / rf_total)
                     for k in f.keys() | rf.keys()
                 )
                 / 2,
