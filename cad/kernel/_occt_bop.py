@@ -70,13 +70,14 @@ from OCP.Geom2d import (
 )
 from OCP.Geom2dAPI import Geom2dAPI_Interpolate, Geom2dAPI_PointsToBSpline
 from OCP.Geom2dConvert import Geom2dConvert
-from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_C2
+from OCP.GeomAbs import GeomAbs_Arc, GeomAbs_C2, GeomAbs_Plane
 from OCP.GeomAPI import GeomAPI_ExtremaCurveCurve, GeomAPI_ProjectPointOnCurve
 from OCP.gp import (
     gp_Ax2d,
     gp_Ax3,
     gp_Dir,
     gp_Dir2d,
+    gp_Lin,
     gp_Pln,
     gp_Pnt,
     gp_Pnt2d,
@@ -84,6 +85,7 @@ from OCP.gp import (
     gp_Vec2d,
 )
 from OCP.GProp import GProp_GProps
+from OCP.IntCurvesFace import IntCurvesFace_ShapeIntersector
 from OCP.ShapeAnalysis import ShapeAnalysis_FreeBounds, ShapeAnalysis_Shell
 from OCP.ShapeFix import (
     ShapeFix_Face,
@@ -403,6 +405,8 @@ def _has_self_intersection(shape) -> bool:
 
 def _inspect_manifold_contact(
     shape,
+    *,
+    disconnected_fan: bool = False,
 ) -> tuple[bool, str, dict[str, int | bool] | None]:
     """Check manifold edge uses, shared-shell vertices, and vertex face fans."""
     solids = _subshapes(shape, "solid")
@@ -431,8 +435,7 @@ def _inspect_manifold_contact(
                 shared_vert_count += 1
                 max_vert_shells = max(max_vert_shells, sc)
 
-    disconnected_fan = False
-    if nm_edge_count == 0 and shared_vert_count == 0:
+    if not disconnected_fan and nm_edge_count == 0 and shared_vert_count == 0:
         from .occt import _has_disconnected_vertex_fan
 
         disconnected_fan = _has_disconnected_vertex_fan(shape)
@@ -472,6 +475,58 @@ def _shells_share_vertices(shells):
     return False
 
 
+def _has_seam_turnaround(face):
+    """A one-corner fan must return along the very same edge."""
+    for wire in _subshapes(face, "wire"):
+        explorer = BRepTools_WireExplorer(wire, face)
+        edges = []
+        while explorer.More():
+            edge = explorer.Current()
+            if not BRep_Tool.Degenerated_s(edge):
+                edges.append(edge)
+            explorer.Next()
+        if any(edge.IsSame(edges[i - 1]) for i, edge in enumerate(edges)):
+            return True
+    return False
+
+
+def _primary_has_disconnected_fan(shape):
+    from .occt import _has_disconnected_vertex_fan
+
+    # Each incident edge end occurs twice in the ancestor map. Two
+    # disconnected cycles need six ends unless one is a loop (seam)
+    # or a two-cycle (the same face pair meets along two edge ends,
+    # possibly the ends of a single closed edge).
+    uses = EdgeFaceMap()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_VERTEX, TopAbs_EDGE, uses)
+    max_uses = max(
+        (uses.FindFromIndex(i).Size() for i in range(1, uses.Extent() + 1)),
+        default=0,
+    )
+    if max_uses >= 12:
+        return _has_disconnected_vertex_fan(shape)
+
+    pairs = set()
+    face_ids = ShapeMap()
+    adjacent = EdgeFaceMap()
+    TopExp.MapShapesAndAncestors_s(shape, TopAbs_EDGE, TopAbs_FACE, adjacent)
+    for i in range(1, adjacent.Extent() + 1):
+        faces = adjacent.FindFromIndex(i)
+        if faces.Size() != 2:
+            return _has_disconnected_vertex_fan(shape)
+        a, b = face_ids.Add(faces.First()), face_ids.Add(faces.Last())
+        pair = (a, b) if a < b else (b, a)
+        if a == b:
+            if max_uses >= 8 or _has_seam_turnaround(TopoDS.Face(faces.First())):
+                return _has_disconnected_vertex_fan(shape)
+        elif max_uses >= 8 and (
+            pair in pairs or BRep_Tool.IsClosed_s(adjacent.FindKey(i))
+        ):
+            return _has_disconnected_vertex_fan(shape)
+        pairs.add(pair)
+    return False
+
+
 def _check_boolean_shape(
     shape,
     expect_solid: bool,
@@ -495,14 +550,16 @@ def _check_boolean_shape(
         for shell in shells:
             if not BRep_Tool.IsClosed_s(shell):
                 return False, "Boolean produced open shell", None
-        # Shared vertices and edges can connect otherwise closed shells.
-        # A clean single-shell primary needs no Python edge-use map.
-        if (
+        # Even a single closed, oriented shell can pinch at a vertex.
+        inspect = (
             require_manifold
             or (len(shells) > 1 and _shells_share_vertices(shells))
             or ShapeAnalysis_Shell().CheckOrientedShells(shape, True, True)
-        ):
-            ok_nm, nm_reason, evidence = _inspect_manifold_contact(shape)
+        )
+        if inspect or _primary_has_disconnected_fan(shape):
+            ok_nm, nm_reason, evidence = _inspect_manifold_contact(
+                shape, disconnected_fan=not inspect
+            )
             if not ok_nm:
                 return False, nm_reason, evidence
         total_vol = 0.0
@@ -698,10 +755,12 @@ def _analyze_boolean_inputs(
 
     witnesses = []
 
-    def witness(point, tol=1e-7):
+    def witness(point, tol=1e-7, *, required=False):
         a = _classify_point_in_solids(base_solids, point, tol)
         b = _classify_point_in_solids(tool_solids, point, tol)
         if "on" in (a, b):
+            if required:
+                raise ValueError("Unresolved material at cutter end")
             return
         inside = {
             "union": a == "in" or b == "in",
@@ -709,6 +768,7 @@ def _analyze_boolean_inputs(
             "cut": a == "in" and b == "out",
         }[op]
         witnesses.append((point, tol, "in" if inside else "out"))
+        return inside
 
     for point in all_interiors:
         if point is None:
@@ -762,10 +822,40 @@ def _analyze_boolean_inputs(
 
     # A nearest point between two through-cutters may be outside the stock.
     # Probe both sides of the actual trims too, including thin outer skins.
-    for solid in all_solids:
+    stock = IntCurvesFace_ShapeIntersector()
+    if op == "cut":
+        stock.Load(base, 1e-9)
+
+    def probe_cutter_end(p, direction):
+        # Whole-solid distance vanishes for blind cuts. Trace out from the
+        # cutter end to the first stock trim within the fuzzy retry range.
+        stock.Perform(gp_Lin(p, direction), 0.0, _BOOLEAN_FUZZY_STAGES[-1])
+        if not stock.IsDone():
+            raise ValueError("Unresolved cutter end clearance")
+        if not stock.NbPnt():
+            return
+        clearance = stock.WParameter(1)
+        if not math.isfinite(clearance):
+            raise ValueError("Unresolved cutter end clearance")
+        if clearance <= 0:
+            return
+        tol = min(1e-8, clearance / 10)
+        offset = gp_Vec(direction).Multiplied(clearance / 2)
+        floor = witness(p.Translated(offset), tol, required=True)
+        bore = witness(p.Translated(offset.Reversed()), tol, required=True)
+        if floor and not bore:
+            witnesses.append((p, tol, "on"))
+
+    for i, solid in enumerate(all_solids):
         for face in _subshapes(solid, "face"):
             surf = BRepAdaptor_Surface(face)
-            for p, u, v in _sample_face_interior_points(face, max_pts=3):
+            is_end = op == "cut" and i >= n_base and surf.GetType() == GeomAbs_Plane
+            samples = _sample_face_interior_points(face, max_pts=3)
+            if is_end and not samples:
+                raise ValueError("Unresolved cutter end trim")
+            for p, u, v in samples:
+                if is_end:
+                    probe_cutter_end(p, _normal(face))
                 props = BRepLProp_SLProps(surf, u, v, 1, 1e-7)
                 if not props.IsNormalDefined():
                     continue
@@ -933,31 +1023,35 @@ def _pre_heal_for_boolean(
 def _compose_boolean_history(
     kernel: OcctKernel,
     builder,
-    result,
+    output_ids: set[FaceId],
+    originals: Sequence,
     healed_sources: Sequence[tuple[object, dict[int, set[FaceId]]]],
 ) -> dict[FaceId, tuple[FaceId, ...]]:
-    faces = _subshapes(result, "face")
-    output: dict[FaceId, set[FaceId]] = {
-        FaceId(kernel._register(kernel._faces, f)): set() for f in faces
-    }
+    output: dict[FaceId, set[FaceId]] = {fid: set() for fid in output_ids}
     by_index = {kernel._reverse.FindIndex(kernel._faces[h]): h for h in output}
 
-    def record(item, ancestors: set[FaceId]) -> None:
+    def record(item, ancestors: set[FaceId] | None) -> None:
         if item.ShapeType() == TopAbs_FACE:
             dest = by_index.get(kernel._reverse.FindIndex(item))
             if dest is not None:
+                if not ancestors or not ancestors <= original_ids:
+                    raise ValueError("Missing or invalid healed face ancestry")
                 output[dest].update(ancestors)
 
-    for healed_shape, src_lineage in healed_sources:
+    for original, (healed_shape, src_lineage) in zip(
+        originals, healed_sources, strict=True
+    ):
+        original_ids = {
+            FaceId(kernel._register(kernel._faces, f))
+            for f in _subshapes(original, "face")
+        }
         for face in _subshapes(healed_shape, "face"):
             anc = src_lineage.get(kernel._reverse.FindIndex(face))
-            if not anc:
-                continue
             record(face, anc)
             for items in (builder.Modified(face), builder.Generated(face)):
                 for item in items:
                     record(item, anc)
-    return {k: tuple(sorted(v)) for k, v in output.items() if v}
+    return {k: tuple(sorted(v)) for k, v in output.items()}
 
 
 def boolean(
@@ -1092,9 +1186,19 @@ def boolean(
                 failures[strategy] = reason
                 continue
             if heal:
-                history = _compose_boolean_history(kernel, b, res, healed)
-                if not history:
-                    raise ValueError("Missing boolean ancestry")
+                output_ids = {
+                    FaceId(kernel._register(kernel._faces, f))
+                    for f in _subshapes(res, "face")
+                }
+                history = _compose_boolean_history(
+                    kernel, b, output_ids, [base, *cutters], healed
+                )
+                if (
+                    not history
+                    or history.keys() != output_ids
+                    or not all(history.values())
+                ):
+                    raise ValueError("Incomplete boolean output face ancestry")
                 handle = kernel._store(res, history)
             else:
                 handle = kernel._feature(b, sources, result=res)

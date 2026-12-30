@@ -608,24 +608,110 @@ def test_boolean_gap_and_thin_wall(ctx, occt, monkeypatch):
     assert not occt.fallbacks()
 
 
+@pytest.mark.parametrize("floor", [1e-6, 1.5e-6])
+def test_forced_fuzzy_blind_bore(ctx, occt, monkeypatch, floor):
+    stock = Part.box(10, 10, 10)
+    tool = Part.cylinder(1, 11).translate(2, 2, floor)
+    probes = [(2, 2, z) for z in (floor / 2, floor, 2 * floor)]
+    expected = ["in", "on", "out"]
+    assert stock.cut(tool).classify_points(probes, tol=1e-8) == expected
+    calls = _force_boolean_stage(monkeypatch, "fuzzy")
+    try:
+        result = stock.cut(tool)
+    except KernelError as exc:
+        assert exc.code == "BOOLEAN_FAILED"
+        assert "material" in exc.details["failures"]["fuzzy_tol_1e-05"]
+        assert not occt.fallbacks()
+    else:
+        assert result.classify_points(probes, tol=1e-8) == expected
+    assert calls[1][0] == 1e-5
+
+
 @pytest.mark.parametrize(
     ("stage", "strategy"), [("glue", "glue_shift"), ("heal", "pre_heal_and_simplify")]
 )
 def test_forced_union_recovery(ctx, occt, monkeypatch, stage, strategy):
     a = Part.box(10, 10, 10)
     b = a.translate(10, 0, 0)
-    original = set(a.faces().ids() + b.faces().ids())
+    original = [*a.faces(), *b.faces()]
     calls = _force_boolean_stage(monkeypatch, stage)
     result = a.union(b)
     assert result.mass_properties().volume == pytest.approx(2000)
     assert result.classify_points([(5, 5, 5), (15, 5, 5)]) == ["in", "in"]
     history = occt.last_face_history()
-    assert history and all(set(ids) <= original for ids in history.values())
+    assert history and set(history) == set(result.faces().ids())
+    for face in result.faces():
+        parents = {
+            f.id
+            for f in original
+            if f.normal_or_axis == face.normal_or_axis
+            and (stage == "heal" or f.centroid == pytest.approx(face.centroid))
+            and f.centroid[0] != 10
+        }
+        assert parents and set(history[face.id]) == parents
+    if stage == "heal":
+        assert sorted(map(len, history.values())) == [1, 1, 2, 2, 2, 2]
     (event,) = occt.fallbacks()
     assert [c[0] for c in calls[:4]] == [0, 1e-5, 1e-4, 1e-3]
     assert event.strategy == strategy and not event.geometry_changed
     assert event.applied_params["glue"] == ("shift" if stage == "glue" else "off")
     assert event.applied_params["simplify"] == (stage == "heal")
+
+
+@pytest.mark.parametrize("axis", [0, 1])
+def test_incomplete_pre_heal_history_rejected(ctx, occt, monkeypatch, axis):
+    from cad.kernel import _occt_bop as bop
+
+    a = Part.box(10, 10, 10)
+    b = a.translate(10, 0, 0)
+    # Drop either the outer end or just one parent of a merged side.
+    missing = next(f.id for f in a.faces() if f.centroid[axis] == 0)
+    heal = bop._pre_heal_for_boolean
+
+    def incomplete(*args):
+        shape, lineage = heal(*args)
+        return shape, {k: v for k, v in lineage.items() if missing not in v}
+
+    monkeypatch.setattr(bop, "_pre_heal_for_boolean", incomplete)
+    _force_boolean_stage(monkeypatch, "heal")
+    stored = set(occt._shapes)
+    with pytest.raises(KernelError) as err:
+        a.union(b)
+    assert "ancestry" in err.value.details["failures"]["pre_heal_and_simplify"]
+    assert set(occt._shapes) == stored
+    assert not occt.fallbacks()
+
+
+@pytest.mark.parametrize("fault", ["missing", "empty", "store"])
+def test_pre_heal_publication_failure(ctx, occt, monkeypatch, fault):
+    from cad.kernel import _occt_bop as bop
+
+    a = Part.box(10, 10, 10)
+    b = a.translate(10, 0, 0)
+    _force_boolean_stage(monkeypatch, "heal")
+    compose = bop._compose_boolean_history
+
+    def incomplete(*args):
+        history = compose(*args)
+        key, _ = history.popitem()
+        if fault == "empty":
+            history[key] = ()
+        return history
+
+    def unavailable(*args):
+        raise RuntimeError("storage unavailable")
+
+    if fault == "store":
+        monkeypatch.setattr(occt, "_store", unavailable)
+    else:
+        monkeypatch.setattr(bop, "_compose_boolean_history", incomplete)
+    stored = set(occt._shapes)
+    with pytest.raises(KernelError) as err:
+        a.union(b)
+    reason = err.value.details["failures"]["pre_heal_and_simplify"]
+    assert ("storage" if fault == "store" else "ancestry") in reason
+    assert set(occt._shapes) == stored
+    assert not occt.fallbacks()
 
 
 def test_overlapping_tool_pair_prohibits_glue(ctx, occt, monkeypatch):
@@ -653,6 +739,25 @@ def test_failed_history_has_no_phantom_event(ctx, occt, monkeypatch):
     assert result.mass_properties().volume == pytest.approx(1500)
     (event,) = occt.fallbacks()
     assert event.applied_params["fuzzy_tol"] == 1e-4
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("simplify", [False, True])
+def test_single_shell_disconnected_fan(ctx, occt, enabled, simplify):
+    a = Part.box(10, 10, 10)
+    bridge = (
+        Part.box(2, 2, 15)
+        .translate(3, 3, 1)
+        .union(Part.box(11, 11, 2).translate(3, 3, 13))
+    )
+    b = Part.box(10, 10, 10).translate(10, 10, 10).union(bridge)
+    with pytest.raises(KernelError) as err:
+        a.union(b, allow_fallback=enabled, simplify=simplify)
+    assert err.value.code == "BOOLEAN_FAILED"
+    evidence = err.value.details["contact_evidence"]
+    assert evidence["shell_count"] == 1
+    assert evidence["disconnected_vertex_fan"]
+    assert not occt.fallbacks()
 
 
 @pytest.mark.parametrize("enabled", [False, True])
