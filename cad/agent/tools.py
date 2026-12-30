@@ -9,7 +9,12 @@ from typing import Any, Literal, Protocol
 from PIL import Image
 from pydantic import AliasChoices, BaseModel, Field
 
-from cad._export_paths import check_output_path, gltf_sidecar, resolve_export_format
+from cad._export_paths import (
+    check_output_path,
+    check_regular_output_path,
+    gltf_sidecar,
+    resolve_export_format,
+)
 from cad.dsl import StepSchema
 from cad.runtime.models import (
     CameraSpec,
@@ -166,10 +171,7 @@ class CadToolset:
             raise ValueError(
                 f"Output path collides with a model.py source path: {path}"
             )
-        if output.exists() and (not output.is_file() or output.stat().st_nlink > 1):
-            raise ValueError(
-                f"Output path must be a regular file without hard links: {path}"
-            )
+        check_regular_output_path(output)
         return output
 
     def build_and_verify(
@@ -269,7 +271,7 @@ class CadToolset:
         highlights = [
             _Highlight.model_validate(item) for item in highlight_entities or []
         ]
-        output = self.workspace / (output_path or ".cad-cache/custom_view.png")
+        output = self._export_path(output_path or ".cad-cache/custom_view.png", model)
         image = render_model_custom_view(
             model,
             output,
@@ -298,9 +300,8 @@ class CadToolset:
     ) -> dict[str, Any]:
         """Export STEP and optionally verify reimported solids and volume drift."""
         model, options = self._target(path, kernel, params_override, timeout_s)
-        result = export_model_step(
-            model, self.workspace / output_path, options, verify_roundtrip
-        )
+        output = self._export_path(output_path, model)
+        result = export_model_step(model, output, options, verify_roundtrip)
         return {
             "ok": result["ok"],
             "output_path": result["output_path"],
@@ -467,7 +468,7 @@ class CadToolset:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Inspect a workspace STEP file for part names, colors, materials, groups,
-        bounds, volumes, face and edge counts, and cylindrical faces.
+        bounds, volumes, face and edge counts, and cylindrical bores.
         """
         path = self._workspace_path(step_path)
         options = BuildOptions(

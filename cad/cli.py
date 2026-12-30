@@ -38,8 +38,8 @@ def _parse_params(items: Sequence[str]) -> dict[str, Any]:
     return params
 
 
-def _parse_highlights(items: Sequence[str]) -> list[dict[str, Any]]:
-    highlights: list[dict[str, Any]] = []
+def _parse_highlights(items: Sequence[str]) -> list[tuple[str, int]]:
+    highlights = []
     for item in items:
         if ":" not in item:
             raise ValueError(
@@ -55,7 +55,7 @@ def _parse_highlights(items: Sequence[str]) -> list[dict[str, Any]]:
             raise ValueError(
                 f"Invalid --highlight value {item!r}: entity id must be an integer"
             ) from exc
-        highlights.append({"body": body, "id": entity_id})
+        highlights.append((body, entity_id))
     return highlights
 
 
@@ -260,37 +260,35 @@ def _cmd_measure(args: argparse.Namespace) -> int:
 
 
 def _cmd_render(args: argparse.Namespace) -> int:
+    from cad.runtime.models import CameraSpec, SectionPlaneSpec
+    from cad.runtime.sandbox import BuildOptions, render_model_custom_view
+
     model_raw = Path(args.model)
     output_raw = Path(args.output)
     _check_output_path(model_raw, output_raw)
 
-    from cad.agent.tools import CadToolset
-
-    model_path = model_raw.resolve()
-    output_path = output_raw.resolve()
-    toolset = CadToolset(
-        workspace=model_path.parent,
-        default_model=model_path.name,
-        default_kernel=args.kernel,
+    options = BuildOptions(
+        kernel=args.kernel,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=BuildOptions.timeout_s if args.timeout is None else args.timeout,
     )
     section_plane = (
-        {"origin": [0.0, 0.0, args.section_z], "normal": [0.0, 0.0, 1.0]}
+        SectionPlaneSpec(origin=(0.0, 0.0, args.section_z), normal=(0.0, 0.0, 1.0))
         if args.section_z is not None
         else None
     )
     highlights = _parse_highlights(args.highlight) if args.highlight else None
-    result = toolset.render_custom_view(
-        camera={"preset": args.preset},
+    image = render_model_custom_view(
+        model_raw,
+        output_raw.resolve(),
+        CameraSpec(preset=args.preset),
         section_plane=section_plane,
         highlight_entities=highlights,
         bodies=args.bodies,
-        path=model_path.name,
-        params_override=_parse_params(args.param) or None,
-        timeout_s=args.timeout,
-        output_path=str(output_path),
+        options=options,
     )
-    print(result["image_path"])
-    return 0 if result.get("ok") else 1
+    print(image)
+    return 0
 
 
 def _cmd_bom(args: argparse.Namespace) -> int:
@@ -350,27 +348,21 @@ def _cmd_bom(args: argparse.Namespace) -> int:
 
 
 def _cmd_export_step(args: argparse.Namespace) -> int:
+    from cad.runtime.sandbox import BuildOptions, export_model_step
+
     model_raw = Path(args.model)
     output_raw = Path(args.output)
     _check_output_path(model_raw, output_raw)
 
-    from cad.agent.tools import CadToolset
-
-    model_path = model_raw.resolve()
-    output_path = output_raw.resolve()
-    toolset = CadToolset(
-        workspace=model_path.parent,
-        default_model=model_path.name,
-        default_kernel=args.kernel,
-    )
-    result = toolset.export_step(
-        output_path=str(output_path),
-        path=model_path.name,
-        params_override=_parse_params(args.param) or None,
-        timeout_s=args.timeout,
+    options = BuildOptions(
         kernel=args.kernel,
-        verify_roundtrip=not args.no_verify,
+        params_override=_parse_params(args.param) or None,
+        timeout_s=BuildOptions.timeout_s if args.timeout is None else args.timeout,
     )
+    result = export_model_step(model_raw, output_raw, options, not args.no_verify)
+    result.pop("imported_body_count", None)
+    result["roundtrip_valid"] = bool(result["roundtrip_valid"])
+    result["volume_drift_pct"] = result["volume_drift_pct"] or 0.0
     print(json.dumps(result, indent=2))
     return 0 if result.get("ok") else 1
 

@@ -8,7 +8,7 @@ import pytest
 from PIL import Image
 
 from cad.runtime import BuildOptions, build_model
-from cad.runtime._worker import _export
+from cad.runtime._worker import _verify_step_export
 from cad.runtime.models import (
     BuildReport,
     BuildStageError,
@@ -445,9 +445,6 @@ def test_export_verify_zero_volume_guard(tmp_path):
     from types import SimpleNamespace
 
     class _ZeroKernel:
-        def export_step(self, parts, output):
-            Path(output).write_text("ISO-10303-21;")
-
         def import_step(self, output):
             return {"empty": 2}
 
@@ -458,9 +455,7 @@ def test_export_verify_zero_volume_guard(tmp_path):
             return SimpleNamespace(valid=True, is_closed_manifold=True)
 
     part = SimpleNamespace(shape_id=1, allow_multi_solid=False)
-    result = _export(
-        _ZeroKernel(), {"empty": part}, str(tmp_path / "empty.step"), verify=True
-    )
+    result = _verify_step_export(_ZeroKernel(), {"empty": part}, tmp_path / "empty.step")
     assert not result["ok"]
     assert not result["roundtrip_valid"]
     assert result["volume_drift_pct"] == 0.0
@@ -521,7 +516,7 @@ def test_export_rejects_unexpected_split(tmp_path):
     kernel.validate.return_value = ValidationResult(True, True, 2, ())
     for allow in (False, True):
         part = Part(1, allow_multi_solid=allow)
-        result = _export(kernel, {"body": part}, str(tmp_path / "body.step"), True)
+        result = _verify_step_export(kernel, {"body": part}, tmp_path / "body.step")
         assert result["ok"] is result["roundtrip_valid"] is allow
         kernel.validate.assert_called_with(2, allow_multi_solid=allow)
 

@@ -2926,6 +2926,12 @@ class OcctKernel:
         return _occt_queries.eval_face(self, shape, face, u_norm=u_norm, v_norm=v_norm)
 
     @_operation()
+    def cylindrical_bores(self, shape: ShapeId) -> list[dict]:
+        from . import _occt_queries
+
+        return _occt_queries.cylindrical_bores(self, shape)
+
+    @_operation()
     def eval_edge(
         self, shape: ShapeId, edge: EdgeId, t_norm: float = 0.5
     ) -> CurveEval:

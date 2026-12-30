@@ -56,7 +56,7 @@ class PARAMS(Params):
 def build(p):
     plate = (Part.box(10, 8, 4).hole(2, plane=Plane.xy(4), center=(5, 4))
              .with_material(AL_6061))
-    pin = Part.cylinder(1.5, 5).with_material(STEEL_304)
+    pin = Part.cylinder(2, 5).with_material(STEEL_304)
     assembly = (Assembly("hardware").add("plate", plate, color=(0.2, 0.4, 0.6),
                                          group="frame")
                                     .add_instance("pin", pin, (20, 0, 0),
@@ -75,6 +75,31 @@ RESULT = (Assembly().add("base", base).add("link", link)
           .add_revolute_joint("hinge", "base", "link", origin=(9, 0, 0))
           .define_pose("open", {"hinge": 0})
           .define_pose("colliding", {"hinge": 180}))
+"""
+_MULTI_AXIS_POSE_MODEL = """\
+from cad.dsl import Assembly, Part
+
+block = Part.box(2, 2, 2)
+RESULT = (Assembly().add("base", block).add("slide", block).add("pivot", block)
+          .add_cylindrical_joint("cyl", "base", "slide", origin=(10, 0, 0),
+                                 limits=((-90, 90), (0, 10)))
+          .add_ball_joint("ball", "base", "pivot", origin=(0, 10, 0),
+                          limits=((-90, 90),) * 3)
+          .define_pose("tilted", {"cyl": (30, 4), "ball": (15, -20, 25)}))
+"""
+_TRIMMED_CYLINDERS_MODEL = """\
+from cad.dsl import Assembly, Part
+
+stock = Part.box(8, 8, 4)
+cutter = Part.cylinder(1, 6).translate(4, 4, -1)
+left = Part.box(4, 8, 4).cut(cutter)
+right = Part.box(4, 8, 4).translate(4, 0, 0).cut(cutter)
+split_bore = left.union(right, simplify=False).rotate((1, 2, 0), 27)
+notch = stock.cut(Part.cylinder(1, 6).translate(0, 4, -1))
+boss = stock.union(Part.cylinder(1, 3).translate(4, 4, 3))
+RESULT = (Assembly().add("split_bore", split_bore)
+                    .add_instance("notch", notch, (20, 0, 0))
+                    .add_instance("boss", boss, (40, 0, 0)))
 """
 
 
@@ -283,7 +308,9 @@ async def test_export_formats(tmp_path, call_tool):
         assert marker in output.read_bytes()
 
 
-def test_export_and_step_paths_are_workspace_scoped(tmp_path):
+@pytest.mark.asyncio
+@pytest.mark.parametrize("transport", ["toolset", "mcp"])
+async def test_writer_and_step_paths_are_workspace_scoped(tmp_path, transport):
     workspace = tmp_path / "work"
     workspace.mkdir()
     source = workspace / "model.py"
@@ -292,29 +319,88 @@ def test_export_and_step_paths_are_workspace_scoped(tmp_path):
     external.write_text("untouched")
     tools = CadToolset(workspace)
     (workspace / "outside").symlink_to(tmp_path, target_is_directory=True)
-    (workspace / "linked.svg").symlink_to(source)
-    os.link(source, workspace / "hardlinked.brep")
+    (workspace / "source-link").symlink_to(source)
+    os.link(source, workspace / "source-hardlink")
+    os.link(external, workspace / "external-hardlink")
     (workspace / "scene.bin").symlink_to(external)
+    (workspace / ".cad-cache").symlink_to(tmp_path, target_is_directory=True)
 
-    for name in ("../external.step", str(external), "outside/external.step"):
-        with pytest.raises(ValueError, match="inside the workspace"):
-            tools.export_format(name, fmt="step")
-        with pytest.raises(ValueError, match="inside the workspace"):
-            tools.export_drawing(name)
-        with pytest.raises(ValueError, match="inside the workspace"):
-            tools.inspect_step(name)
-    for method, alias in (
-        (tools.export_drawing, "linked.svg"),
-        (tools.export_format, "hardlinked.brep"),
-        (tools.export_format, "model.py"),
-    ):
-        with pytest.raises(ValueError, match="collides"):
-            method(alias)
-    with pytest.raises(ValueError, match="inside the workspace"):
-        tools.export_format("scene.gltf")
+    async with _mcp_session(workspace) as client:
+
+        async def reject(tool, message, **kwargs):
+            if transport == "toolset":
+                with pytest.raises(ValueError, match=message):
+                    getattr(tools, tool)(**kwargs)
+            else:
+                response = await client.call_tool(tool, kwargs)
+                assert response.is_error
+                assert message in json.loads(response.content[0].text)["error"]
+
+        writers = {
+            "export_drawing": {},
+            "export_format": {"fmt": "step"},
+            "export_step": {},
+            "render_custom_view": {"camera": {"preset": "iso"}},
+        }
+        for name in ("../external.step", str(external), "outside/external.step"):
+            for writer, options in writers.items():
+                await reject(
+                    writer, "inside the workspace", output_path=name, **options
+                )
+            await reject("inspect_step", "inside the workspace", step_path=name)
+        for writer, options in writers.items():
+            for alias in ("model.py", "source-link", "source-hardlink"):
+                await reject(writer, "collides", output_path=alias, **options)
+            await reject(
+                writer, "without hard links", output_path="external-hardlink", **options
+            )
+        await reject("export_format", "inside the workspace", output_path="scene.gltf")
+        await reject(
+            "render_custom_view", "inside the workspace", camera={"preset": "iso"}
+        )
     assert source.read_text() == _SIMPLE_BOX
     assert external.read_text() == "untouched"
     assert not (workspace / "scene.gltf").exists()
+    assert not (tmp_path / "custom_view.png").exists()
+
+
+@pytest.mark.asyncio
+async def test_legacy_writers_accept_workspace_destinations(tmp_path, call_tool):
+    (tmp_path / "model.py").write_text(_SIMPLE_BOX)
+    step = await call_tool("export_step", output_path="out/box.step")
+    assert step["ok"] and step["roundtrip_valid"]
+    assert Path(step["output_path"]) == tmp_path / "out/box.step"
+    assert Path(step["output_path"]).read_bytes().startswith(b"ISO-10303-21")
+
+    view = await call_tool("render_custom_view", camera={"preset": "iso"})
+    assert view["ok"]
+    assert Path(view["image_path"]) == tmp_path / ".cad-cache/custom_view.png"
+    with Image.open(view["image_path"]) as image:
+        assert image.format == "PNG"
+        assert image.size == (view["width"], view["height"])
+
+
+@pytest.mark.asyncio
+async def test_failed_step_verification_preserves_existing_file(tmp_path, call_tool):
+    source = _SIMPLE_BOX + "RESULT = RESULT.union(RESULT.translate(20, 0, 0))\n"
+    (tmp_path / "model.py").write_text(source)
+    output = tmp_path / "box.step"
+    output.write_text("previous export")
+    result = await call_tool("export_step", output_path=output.name)
+    assert not result["ok"] and not result["roundtrip_valid"]
+    assert output.read_text() == "previous export"
+
+
+def test_step_worker_rechecks_destination_after_model_load(tmp_path):
+    source = tmp_path / "model.py"
+    code = _SIMPLE_BOX + (
+        "from pathlib import Path\nPath('alias.step').symlink_to(__file__)\n"
+    )
+    source.write_text(code)
+    with pytest.raises(RuntimeError, match="collides"):
+        CadToolset(tmp_path).export_step("alias.step")
+    assert source.read_text() == code
+    assert (tmp_path / "alias.step").is_symlink()
 
 
 @pytest.mark.asyncio
@@ -326,7 +412,7 @@ async def test_inspect_bom(tmp_path, call_tool):
     assert bom["total_parts"] == 3 and bom["unique_parts"] == 2
     plate_volume = 10 * 8 * 4 - math.pi * 4
     plate_mass = plate_volume * dsl.AL_6061.density_g_mm3
-    pin_mass = math.pi * 1.5**2 * 5 * dsl.STEEL_304.density_g_mm3
+    pin_mass = math.pi * 2**2 * 5 * dsl.STEEL_304.density_g_mm3
     total_mass = 2 * plate_mass + pin_mass
     items = {item["material"]: item for item in bom["items"]}
     assert items[dsl.AL_6061.name]["quantity"] == 2
@@ -372,6 +458,39 @@ async def test_verify_poses(tmp_path, call_tool):
     assert colliding["clearance_violations"][0]["min_distance"] == pytest.approx(0)
     custom = await call_tool("verify_poses", poses={"custom": {"hinge": 0}})
     assert custom["passed"] and custom["results"][0]["pose_name"] == "custom"
+
+
+@pytest.mark.asyncio
+async def test_verify_multi_axis_poses(tmp_path, call_tool):
+    (tmp_path / "model.py").write_text(_MULTI_AXIS_POSE_MODEL)
+    named = await call_tool("verify_poses", poses=["tilted"])
+    assert named["passed"]
+    assert named["results"][0]["joint_values"] == {
+        "cyl": [30, 4],
+        "ball": [15, -20, 25],
+    }
+    supplied = await call_tool(
+        "verify_poses",
+        poses={
+            "inline": {"cyl": (45, 6), "ball": [12, -34, 56]},
+            "short_cyl": {"cyl": [45]},
+            "short_ball": {"ball": [12, -34]},
+            "outside_limits": {"cyl": [45, 11]},
+            "non_numeric": {"ball": [12, -34, "nan"]},
+        },
+    )
+    assert not supplied["passed"]
+    inline, short_cyl, short_ball, outside_limits, non_numeric = supplied["results"]
+    assert inline["passed"]
+    assert inline["joint_values"] == {"cyl": [45, 6], "ball": [12, -34, 56]}
+    for result, message in (
+        (short_cyl, "expected 2 finite component(s)"),
+        (short_ball, "expected 3 finite component(s)"),
+        (outside_limits, "outside limits"),
+        (non_numeric, "expected 3 finite component(s)"),
+    ):
+        assert not result["passed"]
+        assert message in result["error"]
 
 
 @pytest.mark.asyncio
@@ -444,17 +563,33 @@ async def test_inspect_step_without_model(tmp_path, call_tool):
     assert pin["density_g_cm3"] == pytest.approx(dsl.STEEL_304.density_g_cm3)
     assert plate["group"] == "frame" and pin["group"] == "motion/fasteners"
     assert plate["volume"] == pytest.approx(320 - 4 * math.pi)
-    assert pin["volume"] == pytest.approx(1.5**2 * math.pi * 5)
+    assert pin["volume"] == pytest.approx(2**2 * math.pi * 5)
     assert plate["bbox"]["min_pt"] == pytest.approx([0, 0, 0], abs=1e-6)
     assert plate["bbox"]["max_pt"] == pytest.approx([10, 8, 4])
-    assert pin["bbox"]["min_pt"] == pytest.approx([18.5, -1.5, 0], abs=1e-6)
-    assert pin["bbox"]["max_pt"] == pytest.approx([21.5, 1.5, 5])
+    assert pin["bbox"]["min_pt"] == pytest.approx([18, -2, 0], abs=1e-6)
+    assert pin["bbox"]["max_pt"] == pytest.approx([22, 2, 5])
     assert plate["face_count"] == 7 and plate["edge_count"] >= 14
     assert pin["face_count"] == 3 and pin["edge_count"] == 3
+    assert pin["hole_summary"] == []
     [hole] = plate["hole_summary"]
     assert hole["radius"] == pytest.approx(1)
     assert hole["area"] == pytest.approx(8 * math.pi)
     assert abs(hole["axis"][2]) == pytest.approx(1)
+
+
+@pytest.mark.asyncio
+async def test_inspect_step_groups_split_bore_and_excludes_partial_rounds(
+    tmp_path, call_tool
+):
+    (tmp_path / "model.py").write_text(_TRIMMED_CYLINDERS_MODEL)
+    await call_tool("export_format", output_path="cylinders.step")
+    result = await call_tool("inspect_step", step_path="cylinders.step")
+    parts = {part["name"]: part for part in result["parts"]}
+    [bore] = parts["split_bore"]["hole_summary"]
+    assert bore["radius"] == pytest.approx(1)
+    assert bore["area"] == pytest.approx(8 * math.pi)
+    assert parts["notch"]["hole_summary"] == []
+    assert parts["boss"]["hole_summary"] == []
 
 
 @pytest.mark.asyncio
@@ -550,6 +685,19 @@ def test_agent_rejects_invalid_reference_before_llm(
         drawing.write_text("invalid image contents")
     loop, client = scripted_agent
     with pytest.raises(error, match=message):
+        loop.run(Path("model.py"), "Use the drawing", reference_images=[drawing])
+    assert not client.edit_calls
+    assert not (tmp_path / "model.py").exists()
+
+
+def test_agent_rejects_truncated_jpeg_before_llm(tmp_path, scripted_agent):
+    drawing = tmp_path / "drawing.jpg"
+    Image.new("RGB", (256, 256), "white").save(drawing)
+    drawing.write_bytes(drawing.read_bytes()[:-100])
+    with Image.open(drawing) as image:
+        image.verify()
+    loop, client = scripted_agent
+    with pytest.raises(ValueError, match="Invalid JPEG reference image"):
         loop.run(Path("model.py"), "Use the drawing", reference_images=[drawing])
     assert not client.edit_calls
     assert not (tmp_path / "model.py").exists()
