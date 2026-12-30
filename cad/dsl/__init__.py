@@ -51,6 +51,7 @@ from cad.kernel.protocol import (
 from .assembly import Assembly, AssemblyNode, ModelOutput, expect_poses_valid
 from .context import (
     BuildContext,
+    EntityProvenance,
     ExpectationRecord,
     ProvenanceTracker,
     build_context,
@@ -62,6 +63,7 @@ from .context import (
     expect_no_interference,
     expect_volume,
     feature,
+    tag,
 )
 from .curves3d import Wire3D
 from .drawing import write_dxf, write_svg
@@ -149,6 +151,7 @@ __all__ = [
     "Ellipse2D",
     "Ellipse3D",
     "EntityDescriptor",
+    "EntityProvenance",
     "EntitySet",
     "ExpectationRecord",
     "FaceId",
@@ -209,6 +212,7 @@ __all__ = [
     "mat4_rotate_axis",
     "mat4_rotate_axis_deg",
     "mat4_translate",
+    "tag",
     "write_dxf",
     "write_svg",
 ]

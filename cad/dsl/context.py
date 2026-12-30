@@ -9,15 +9,31 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
-from cad.kernel.protocol import FaceId, Interference, Kernel, ShapeId, Vec3
+from cad.kernel.protocol import (
+    EdgeId,
+    FaceId,
+    Interference,
+    Kernel,
+    KernelError,
+    ShapeId,
+    Vec3,
+)
 
 _DSL_DIR = os.path.dirname(os.path.abspath(__file__))
 
 if TYPE_CHECKING:
     from .assembly import Assembly
     from .part import Part
+
+
+@dataclass(frozen=True)
+class EntityProvenance:
+    source: str
+    features: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    op: str = ""
 
 
 @dataclass(frozen=True)
@@ -30,12 +46,52 @@ class ExpectationRecord:
     clearances: tuple[Interference, ...] = ()
 
 
+def _merge_ordered(first: Sequence[str], second: Sequence[str]) -> tuple[str, ...]:
+    if not second:
+        return tuple(dict.fromkeys(first)) if len(first) > 1 else tuple(first)
+    if not first:
+        return tuple(dict.fromkeys(second))
+    return tuple(dict.fromkeys((*first, *second)))
+
+
+def _normalize_tags(tags: Sequence[str] | str) -> tuple[str, ...]:
+    if isinstance(tags, str):
+        if not tags:
+            raise ValueError("Tag must be a non-empty string")
+        return (tags,)
+    out: list[str] = []
+    for item in tags:
+        if not isinstance(item, str) or not item:
+            raise ValueError("Tag must be a non-empty string")
+        out.append(item)
+    return tuple(out)
+
+
+def _validate_feature_name(name: str) -> str:
+    if not isinstance(name, str) or not name:
+        raise ValueError("Feature name must be a non-empty string")
+    return name
+
+
 @dataclass(frozen=True)
-class _ProvOp:
+class _ProvNode:
+    node_id: int
     shape_id: ShapeId
-    previous: tuple[ShapeId, ...]
-    label: str
-    history: Mapping[FaceId, tuple[FaceId, ...]] | Callable[[], Mapping[FaceId, tuple[FaceId, ...]] | None] | None
+    kind: Literal["op", "overlay"]
+    parent_node: int | None = None
+    add_features: tuple[str, ...] = ()
+    add_tags: tuple[str, ...] = ()
+    self_prev: tuple[int, ...] = ()
+    tool_prev: tuple[int, ...] = ()
+    label: str = ""
+    features: tuple[str, ...] = ()
+    tags: tuple[str, ...] = ()
+    op: str = ""
+    history: (
+        Mapping[FaceId, tuple[FaceId, ...]]
+        | Callable[[], Mapping[FaceId, tuple[FaceId, ...]] | None]
+        | None
+    ) = None
 
 
 def _shape_face_ids(kernel: Kernel, shape: ShapeId) -> list[int]:
@@ -45,140 +101,535 @@ def _shape_face_ids(kernel: Kernel, shape: ShapeId) -> list[int]:
     return [face.id for face in kernel.entities(shape, "face")]
 
 
+def _edge_face_ids(kernel: Kernel, shape_id: ShapeId) -> dict[int, tuple[int, ...]]:
+    """Build a batched edge_id -> tuple[face_id, ...] incidence map via Kernel protocol."""
+    fast_fn = getattr(kernel, "_edge_face_ids", None)
+    if fast_fn is not None:
+        return fast_fn(shape_id)
+
+    edges = kernel.entities(shape_id, "edge")
+    if not edges:
+        return {}
+    face_ids = _shape_face_ids(kernel, shape_id)
+    if not face_ids:
+        return {e.id: () for e in edges}
+
+    # Build incidence by inverting face_edges() (one call per face, avoiding
+    # per-edge ancestor-map rebuilds while staying 100% kernel-agnostic).
+    inc_lists: dict[int, list[int]] = {e.id: [] for e in edges}
+    unsupported = False
+    for fid in face_ids:
+        try:
+            f_edges = kernel.face_edges(shape_id, FaceId(fid))
+        except KernelError as exc:
+            if exc.code == "UNSUPPORTED_OP":
+                unsupported = True
+                break
+            raise
+        for edge in f_edges:
+            bucket = inc_lists.get(edge.id)
+            if bucket is not None and fid not in bucket:
+                bucket.append(fid)
+
+    if not unsupported:
+        return {eid: tuple(fids) for eid, fids in inc_lists.items()}
+
+    # Fallback for kernels that expose internal edge->(face_a, face_b) tuples
+    # (e.g. faceted backends without B-Rep face_edges queries).
+    edge_table = getattr(kernel, "_edges", None)
+    if isinstance(edge_table, Mapping):
+        incidence: dict[int, tuple[int, ...]] = {}
+        for edge in edges:
+            entry = edge_table.get(edge.id)
+            if isinstance(entry, tuple) and len(entry) >= 4:
+                face_a, face_b = entry[2], entry[3]
+                fa_id = getattr(face_a, "id", None)
+                fb_id = getattr(face_b, "id", None)
+                if isinstance(fa_id, int) and isinstance(fb_id, int):
+                    incidence[edge.id] = (
+                        (fa_id,) if fa_id == fb_id else (fa_id, fb_id)
+                    )
+                    continue
+            incidence[edge.id] = ()
+        return incidence
+
+    # Final fallback: per-edge kernel.edge_faces().
+    incidence = {}
+    for edge in edges:
+        try:
+            faces = kernel.edge_faces(shape_id, EdgeId(edge.id))
+        except KernelError as exc:
+            if exc.code == "UNSUPPORTED_OP":
+                return {}
+            raise
+        incidence[edge.id] = tuple(f.id for f in faces)
+    return incidence
+
+
+def _merge_tool_provenance(
+    tool_prov: EntityProvenance,
+    label: str,
+    features: tuple[str, ...],
+    tags: tuple[str, ...],
+    op: str,
+) -> EntityProvenance:
+    merged_features = _merge_ordered(tool_prov.features, features)
+    merged_tags = _merge_ordered(tool_prov.tags, tags)
+    source = label if (not tool_prov.features and features) else (tool_prov.source or label)
+    return EntityProvenance(
+        source=source,
+        features=merged_features,
+        tags=merged_tags,
+        op=tool_prov.op or op,
+    )
+
+
 @dataclass
 class ProvenanceTracker:
     labels: dict[ShapeId, dict[int, str]] = field(default_factory=dict)
     signatures: dict[ShapeId, dict[str, str]] = field(default_factory=dict)
-    _ops: dict[ShapeId, _ProvOp] = field(default_factory=dict)
+    _nodes: dict[int, _ProvNode] = field(default_factory=dict)
+    _latest: dict[ShapeId, int] = field(default_factory=dict)
+    _resolved_info: dict[int, dict[int, EntityProvenance]] = field(default_factory=dict)
+    _resolved_sigs: dict[int, dict[str, EntityProvenance]] = field(default_factory=dict)
+    _next_node_id: int = 1
     _kernel: Kernel | None = field(default=None, repr=False)
 
+    def _alloc_node_id(self) -> int:
+        nid = self._next_node_id
+        self._next_node_id += 1
+        return nid
+
+    def _resolve_prev_node_ids(
+        self,
+        shape_ids: Sequence[ShapeId],
+        prov_ids: Sequence[int | None],
+    ) -> tuple[int, ...]:
+        resolved: list[int] = []
+        for i, sid in enumerate(shape_ids):
+            pid = prov_ids[i] if i < len(prov_ids) else None
+            if pid is None:
+                pid = self._latest.get(sid)
+            if pid is not None and pid in self._nodes:
+                resolved.append(pid)
+        return tuple(resolved)
+
+    def _cache_node_result(
+        self,
+        node_id: int,
+        shape: ShapeId,
+        faces: dict[int, EntityProvenance],
+        sigs: dict[str, EntityProvenance] | None = None,
+    ) -> None:
+        self._resolved_info[node_id] = faces
+        if sigs is not None:
+            self._resolved_sigs[node_id] = sigs
+        if self._latest.get(shape) == node_id:
+            self.labels[shape] = {fid: ep.source for fid, ep in faces.items()}
+            if sigs is not None:
+                self.signatures[shape] = {k: ep.source for k, ep in sigs.items()}
+
     def _record_eager(
+        self,
+        kernel: Kernel,
+        node: _ProvNode,
+        history: Mapping[FaceId, tuple[FaceId, ...]] | None,
+    ) -> None:
+        for prev_id in (*node.self_prev, *node.tool_prev):
+            if prev_id not in self._resolved_info:
+                self._resolve_node(prev_id)
+            if (
+                history is None
+                and prev_id not in self._resolved_sigs
+                and prev_id in self._resolved_info
+            ):
+                prev_node = self._nodes[prev_id]
+                prev_info = self._resolved_info[prev_id]
+                self._resolved_sigs[prev_id] = {
+                    face.signature: prev_info[face.id]
+                    for face in kernel.entities(prev_node.shape_id, "face")
+                    if face.signature and face.id in prev_info
+                }
+
+        self_by_id = {
+            fid: ep
+            for pid in node.self_prev
+            for fid, ep in self._resolved_info.get(pid, {}).items()
+        }
+        tool_by_id = {
+            fid: ep
+            for pid in node.tool_prev
+            for fid, ep in self._resolved_info.get(pid, {}).items()
+        }
+        self_by_sig = {
+            k: ep
+            for pid in node.self_prev
+            for k, ep in self._resolved_sigs.get(pid, {}).items()
+        }
+        tool_by_sig = {
+            k: ep
+            for pid in node.tool_prev
+            for k, ep in self._resolved_sigs.get(pid, {}).items()
+        }
+        default_ep = EntityProvenance(
+            source=node.label,
+            features=node.features,
+            tags=node.tags,
+            op=node.op,
+        )
+
+        faces: dict[int, EntityProvenance] = {}
+        sigs: dict[str, EntityProvenance] = {}
+        for face in kernel.entities(node.shape_id, "face"):
+            if history is None:
+                if face.signature and face.signature in self_by_sig:
+                    ep = self_by_sig[face.signature]
+                elif face.signature and face.signature in tool_by_sig:
+                    ep = _merge_tool_provenance(
+                        tool_by_sig[face.signature],
+                        node.label,
+                        node.features,
+                        node.tags,
+                        node.op,
+                    )
+                else:
+                    ep = default_ep
+            else:
+                ep = self._pick_face_provenance(
+                    face.id,
+                    history.get(face.id, ()),
+                    self_by_id,
+                    tool_by_id,
+                    default_ep,
+                    node,
+                )
+            faces[face.id] = ep
+            if face.signature:
+                sigs[face.signature] = ep
+        self._cache_node_result(node.node_id, node.shape_id, faces, sigs)
+
+    def _pick_face_provenance(
+        self,
+        fid: int,
+        parents: tuple[FaceId, ...],
+        self_by_id: dict[int, EntityProvenance],
+        tool_by_id: dict[int, EntityProvenance],
+        default_ep: EntityProvenance,
+        node: _ProvNode,
+    ) -> EntityProvenance:
+        if len(parents) == 1:
+            pid = parents[0]
+            if pid in self_by_id and pid not in tool_by_id:
+                return self_by_id[pid]
+            if pid in tool_by_id and pid not in self_by_id:
+                return _merge_tool_provenance(
+                    tool_by_id[pid],
+                    node.label,
+                    node.features,
+                    node.tags,
+                    node.op,
+                )
+            if pid in self_by_id:
+                return self_by_id[pid]
+            return default_ep
+        if not parents:
+            if fid in self_by_id and fid not in tool_by_id:
+                return self_by_id[fid]
+            if fid in tool_by_id and fid not in self_by_id:
+                return _merge_tool_provenance(
+                    tool_by_id[fid],
+                    node.label,
+                    node.features,
+                    node.tags,
+                    node.op,
+                )
+            if fid in self_by_id:
+                return self_by_id[fid]
+            return default_ep
+        # Multi-parent face (len(parents) >= 2).
+        # For heal() without explicit active feature/tag wrapper, preserve shared
+        # provenance when all unified faces share identical identity.
+        if node.op == "heal" and not node.features and not node.tags:
+            parent_eps = [self_by_id[p] for p in parents if p in self_by_id]
+            if len(parent_eps) == len(parents) and len(set(parent_eps)) == 1:
+                return parent_eps[0]
+        # For booleans where multiple faces merged or coplanar faces overlapped:
+        if node.tool_prev:
+            in_self = [self_by_id[p] for p in parents if p in self_by_id]
+            in_tool = [tool_by_id[p] for p in parents if p in tool_by_id]
+            # Coplanar overlap between self and tool (or unified self faces):
+            # the face already belonged to self, so retain self's provenance.
+            if in_self and len(set(in_self)) == 1:
+                return in_self[0]
+            if in_tool and not in_self:
+                base_features = tuple(
+                    dict.fromkeys(f for ep in in_tool for f in ep.features)
+                )
+                base_tags = tuple(
+                    dict.fromkeys(t for ep in in_tool for t in ep.tags)
+                )
+                return EntityProvenance(
+                    source=node.label,
+                    features=_merge_ordered(base_features, node.features),
+                    tags=_merge_ordered(base_tags, node.tags),
+                    op=node.op,
+                )
+        return default_ep
+
+    def record(
         self,
         kernel: Kernel,
         shape: ShapeId,
         previous: Sequence[ShapeId],
         label: str,
-        history: Mapping[FaceId, tuple[FaceId, ...]] | None,
-    ) -> None:
-        for prev in previous:
-            if prev not in self.labels and prev in self._ops:
-                self.resolve(prev)
-            if history is None and prev not in self.signatures and prev in self.labels:
-                prev_labels = self.labels[prev]
-                self.signatures[prev] = {
-                    face.signature: prev_labels[face.id]
-                    for face in kernel.entities(prev, "face")
-                    if face.signature and face.id in prev_labels
-                }
-        by_id = {i: s for p in previous for i, s in self.labels.get(p, {}).items()}
-        by_signature = {
-            k: s for p in previous for k, s in self.signatures.get(p, {}).items()
-        }
-        faces = {}
-        signatures = {}
-        for face in kernel.entities(shape, "face"):
-            source = label
-            if history is None:
-                source = by_signature.get(face.signature, label)
-            else:
-                parents = history.get(face.id, ())
-                # A single ancestor includes transformed or trimmed faces.
-                # Multi-parent patches (e.g. blends) belong to this operation.
-                if len(parents) == 1:
-                    source = by_id.get(parents[0], label)
-                elif not parents:
-                    source = by_id.get(face.id, label)
-            faces[face.id] = source
-            if face.signature:
-                signatures[face.signature] = source
-        self.labels[shape] = faces
-        self.signatures[shape] = signatures
-
-    def record(
-        self, kernel: Kernel, shape: ShapeId, previous: Sequence[ShapeId], label: str
-    ) -> None:
+        *,
+        tools: Sequence[ShapeId] = (),
+        features: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        op: str = "",
+        self_prov_ids: Sequence[int | None] = (),
+        tool_prov_ids: Sequence[int | None] = (),
+    ) -> int:
         self._kernel = kernel
+        self_prev = self._resolve_prev_node_ids(previous, self_prov_ids)
+        tool_prev = self._resolve_prev_node_ids(tools, tool_prov_ids)
+        feat_tuple = tuple(dict.fromkeys(features)) if features else ()
+        tag_tuple = tuple(dict.fromkeys(tags)) if tags else ()
+
+        # Identity rigid transforms can return the same ShapeId; keep prior provenance.
+        if (
+            not tool_prev
+            and not tools
+            and len(previous) == 1
+            and shape == previous[0]
+            and len(self_prev) == 1
+        ):
+            self._latest[shape] = self_prev[0]
+            return self_prev[0]
+
         if not kernel.capabilities().op_history:
-            self._record_eager(kernel, shape, previous, label, None)
-            return
+            nid = self._alloc_node_id()
+            node = _ProvNode(
+                node_id=nid,
+                shape_id=shape,
+                kind="op",
+                self_prev=self_prev,
+                tool_prev=tool_prev,
+                label=label,
+                features=feat_tuple,
+                tags=tag_tuple,
+                op=op,
+                history=None,
+            )
+            self._nodes[nid] = node
+            self._latest[shape] = nid
+            self._record_eager(kernel, node, None)
+            return nid
 
         lazy_getter = getattr(kernel, "_take_lazy_history", None)
         history = (
             lazy_getter() if lazy_getter is not None else kernel.last_face_history()
         )
-        prev_tuple = tuple(previous)
-        # Identity rigid transforms can return the same ShapeId; keep prior provenance.
-        if shape in prev_tuple and (shape in self._ops or shape in self.labels):
-            if len(prev_tuple) == 1:
-                return
-            if shape not in self.labels:
-                self.resolve(shape)
-        if prev_tuple and history is None:
-            self._record_eager(kernel, shape, prev_tuple, label, None)
-            return
+        nid = self._alloc_node_id()
+        node = _ProvNode(
+            node_id=nid,
+            shape_id=shape,
+            kind="op",
+            self_prev=self_prev,
+            tool_prev=tool_prev,
+            label=label,
+            features=feat_tuple,
+            tags=tag_tuple,
+            op=op,
+            history=history,
+        )
+        self._nodes[nid] = node
+        self._latest[shape] = nid
+
+        if (self_prev or tool_prev) and history is None:
+            self._record_eager(kernel, node, None)
+            return nid
+
         # Register face handles eagerly (O(F), no geometry evaluation) to preserve
         # deterministic FaceId allocation order across builds without eager descriptors.
         register_faces = getattr(kernel, "_face_ids", None)
         if register_faces is not None:
             register_faces(shape)
-        self._ops[shape] = _ProvOp(shape, prev_tuple, label, history)
+        return nid
 
-    def resolve(self, shape: ShapeId) -> dict[int, str]:
-        if shape in self.labels:
-            return self.labels[shape]
-        if shape not in self._ops or self._kernel is None:
+    def add_overlay(
+        self,
+        kernel: Kernel,
+        shape: ShapeId,
+        *,
+        features: Sequence[str] = (),
+        tags: Sequence[str] = (),
+        prov_id: int | None = None,
+    ) -> int:
+        self._kernel = kernel
+        parent = prov_id if (prov_id is not None and prov_id in self._nodes) else self._latest.get(shape)
+        add_features = tuple(dict.fromkeys(features))
+        add_tags = tuple(dict.fromkeys(tags))
+        if not add_features and not add_tags and parent is not None:
+            return parent
+        nid = self._alloc_node_id()
+        node = _ProvNode(
+            node_id=nid,
+            shape_id=shape,
+            kind="overlay",
+            parent_node=parent,
+            add_features=add_features,
+            add_tags=add_tags,
+        )
+        self._nodes[nid] = node
+        self._latest[shape] = nid
+        if not kernel.capabilities().op_history:
+            self._resolve_node(nid)
+        return nid
+
+    def _resolve_node(self, target_id: int) -> dict[int, EntityProvenance]:
+        if target_id in self._resolved_info:
+            return self._resolved_info[target_id]
+        if target_id not in self._nodes or self._kernel is None:
             return {}
 
-        stack: list[tuple[ShapeId, bool]] = [(shape, False)]
-        visited: set[ShapeId] = set()
+        stack: list[tuple[int, bool]] = [(target_id, False)]
+        visited: set[int] = set()
         while stack:
-            sid, ready = stack.pop()
-            if sid in self.labels:
+            nid, ready = stack.pop()
+            if nid in self._resolved_info:
                 continue
-            op = self._ops.get(sid)
-            if op is None:
+            node = self._nodes.get(nid)
+            if node is None:
                 continue
             if not ready:
-                if sid in visited:
+                if nid in visited:
                     continue
-                visited.add(sid)
-                stack.append((sid, True))
-                for prev in op.previous:
+                visited.add(nid)
+                stack.append((nid, True))
+                deps = (
+                    (node.parent_node,)
+                    if node.kind == "overlay" and node.parent_node is not None
+                    else (*node.self_prev, *node.tool_prev)
+                )
+                for dep in deps:
                     if (
-                        prev not in self.labels
-                        and prev in self._ops
-                        and prev not in visited
+                        dep not in self._resolved_info
+                        and dep in self._nodes
+                        and dep not in visited
                     ):
-                        stack.append((prev, False))
+                        stack.append((dep, False))
                 continue
 
-            face_ids = _shape_face_ids(self._kernel, sid)
-            if not op.previous:
-                self.labels[sid] = dict.fromkeys(face_ids, op.label)
+            if node.kind == "overlay":
+                parent_map = (
+                    self._resolved_info.get(node.parent_node, {})
+                    if node.parent_node is not None
+                    else {}
+                )
+                if parent_map:
+                    faces = {
+                        fid: EntityProvenance(
+                            source=ep.source,
+                            features=_merge_ordered(ep.features, node.add_features),
+                            tags=_merge_ordered(ep.tags, node.add_tags),
+                            op=ep.op,
+                        )
+                        for fid, ep in parent_map.items()
+                    }
+                else:
+                    face_ids = _shape_face_ids(self._kernel, node.shape_id)
+                    base_ep = EntityProvenance(
+                        source="",
+                        features=node.add_features,
+                        tags=node.add_tags,
+                        op="",
+                    )
+                    faces = dict.fromkeys(face_ids, base_ep)
+                parent_sigs = (
+                    self._resolved_sigs.get(node.parent_node)
+                    if node.parent_node is not None
+                    else None
+                )
+                sigs = (
+                    {
+                        k: EntityProvenance(
+                            source=ep.source,
+                            features=_merge_ordered(ep.features, node.add_features),
+                            tags=_merge_ordered(ep.tags, node.add_tags),
+                            op=ep.op,
+                        )
+                        for k, ep in parent_sigs.items()
+                    }
+                    if parent_sigs is not None
+                    else None
+                )
+                self._cache_node_result(nid, node.shape_id, faces, sigs)
                 continue
 
-            by_id = {
-                fid: src
-                for p in op.previous
-                for fid, src in self.labels.get(p, {}).items()
+            face_ids = _shape_face_ids(self._kernel, node.shape_id)
+            default_ep = EntityProvenance(
+                source=node.label,
+                features=node.features,
+                tags=node.tags,
+                op=node.op,
+            )
+            if not node.self_prev and not node.tool_prev:
+                faces = dict.fromkeys(face_ids, default_ep)
+                self._cache_node_result(nid, node.shape_id, faces)
+                continue
+
+            self_by_id = {
+                fid: ep
+                for pid in node.self_prev
+                for fid, ep in self._resolved_info.get(pid, {}).items()
             }
-            history = op.history() if callable(op.history) else op.history
-            faces: dict[int, str] = {}
+            tool_by_id = {
+                fid: ep
+                for pid in node.tool_prev
+                for fid, ep in self._resolved_info.get(pid, {}).items()
+            }
+            history = node.history() if callable(node.history) else node.history
+            faces = {}
             if history is None:
                 for fid in face_ids:
-                    faces[fid] = by_id.get(fid, op.label)
+                    faces[fid] = self._pick_face_provenance(
+                        fid, (), self_by_id, tool_by_id, default_ep, node
+                    )
             else:
                 for fid in face_ids:
-                    parents = history.get(fid, ())
-                    if len(parents) == 1:
-                        faces[fid] = by_id.get(parents[0], op.label)
-                    elif not parents:
-                        faces[fid] = by_id.get(fid, op.label)
-                    else:
-                        faces[fid] = op.label
-            self.labels[sid] = faces
+                    faces[fid] = self._pick_face_provenance(
+                        fid,
+                        history.get(fid, ()),
+                        self_by_id,
+                        tool_by_id,
+                        default_ep,
+                        node,
+                    )
+            self._cache_node_result(nid, node.shape_id, faces)
 
-        return self.labels.get(shape, {})
+        return self._resolved_info.get(target_id, {})
+
+    def resolve_info(
+        self, shape: ShapeId, *, prov_id: int | None = None
+    ) -> dict[int, EntityProvenance]:
+        nid = prov_id if (prov_id is not None and prov_id in self._nodes) else self._latest.get(shape)
+        if nid is None:
+            return {}
+        return self._resolve_node(nid)
+
+    def resolve(
+        self, shape: ShapeId, *, prov_id: int | None = None
+    ) -> dict[int, str]:
+        if prov_id is None and shape in self.labels:
+            return self.labels[shape]
+        info = self.resolve_info(shape, prov_id=prov_id)
+        if not info:
+            return {}
+        result = {fid: ep.source for fid, ep in info.items()}
+        if prov_id is None or self._latest.get(shape) == prov_id:
+            self.labels[shape] = result
+        return result
 
 
 @dataclass
@@ -187,6 +638,7 @@ class BuildContext:
     provenance: ProvenanceTracker = field(default_factory=ProvenanceTracker)
     expectations: list[ExpectationRecord] = field(default_factory=list)
     feature_stack: list[str] = field(default_factory=list)
+    tag_stack: list[str] = field(default_factory=list)
     model_file: str | None = None
     named_parts: dict[str, Part] = field(default_factory=dict)
 
@@ -194,6 +646,9 @@ class BuildContext:
         tuple[tuple[tuple[str, int], ...], float], list[Interference]
     ] = field(default_factory=dict)
     _pair_cache: dict[tuple[int, int], list[Interference]] = field(default_factory=dict)
+    _edge_incidence_cache: dict[ShapeId, dict[int, tuple[int, ...]]] = field(
+        default_factory=dict
+    )
 
     def check_interferences(
         self, parts: Mapping[str, ShapeId], clearance_tol: float = 0.0
@@ -231,7 +686,11 @@ class BuildContext:
         shape_id: ShapeId,
         prev_shape_ids: Sequence[ShapeId] = (),
         caller_depth: int = 2,
-    ) -> None:
+        *,
+        tool_shape_ids: Sequence[ShapeId] = (),
+        self_prov_ids: Sequence[int | None] = (),
+        tool_prov_ids: Sequence[int | None] = (),
+    ) -> int:
         frame = inspect.currentframe()
         location = op_name
         try:
@@ -258,10 +717,93 @@ class BuildContext:
             del frame
         if self.feature_stack:
             location += f" ({self.feature_stack[-1]})"
-        self.provenance.record(self.kernel, shape_id, prev_shape_ids, location)
+        return self.provenance.record(
+            self.kernel,
+            shape_id,
+            prev_shape_ids,
+            location,
+            tools=tool_shape_ids,
+            features=self.feature_stack,
+            tags=self.tag_stack,
+            op=op_name,
+            self_prov_ids=self_prov_ids,
+            tool_prov_ids=tool_prov_ids,
+        )
 
-    def face_provenance(self, shape_id: ShapeId) -> dict[int, str]:
-        return self.provenance.resolve(shape_id).copy()
+    def add_tags(
+        self,
+        shape_id: ShapeId,
+        tags: Sequence[str],
+        *,
+        prov_id: int | None = None,
+    ) -> int:
+        norm = _normalize_tags(tags)
+        return self.provenance.add_overlay(
+            self.kernel, shape_id, tags=norm, prov_id=prov_id
+        )
+
+    def add_feature(
+        self,
+        shape_id: ShapeId,
+        name: str,
+        *,
+        prov_id: int | None = None,
+    ) -> int:
+        feat = _validate_feature_name(name)
+        return self.provenance.add_overlay(
+            self.kernel, shape_id, features=(feat,), prov_id=prov_id
+        )
+
+    def _edge_face_ids(self, shape_id: ShapeId) -> dict[int, tuple[int, ...]]:
+        cached = self._edge_incidence_cache.get(shape_id)
+        if cached is not None:
+            return cached
+        incidence = _edge_face_ids(self.kernel, shape_id)
+        self._edge_incidence_cache[shape_id] = incidence
+        return incidence
+
+    def face_provenance(
+        self, shape_id: ShapeId, *, prov_id: int | None = None
+    ) -> dict[int, str]:
+        return self.provenance.resolve(shape_id, prov_id=prov_id).copy()
+
+    def face_provenance_info(
+        self, shape_id: ShapeId, *, prov_id: int | None = None
+    ) -> dict[int, EntityProvenance]:
+        return self.provenance.resolve_info(shape_id, prov_id=prov_id).copy()
+
+    def edge_provenance_info(
+        self, shape_id: ShapeId, *, prov_id: int | None = None
+    ) -> dict[int, EntityProvenance]:
+        face_info = self.provenance.resolve_info(shape_id, prov_id=prov_id)
+        if not face_info:
+            return {}
+        incidence = self._edge_face_ids(shape_id)
+        if not incidence:
+            return {}
+        result: dict[int, EntityProvenance] = {}
+        for eid, fids in incidence.items():
+            inc_provs = [face_info[fid] for fid in fids if fid in face_info]
+            if not inc_provs:
+                continue
+            if len(inc_provs) == 1:
+                result[eid] = inc_provs[0]
+                continue
+            first = inc_provs[0]
+            if all(ep == first for ep in inc_provs[1:]):
+                result[eid] = first
+                continue
+            sources = tuple(dict.fromkeys(ep.source for ep in inc_provs if ep.source))
+            features = tuple(dict.fromkeys(f for ep in inc_provs for f in ep.features))
+            tags = tuple(dict.fromkeys(t for ep in inc_provs for t in ep.tags))
+            ops = tuple(dict.fromkeys(ep.op for ep in inc_provs if ep.op))
+            result[eid] = EntityProvenance(
+                source=", ".join(sources),
+                features=features,
+                tags=tags,
+                op=ops[0] if len(ops) == 1 else "",
+            )
+        return result
 
 
 _active: ContextVar[BuildContext] = ContextVar("cad_build")
@@ -288,13 +830,32 @@ def build_context(
 
 
 @contextmanager
-def feature(name: str) -> Iterator[None]:
-    stack = current_context().feature_stack
-    stack.append(name)
+def feature(name: str, *, tags: Sequence[str] = ()) -> Iterator[None]:
+    feat = _validate_feature_name(name)
+    norm_tags = _normalize_tags(tags) if tags else ()
+    ctx = current_context()
+    ctx.feature_stack.append(feat)
+    if norm_tags:
+        ctx.tag_stack.extend(norm_tags)
     try:
         yield
     finally:
-        stack.pop()
+        ctx.feature_stack.pop()
+        if norm_tags:
+            del ctx.tag_stack[-len(norm_tags) :]
+
+
+@contextmanager
+def tag(*tags: str) -> Iterator[None]:
+    norm_tags = _normalize_tags(tags) if tags else ()
+    ctx = current_context()
+    if norm_tags:
+        ctx.tag_stack.extend(norm_tags)
+    try:
+        yield
+    finally:
+        if norm_tags:
+            del ctx.tag_stack[-len(norm_tags) :]
 
 
 def expect_custom(
