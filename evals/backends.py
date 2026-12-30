@@ -10,6 +10,7 @@ import shlex
 import shutil
 import signal
 import subprocess
+import sys
 import threading
 import time
 from contextlib import contextmanager
@@ -30,6 +31,7 @@ from cad.runtime.models import BuildReport, SelectionContext
 from evals.schema import EvalCaseSpec
 
 AgentBackendName = Literal["lathe", "astra", "neon", "oracle"]
+_REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @dataclass(frozen=True)
@@ -61,6 +63,46 @@ class AgentBackend(Protocol):
     ) -> BackendRunOutput: ...
 
 
+def _remove_path(path: Path) -> None:
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.is_dir():
+        shutil.rmtree(path)
+
+
+def restore_canonical_fixture(case: EvalCaseSpec, work_dir: Path) -> Path | None:
+    """Write the canonical fixture.step into work_dir, replacing any prior copy."""
+    fixture = work_dir / "fixture.step"
+    if case.fixture_module:
+        _remove_path(fixture)
+        runpy.run_path(str(case.path / case.fixture_module))["ensure_fixture_step"](
+            fixture
+        )
+        return fixture
+    source = getattr(case, "input_step", case.path / "fixture.step")
+    if source and Path(source).is_file():
+        if Path(source).resolve() != fixture.resolve():
+            _remove_path(fixture)
+            shutil.copyfile(source, fixture)
+        return fixture
+    return None
+
+
+def _external_env() -> dict[str, str]:
+    env = dict(os.environ)
+    bin_dir = str(Path(sys.executable).parent)
+    path_parts = [p for p in env.get("PATH", "").split(os.pathsep) if p]
+    if bin_dir not in path_parts:
+        path_parts.insert(0, bin_dir)
+    env["PATH"] = os.pathsep.join(path_parts)
+    root_str = str(_REPO_ROOT)
+    py_parts = [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p]
+    if root_str not in py_parts:
+        py_parts.insert(0, root_str)
+    env["PYTHONPATH"] = os.pathsep.join(py_parts)
+    return env
+
+
 def _stage(case, work_dir, brief):
     work_dir.mkdir(parents=True, exist_ok=True)
     (work_dir / "prompt.md").write_text(brief)
@@ -74,18 +116,11 @@ def _stage(case, work_dir, brief):
             target = work_dir / name
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(case.path / name, target)
-    if case.starter_model:
+    if case.starter_model and case.starter_model != "model.py":
         shutil.copyfile(work_dir / case.starter_model, work_dir / "model.py")
     fixture = work_dir / "fixture.step"
     if not fixture.exists():
-        if case.fixture_module:
-            runpy.run_path(str(case.path / case.fixture_module))["ensure_fixture_step"](
-                fixture
-            )
-        else:
-            source = getattr(case, "input_step", case.path / "fixture.step")
-            if source and source.is_file():
-                shutil.copyfile(source, fixture)
+        restore_canonical_fixture(case, work_dir)
 
 
 @contextmanager
@@ -289,6 +324,15 @@ class _ExternalBackend:
             "Use Part.import_step('fixture.step') for STEP inputs. Preserve all inputs. "
             f"Verify with cad build model.py --kernel {kernel_name} --sweep and fix errors.\n\n{brief}"
         )
+        if rubric:
+            rubric_lines = [
+                f"- {check.get('id', 'check')}: {check['question']}"
+                for check in rubric
+                if isinstance(check, dict) and check.get("question")
+            ]
+            if rubric_lines:
+                prompt += "\n\nVisual checks:\n" + "\n".join(rubric_lines)
+        env = _external_env()
 
         def invoke(args):
             remaining = timeout_s - (time.monotonic() - start)
@@ -297,6 +341,8 @@ class _ExternalBackend:
             return subprocess.run(
                 args,
                 cwd=work_dir,
+                env=env,
+                stdin=subprocess.DEVNULL,
                 text=True,
                 capture_output=True,
                 timeout=remaining,
@@ -304,9 +350,9 @@ class _ExternalBackend:
             )
 
         try:
-            args = self._command(command, work_dir, prompt)
+            args = self._command(command, case, work_dir, prompt)
             proc = invoke(args)
-            if proc.returncode and command == self.default_command.split():
+            if proc.returncode:
                 retry = self._compat_command(args, proc.stderr or "")
                 if retry:
                     proc = invoke(retry)
@@ -318,6 +364,9 @@ class _ExternalBackend:
                 )
             if not path.is_file():
                 return finish(f"{self.name} did not produce model.py", tail=tail)
+            # Always restore the canonical fixture.step before grading build so
+            # workspace edits cannot spoof STEP-edit verification.
+            restore_canonical_fixture(case, work_dir)
             remaining = timeout_s - (time.monotonic() - start)
             if remaining <= 0:
                 return finish(f"{self.name} timed out after {timeout_s:g}s", tail=tail)
@@ -343,25 +392,36 @@ class _ExternalBackend:
 
 class AstraCodexBackend(_ExternalBackend):
     name = "astra"
-    default_command = "codex exec --full-auto"
+    default_command = "codex exec --sandbox workspace-write --skip-git-repo-check"
 
-    def _command(self, command, work_dir, prompt):
-        return [*command, "-C", str(work_dir), *self.extra_args, prompt]
+    def _command(self, command, case, work_dir, prompt):
+        images = [
+            arg
+            for img in case.reference_images
+            for arg in ("-i", str(work_dir / img))
+        ]
+        return [*command, *images, "-C", str(work_dir), *self.extra_args, prompt]
 
     def _compat_command(self, args, stderr):
-        # Recent Codex removed --full-auto. Older builds may require an explicit
-        # opt-in for execution in a fresh (non-Git) temporary directory.
-        if "unexpected argument '--full-auto'" in stderr:
+        # Support both newer Codex builds (without --full-auto) and older
+        # builds that require or reject --skip-git-repo-check.
+        if "unexpected argument '--full-auto'" in stderr and "--full-auto" in args:
+            idx = args.index("--full-auto")
             return [
-                *args[:2],
+                *args[:idx],
                 "--sandbox",
                 "workspace-write",
                 "--skip-git-repo-check",
-                *args[3:],
+                *args[idx + 1 :],
             ]
         if (
+            "unexpected argument '--skip-git-repo-check'" in stderr
+            and "--skip-git-repo-check" in args
+        ):
+            return [a for a in args if a != "--skip-git-repo-check"]
+        if (
             "Not inside a trusted directory" in stderr
-            and "--skip-git-repo-check" in stderr
+            and "--skip-git-repo-check" not in args
         ):
             return [*args[:-1], "--skip-git-repo-check", args[-1]]
         return None
@@ -369,9 +429,9 @@ class AstraCodexBackend(_ExternalBackend):
 
 class NeonAgyBackend(_ExternalBackend):
     name = "neon"
-    default_command = "agy"
+    default_command = "agy --dangerously-skip-permissions --print-timeout 0"
 
-    def _command(self, command, work_dir, prompt):
+    def _command(self, command, case, work_dir, prompt):
         if command[-1] in ("-p", "--print", "--prompt"):
             command = command[:-1]
         return [*command, *self.extra_args, "-p", prompt]

@@ -5,7 +5,6 @@ import runpy
 import shutil
 import textwrap
 import xml.etree.ElementTree as ET
-from collections import Counter
 from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,6 +13,7 @@ import yaml
 
 from cad.dsl import build_context
 from cad.kernel.occt import OcctKernel
+from cad.kernel.protocol import KernelError
 from cad.runtime import BuildOptions
 from cad.runtime.sandbox import export_model_step
 from evals.cases._t3_t4 import _probe_step_fixture, bounds, matches, valid
@@ -64,22 +64,28 @@ def _rasterize(svg: Path):
         elif tag == "path":
             parts = node.get("d").split()
             if "A" in parts:
-                x, y, r, _, _, large, _, u, v = map(
+                x, y, r, _, _, large, sweep, u, v = map(
                     float, (s for s in parts if s not in ("M", "A"))
                 )
                 dx, dy = u - x, v - y
                 length = math.hypot(dx, dy)
                 if not length:
                     return
+                sign = 1 if (bool(large) != bool(sweep)) else -1
                 offset = (
                     math.sqrt(max(0, r * r - length * length / 4))
-                    * (1 if large else -1)
+                    * sign
                     / length
                 )
                 cx, cy = (x + u) / 2 - dy * offset, (y + v) / 2 + dx * offset
                 start = math.atan2(y - cy, x - cx)
-                span = (start - math.atan2(v - cy, u - cx)) % math.tau
-                angles = [start - span * i / 128 for i in range(129)]
+                end = math.atan2(v - cy, u - cx)
+                if sweep:
+                    span = (end - start) % math.tau
+                    angles = [start + span * i / 128 for i in range(129)]
+                else:
+                    span = (start - end) % math.tau
+                    angles = [start - span * i / 128 for i in range(129)]
                 ax.plot(
                     [cx + r * math.cos(t) for t in angles],
                     [cy + r * math.sin(t) for t in angles],
@@ -140,7 +146,6 @@ def generate_drawing(directory: Path):
 
 def verify_part(directory, model_path, report, kernel_name):
     """Compare the complete edited solid against an independently rebuilt reference."""
-    options = BuildOptions(kernel=kernel_name, use_cache=False, render_views=False)
     gates = []
     metrics = {}
 
@@ -155,59 +160,126 @@ def verify_part(directory, model_path, report, kernel_name):
         )
 
     gate("valid_manifold", valid(report, 1), len(report.bodies), 1)
+    model_path = Path(model_path)
     with TemporaryDirectory() as tmp, closing(OcctKernel()) as kernel:
         root = Path(tmp)
+        options = BuildOptions(
+            kernel=kernel_name,
+            use_cache=False,
+            render_views=False,
+            cache_root=root / ".cad-cache",
+        )
         golden = root / "golden_model.py"
         shutil.copyfile(directory / golden.name, golden)
+        candidate = root / "candidate_model.py"
+        shutil.copyfile(model_path, candidate)
         if (directory / "fixture.py").exists():
             runpy.run_path(str(directory / "fixture.py"))["ensure_fixture_step"](
                 root / "fixture.step"
             )
             imported, detail = _probe_step_fixture(
-                model_path, model_path.read_text(), report, options, 1
+                candidate, candidate.read_text(encoding="utf-8"), report, options, 1
             )
             gate("step_import", imported, detail, True)
         if all(g["passed"] for g in gates):
-            step = export_model_step(
-                model_path, root / "result.step", options, verify_roundtrip=True
-            )
-            drift = step.get("volume_drift_pct")
-            metrics["volume_drift_pct"] = drift
-            gate(
-                "step_roundtrip",
-                step.get("roundtrip_valid")
-                and drift < 0.1
-                and step["imported_body_count"] == 1,
-                drift,
-                "<0.1%",
-            )
             export_model_step(
                 golden, root / "expected.step", options, verify_roundtrip=False
             )
-            (actual,) = kernel.import_step(str(root / "result.step")).values()
+            step = export_model_step(
+                candidate, root / "result.step", options, verify_roundtrip=True
+            )
+            drift = step.get("volume_drift_pct")
+            metrics["volume_drift_pct"] = drift
+            roundtrip_ok = bool(
+                step.get("roundtrip_valid")
+                and drift is not None
+                and drift < 0.1
+                and step.get("imported_body_count") == 1
+            )
+            gate(
+                "step_roundtrip",
+                roundtrip_ok,
+                drift,
+                "<0.1%",
+            )
+            if not (
+                step.get("roundtrip_valid") and step.get("imported_body_count") == 1
+            ):
+                return {
+                    "passed": all(g["passed"] for g in gates),
+                    "gates": gates,
+                    "metrics": metrics,
+                }
+            imported_actual = list(
+                kernel.import_step(str(root / "result.step")).values()
+            )
+            if len(imported_actual) != 1:
+                gate("step_import_body_count", False, len(imported_actual), 1)
+                return {
+                    "passed": all(g["passed"] for g in gates),
+                    "gates": gates,
+                    "metrics": metrics,
+                }
+            actual = imported_actual[0]
             (expected,) = kernel.import_step(str(root / "expected.step")).values()
             box = kernel.bounding_box(expected)
             envelope = (*box.min_pt, *box.max_pt)
+            actual_box = kernel.bounding_box(actual)
+            actual_envelope = (*actual_box.min_pt, *actual_box.max_pt)
             gate(
                 "envelope",
-                matches(bounds(report.bodies), envelope),
-                bounds(report.bodies),
+                matches(actual_envelope, envelope)
+                and matches(bounds(report.bodies), envelope),
+                actual_envelope,
                 envelope,
             )
 
-            def topology(shape):
-                return Counter(f.geom_type for f in kernel.entities(shape, "face"))
+            def face_type_areas(shape):
+                areas: dict[str, float] = {}
+                for face in kernel.entities(shape, "face"):
+                    areas[face.geom_type] = areas.get(face.geom_type, 0.0) + max(
+                        0.0, float(face.area_or_length)
+                    )
+                return areas
 
-            a, b = topology(actual), topology(expected)
-            gate("face_types", a == b, a, b)
+            a, b = face_type_areas(actual), face_type_areas(expected)
+            a_total, b_total = sum(a.values()), sum(b.values())
+            tv_dist = (
+                sum(
+                    abs(a.get(k, 0.0) / a_total - b.get(k, 0.0) / b_total)
+                    for k in a.keys() | b.keys()
+                )
+                / 2.0
+                if a_total > 0 and b_total > 0
+                else 1.0
+            )
+            max_area_delta = max(
+                (abs(a.get(k, 0.0) - b.get(k, 0.0)) for k in a.keys() | b.keys()),
+                default=0.0,
+            )
+            face_types_ok = (
+                set(a) == set(b)
+                and max_area_delta <= max(0.1, 0.001 * b_total)
+                and tv_dist <= 0.005
+            )
+            gate(
+                "face_types",
+                face_types_ok,
+                {k: round(v, 2) for k, v in sorted(a.items())},
+                {k: round(v, 2) for k, v in sorted(b.items())},
+            )
             # The symmetric difference penalizes missing AND extra material, even
             # for misplaced holes of identical volume or compensating edits.
-            common = kernel.boolean("intersect", actual, [expected])
-
             def volume(shape):
                 return kernel.mass_properties(shape).volume
 
-            delta = abs(volume(actual) + volume(expected) - 2 * volume(common))
+            try:
+                common = kernel.boolean("intersect", actual, [expected])
+                common_vol = volume(common)
+            except KernelError:
+                common_vol = 0.0
+
+            delta = abs(volume(actual) + volume(expected) - 2 * common_vol)
             gate(
                 "features_and_preserved_stock",
                 delta < 0.1,
