@@ -497,15 +497,23 @@ def test_validate_single_shell_bridged_pinch_vertex_and_controls(k):
     def box(x, y, z, w, h, d):
         return k.transform(k.make_box(w, h, d, Plane.xy()), mat4_translate(x, y, z))
 
-    bridged = k.boolean(
-        "union",
+    from OCP.BRepAlgoAPI import BRepAlgoAPI_Fuse
+
+    boxes = [
         box(0, 0, 0, 10, 10, 10),
-        [
-            box(10, 10, 10, 10, 10, 10),
-            box(1, 1, 1, 3, 3, 15),
-            box(1, 1, 13, 14, 14, 3),
-        ],
-    )
+        box(10, 10, 10, 10, 10, 10),
+        box(1, 1, 1, 3, 3, 15),
+        box(1, 1, 13, 14, 14, 3),
+    ]
+    # Recovery rejects the non-manifold union (disconnected vertex face fan),
+    # so exercise validation independently on the native fused shape.
+    with pytest.raises(KernelError) as exc:
+        k.boolean("union", boxes[0], boxes[1:])
+    assert exc.value.code == "BOOLEAN_FAILED"
+    fused = k._shapes[boxes[0]]
+    for b in boxes[1:]:
+        fused = BRepAlgoAPI_Fuse(fused, k._shapes[b]).Shape()
+    bridged = k._store(fused)
     for allow_multi in (False, True):
         rep = k.validate(bridged, allow_multi_solid=allow_multi)
         assert not rep.valid and not rep.is_closed_manifold
