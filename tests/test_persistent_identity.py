@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -565,6 +566,51 @@ def test_manifold_kernel_zero_regression():
             )
     finally:
         kernel.close()
+
+
+def test_manifold_shallow_cut_keeps_tool_identity():
+    with closing(ManifoldKernel()) as kernel, build_context(kernel):
+        stock = Part.box(20, 20, 10).with_feature("stock")
+        tool = Part.cone(2, 14, 2).translate(10, 10, 9).tag("tool")
+        with feature("seat"):
+            result = stock.cut(tool)
+
+        recess = result.faces(feature="seat").single()
+        assert result.faces(tag="tool").ids() == [recess.id]
+        assert recess.bbox.min_pt == pytest.approx((2, 2, 9))
+        assert recess.bbox.max_pt == pytest.approx((18, 18, 10))
+
+        stock_faces = result.faces(feature="stock")
+        assert set(stock_faces.ids()) == set(result.faces().ids()) - {recess.id}
+        top = stock_faces.top().single()
+        assert top.geom_type == "plane"
+        assert top.bbox.min_pt == pytest.approx((0, 0, 10))
+        assert top.bbox.max_pt == pytest.approx((20, 20, 10))
+
+        rim = result.edges().between_features("stock", "seat").single()
+        assert result.edges(feature="seat").ids() == [rim.id]
+        assert result.edges(tag="tool").ids() == [rim.id]
+        assert rim.bbox.min_pt == pytest.approx((2, 2, 10))
+        assert rim.bbox.max_pt == pytest.approx((18, 18, 10))
+
+        solids = result.solids()
+        assert solids.from_feature("stock").ids() == [solids.single().id]
+        assert not solids.from_feature("stock", strict=True)
+
+
+def test_manifold_fillet_keeps_generated_identity():
+    with closing(ManifoldKernel()) as kernel, build_context(kernel):
+        stock = Part.box(20, 20, 20).with_feature("stock")
+        with feature("round"):
+            result = stock.fillet(stock.edges().top(), 2)
+
+        blends = result.faces(feature="round")
+        assert blends
+        assert all(face.bbox.min_pt[2] >= 18 for face in blends)
+        rounds = result.edges(feature="round")
+        assert rounds
+        assert all(edge.bbox.min_pt[2] >= 18 for edge in rounds)
+        assert len(result.faces(feature="stock").planar()) == 6
 
 
 def test_provenance_recording_stays_lazy_without_entity_calls(monkeypatch):
