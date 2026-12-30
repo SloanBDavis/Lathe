@@ -159,6 +159,16 @@ def _format_build_summary(report: Any) -> str:
     if "contact_sheet" in report.artifacts:
         lines.append(f"Contact sheet: {report.artifacts['contact_sheet']}")
 
+    fallbacks = getattr(report, "fallbacks", None) or []
+    if fallbacks:
+        lines.append(f"Fallbacks ({len(fallbacks)}):")
+        for fb in fallbacks:
+            changed = " [GEOMETRY CHANGED]" if fb.geometry_changed else ""
+            lines.append(
+                f"  - {fb.op} ({fb.strategy}){changed}: {fb.reason} "
+                f"(original={fb.original_params}, applied={fb.applied_params})"
+            )
+
     if report.errors:
         lines.append(f"Errors ({len(report.errors)}):")
         for err in report.errors:

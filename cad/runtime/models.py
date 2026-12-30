@@ -81,6 +81,15 @@ class BuildStageError(BaseModel):
     traceback: str | None = None
 
 
+class FallbackReport(BaseModel):
+    op: str
+    strategy: str
+    reason: str
+    original_params: dict[str, Any] = Field(default_factory=dict)
+    applied_params: dict[str, Any] = Field(default_factory=dict)
+    geometry_changed: bool = False
+
+
 class BuildReport(BaseModel):
     ok: bool
     stage_reached: Literal[0, 1, 2, 3]
@@ -97,6 +106,7 @@ class BuildReport(BaseModel):
     sweep: SweepReport | None = None
     artifacts: dict[str, str]
     errors: list[BuildStageError] = Field(default_factory=list)
+    fallbacks: list[FallbackReport] = Field(default_factory=list)
 
     @field_serializer("clearances")
     def _serialize_clearances(
