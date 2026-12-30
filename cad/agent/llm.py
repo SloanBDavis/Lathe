@@ -8,6 +8,7 @@ import os
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from typing import Any, Literal, Protocol, runtime_checkable
 
@@ -27,6 +28,33 @@ _PYTHON_START_RE = re.compile(
     r"^\s*(?:from\s+\S+\s+import|import\s+\S+|class\s+\w+|def\s+\w+|#|\"\"\"|''')"
 )
 _CONTACT_SHEET_BG = np.array([246, 249, 252], dtype=np.int16)
+_IMAGE_FORMATS = {
+    ".png": ("PNG", "image/png"),
+    ".jpg": ("JPEG", "image/jpeg"),
+    ".jpeg": ("JPEG", "image/jpeg"),
+    ".webp": ("WEBP", "image/webp"),
+}
+
+
+def encode_image_content_part(image_path: Path) -> dict[str, Any]:
+    """Validate a raster reference and encode it as a chat image_url part."""
+    path = Path(image_path)
+    image_format = _IMAGE_FORMATS.get(path.suffix.lower())
+    if image_format is None:
+        raise ValueError(
+            f"Unsupported reference image format for {path}. Expected PNG, JPG, JPEG, or WebP."
+        )
+    if not path.is_file():
+        raise FileNotFoundError(f"Reference image file not found: {path}")
+    expected_format, mime = image_format
+    data = path.read_bytes()
+    try:
+        with Image.open(BytesIO(data), formats=[expected_format]) as image:
+            image.verify()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError) as exc:
+        raise ValueError(f"Invalid {expected_format} reference image: {path}") from exc
+    encoded = base64.b64encode(data).decode("ascii")
+    return {"type": "image_url", "image_url": {"url": f"data:{mime};base64,{encoded}"}}
 
 
 @dataclass
@@ -646,9 +674,17 @@ class ScriptedLLMClient:
         code_update = extract_code_update(item)
         if code_update is None:
             code_update = item
-        prompt_chars = len(system_prompt) + sum(
-            len(str(m.get("content", ""))) for m in messages
-        )
+        prompt_chars = len(system_prompt)
+        for message in messages:
+            content = message.get("content", "")
+            if isinstance(content, list):
+                prompt_chars += sum(
+                    len(part.get("text", ""))
+                    for part in content
+                    if part.get("type") == "text"
+                )
+            else:
+                prompt_chars += len(str(content))
         return LLMResponse(
             content=item,
             code_update=code_update,

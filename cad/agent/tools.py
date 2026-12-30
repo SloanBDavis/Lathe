@@ -9,6 +9,8 @@ from typing import Any, Literal, Protocol
 from PIL import Image
 from pydantic import AliasChoices, BaseModel, Field
 
+from cad._export_paths import check_output_path, gltf_sidecar, resolve_export_format
+from cad.dsl import StepSchema
 from cad.runtime.models import (
     CameraSpec,
     EntitySummary,
@@ -18,10 +20,17 @@ from cad.runtime.models import (
 )
 from cad.runtime.sandbox import (
     BuildOptions,
+    GeometryQueryKind,
     build_model,
+    export_model,
+    export_model_drawing,
     export_model_step,
+    inspect_model_bom,
+    inspect_step_file,
     measure_model,
+    query_model_geometry,
     render_model_custom_view,
+    verify_model_poses,
 )
 
 
@@ -63,6 +72,8 @@ class _EntityFilter(BaseModel, extra="forbid", allow_inf_nan=False):
     radius: float | None = None
     radius_tol: float = Field(default=1e-6, ge=0)
     provenance_contains: str | None = None
+    feature: str | None = None
+    tag: str | None = None
     normal_axis: Literal["X", "Y", "Z", "-X", "-Y", "-Z"] | None = None
     limit: int = Field(default=50, ge=0)
 
@@ -80,6 +91,10 @@ class _EntityFilter(BaseModel, extra="forbid", allow_inf_nan=False):
         if self.provenance_contains and self.provenance_contains not in (
             entity.provenance or ""
         ):
+            return False
+        if self.feature is not None and self.feature not in entity.features:
+            return False
+        if self.tag is not None and self.tag not in entity.tags:
             return False
         if self.normal_axis:
             if entity.normal_or_axis is None:
@@ -105,8 +120,9 @@ class CadToolset:
         self.workspace = workspace.resolve()
         self.selection_store = SelectionStore(self.workspace)
         self.default_kernel = default_kernel
+        self._default_model = self.workspace / default_model
         self._latest = (
-            self.workspace / default_model,
+            self._default_model,
             BuildOptions(kernel=default_kernel),
         )
 
@@ -128,6 +144,33 @@ class CadToolset:
         if timeout_s is not None:
             options = replace(options, timeout_s=timeout_s)
         return model, options
+
+    def _workspace_path(self, path: str | Path) -> Path:
+        resolved = (self.workspace / path).resolve()
+        if not resolved.is_relative_to(self.workspace) or resolved == self.workspace:
+            raise ValueError(
+                f"Path must resolve to a file inside the workspace: {path}"
+            )
+        return resolved
+
+    def _export_path(self, path: str | Path, model: Path) -> Path:
+        output = self._workspace_path(path)
+        for source in (
+            model,
+            self._latest[0],
+            self._default_model,
+            self.workspace / "model.py",
+        ):
+            check_output_path(source, output)
+        if Path(path).name == "model.py" or output.name == "model.py":
+            raise ValueError(
+                f"Output path collides with a model.py source path: {path}"
+            )
+        if output.exists() and (not output.is_file() or output.stat().st_nlink > 1):
+            raise ValueError(
+                f"Output path must be a regular file without hard links: {path}"
+            )
+        return output
 
     def build_and_verify(
         self,
@@ -154,7 +197,7 @@ class CadToolset:
         timeout_s: float | None = None,
     ) -> dict[str, Any]:
         """Filter by geom_type, min_area, max_area, radius, radius_tol, provenance_contains,
-        normal_axis (X, Y, Z, -X, -Y, -Z) and limit (default 50).
+        feature, tag, normal_axis (X, Y, Z, -X, -Y, -Z) and limit (default 50).
         """
         criteria = _EntityFilter.model_validate(filter if filter is not None else {})
         model, options = self._target(
@@ -273,3 +316,162 @@ class CadToolset:
             "has_selection": ctx is not None,
             "selection": ctx.model_dump() if ctx else None,
         }
+
+    def export_drawing(
+        self,
+        output_path: str,
+        view: str | None = None,
+        include_hidden: bool = True,
+        section_plane: dict[str, Any] | None = None,
+        title: str = "",
+        path: str | None = None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Export a hidden-line SVG or DXF drawing inside the workspace. Use view
+        '3view' for an orthographic SVG or a preset such as 'top' for a single view.
+        A section plane takes origin and normal vectors.
+        """
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        output = self._export_path(output_path, model)
+        plane = (
+            SectionPlaneSpec.model_validate(section_plane, extra="forbid")
+            if section_plane is not None
+            else None
+        )
+        return export_model_drawing(
+            model,
+            output,
+            view=view,
+            include_hidden=include_hidden,
+            section_plane=plane,
+            title=title,
+            options=options,
+        )
+
+    def export_format(
+        self,
+        output_path: str,
+        fmt: Literal[
+            "auto", "step", "iges", "brep", "stl", "obj", "glb", "gltf"
+        ] = "auto",
+        schema: StepSchema | None = None,
+        ascii_mode: bool = False,
+        linear_deflection: float | None = None,
+        angular_deflection: float | None = None,
+        relative: bool = False,
+        path: str | None = None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Export STEP, IGES, BREP, STL, OBJ, GLB, or glTF inside the workspace.
+        Auto infers the format from the extension. Set mesh deflection for tessellated formats.
+        """
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        output = self._export_path(output_path, model)
+        resolved_fmt = resolve_export_format(fmt, output)
+        if resolved_fmt == "gltf":
+            self._export_path(gltf_sidecar(output), model)
+        return export_model(
+            model,
+            output,
+            fmt=resolved_fmt,
+            schema=schema,
+            ascii_mode=ascii_mode,
+            linear_deflection=linear_deflection,
+            angular_deflection=angular_deflection,
+            relative=relative,
+            options=options,
+        )
+
+    def inspect_bom(
+        self,
+        format: Literal["json", "csv"] = "json",
+        path: str | None = None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Return BOM items, part count, mass, and assembly inertia. CSV adds a CSV string."""
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        return inspect_model_bom(model, format=format, options=options)
+
+    def verify_poses(
+        self,
+        poses: list[str] | dict[str, dict[str, Any]] | None = None,
+        min_clearance: float = 0.0,
+        exclude_adjacent: bool = True,
+        overlap_tol: float = 1e-3,
+        path: str | None = None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Check named or supplied assembly poses for interferences and clearance violations.
+        Each result includes the joint values and whether the pose passed.
+        """
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        return verify_model_poses(
+            model,
+            poses,
+            min_clearance=min_clearance,
+            exclude_adjacent=exclude_adjacent,
+            overlap_tol=overlap_tol,
+            options=options,
+        )
+
+    def query_geometry(
+        self,
+        body: str,
+        query: GeometryQueryKind,
+        point: tuple[float, float, float] | None = None,
+        points: list[tuple[float, float, float]] | None = None,
+        face_id: int | None = None,
+        edge_id: int | None = None,
+        u_norm: float = 0.5,
+        v_norm: float = 0.5,
+        t_norm: float = 0.5,
+        tol: float = 1e-6,
+        angle_tol_deg: float = 1.0,
+        path: str | None = None,
+        kernel: str | None = None,
+        params_override: dict[str, Any] | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Query principal inertia, point classification, nearest point, face or edge
+        evaluation, or topology neighbors. Get face_id and edge_id from inspect_entities.
+        """
+        model, options = self._target(path, kernel, params_override, timeout_s)
+        return query_model_geometry(
+            model,
+            body,
+            query,
+            point=point,
+            points=points,
+            face_id=face_id,
+            edge_id=edge_id,
+            u_norm=u_norm,
+            v_norm=v_norm,
+            t_norm=t_norm,
+            tol=tol,
+            angle_tol_deg=angle_tol_deg,
+            options=options,
+        )
+
+    def inspect_step(
+        self,
+        step_path: str,
+        kernel: str | None = None,
+        timeout_s: float | None = None,
+    ) -> dict[str, Any]:
+        """Inspect a workspace STEP file for part names, colors, materials, groups,
+        bounds, volumes, face and edge counts, and cylindrical faces.
+        """
+        path = self._workspace_path(step_path)
+        options = BuildOptions(
+            kernel=kernel if kernel is not None else self.default_kernel,
+            timeout_s=timeout_s if timeout_s is not None else BuildOptions.timeout_s,
+        )
+        return inspect_step_file(path, options)

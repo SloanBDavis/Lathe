@@ -12,7 +12,7 @@ from contextlib import suppress
 from dataclasses import dataclass, replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import ValidationError
 
@@ -28,6 +28,19 @@ from .models import (
     SweepReport,
     SweepSampleReport,
 )
+
+GeometryQueryKind = Literal[
+    "principal_inertia",
+    "classify_point",
+    "classify_points",
+    "closest_point",
+    "eval_face",
+    "eval_edge",
+    "adjacent_faces",
+    "face_edges",
+    "edge_faces",
+    "tangent_edges",
+]
 
 
 @dataclass
@@ -445,6 +458,85 @@ def export_model_drawing(
         plane=section_plane.model_dump() if section_plane else None,
         title=title,
     )
+
+
+def inspect_model_bom(
+    model_path: str | Path,
+    *,
+    format: Literal["json", "csv"] = "json",
+    options: BuildOptions | None = None,
+) -> dict[str, Any]:
+    if format not in ("json", "csv"):
+        raise ValueError("BOM format must be json or csv")
+    return _query(model_path, options, "bom", csv=format == "csv")
+
+
+def verify_model_poses(
+    model_path: str | Path,
+    poses: Sequence[str] | dict[str, dict[str, Any]] | None = None,
+    *,
+    min_clearance: float = 0.0,
+    exclude_adjacent: bool = True,
+    overlap_tol: float = 1e-3,
+    options: BuildOptions | None = None,
+) -> dict[str, Any]:
+    return _query(
+        model_path,
+        options,
+        "verify_poses",
+        poses=poses,
+        min_clearance=min_clearance,
+        exclude_adjacent=exclude_adjacent,
+        overlap_tol=overlap_tol,
+    )
+
+
+def query_model_geometry(
+    model_path: str | Path,
+    body: str,
+    query: GeometryQueryKind,
+    *,
+    point: tuple[float, float, float] | None = None,
+    points: Sequence[tuple[float, float, float]] | None = None,
+    face_id: int | None = None,
+    edge_id: int | None = None,
+    u_norm: float = 0.5,
+    v_norm: float = 0.5,
+    t_norm: float = 0.5,
+    tol: float = 1e-6,
+    angle_tol_deg: float = 1.0,
+    options: BuildOptions | None = None,
+) -> dict[str, Any]:
+    return _query(
+        model_path,
+        options,
+        "query_geometry",
+        body=body,
+        query=query,
+        point=point,
+        points=points,
+        face_id=face_id,
+        edge_id=edge_id,
+        u_norm=u_norm,
+        v_norm=v_norm,
+        t_norm=t_norm,
+        tol=tol,
+        angle_tol_deg=angle_tol_deg,
+    )
+
+
+def inspect_step_file(
+    step_path: str | Path, options: BuildOptions | None = None
+) -> dict[str, Any]:
+    """Inspect a STEP file directly in the worker without loading a model script."""
+    path = Path(step_path).resolve()
+    if not path.is_file():
+        raise FileNotFoundError(f"STEP file not found: {path}")
+    opts = options or BuildOptions()
+    report, result = _invoke(_report(path, opts, ""), "", opts, "inspect_step")
+    if report.errors:
+        raise RuntimeError(report.errors[0].message)
+    return result
 
 
 def inspect_model_entities(
