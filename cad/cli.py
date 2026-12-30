@@ -556,6 +556,27 @@ def _cmd_eval(args: argparse.Namespace) -> int:
     if baseline_path is not None and output_path is not None:
         _check_output_path(baseline_path, output_path)
 
+    if args.stress or args.suite == "stress":
+        from evals.stress import (
+            StressScorecard,
+            diff_stress_scorecards,
+            format_stress_markdown,
+            run_stress_eval,
+        )
+
+        card = run_stress_eval(
+            kernels=_parse_csv(args.kernels) or ["occt"],
+            categories=_parse_csv(args.category),
+            case_ids=case_ids,
+            output_json=output_path,
+        )
+        print(format_stress_markdown(card))
+        if baseline_path:
+            baseline = StressScorecard.model_validate_json(baseline_path.read_bytes())
+            print()
+            print(diff_stress_scorecards(baseline, card))
+        return 0
+
     from evals.runner import (
         diff_scorecards,
         discover_cases,
@@ -1032,6 +1053,9 @@ def build_parser() -> argparse.ArgumentParser:
         "eval",
         help="Run Agent Eval Mode or Head-to-Head Kernel Comparison Mode.",
     )
+    p_eval.add_argument("--stress", action="store_true", help="Shorthand for --suite stress.")
+    p_eval.add_argument("--suite", choices=("default", "stress"), default="default")
+    p_eval.add_argument("--category", help="Comma-separated stress categories.")
     p_eval.add_argument(
         "--mode",
         choices=("agent", "kernel"),
@@ -1045,8 +1069,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_eval.add_argument(
         "--kernels",
-        default="occt,manifold",
-        help="Comma-separated kernels for kernel mode. Default: occt,manifold.",
+        default=None,
+        help="Comma-separated kernels. Defaults to occt for stress, occt,manifold for kernel mode.",
     )
     p_eval.add_argument(
         "--tier",

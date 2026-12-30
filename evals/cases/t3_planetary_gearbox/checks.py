@@ -109,6 +109,39 @@ def _changed_lines(before, after):
     return sum(line.startswith(("+", "-")) for line in list(diff)[2:])
 
 
+def _is_carrier_candidate(
+    name, body, *, planets, bodies, gear_z0, gear_z1, output_shafts, ring, housing, kernel, shapes
+) -> bool:
+    """Check pin and shaft engagement independently of static contact."""
+    if name in housing or name == ring or name not in shapes or len(planets) != N_PLANETS:
+        return False
+    x0, y0, _, x1, y1, top = _bbox(body)
+    axis = _xy_center(bodies[ring]) if ring else (0, 0)
+    cx, cy = _xy_center(body)
+    if top < gear_z1 - 0.5 or hypot(cx - axis[0], cy - axis[1]) >= 3:
+        return False
+    centers = [_xy_center(bodies[p]) for p in planets]
+    if not all(x0 - 0.5 <= x <= x1 + 0.5 and y0 - 0.5 <= y <= y1 + 0.5 for x, y in centers):
+        return False
+    if not any(
+        shaft in shapes and kernel.min_distance(shapes[name], shapes[shaft]).distance <= 2.5
+        for shaft in output_shafts
+    ):
+        return False
+
+    # Measure the whole pin segment to accommodate plates at different heights.
+    from OCP.BRepBuilderAPI import BRepBuilderAPI_MakeEdge
+    from OCP.BRepExtrema import BRepExtrema_DistShapeShape
+    from OCP.gp import gp_Pnt
+
+    for x, y in centers:
+        pin = BRepBuilderAPI_MakeEdge(gp_Pnt(x, y, gear_z0), gp_Pnt(x, y, top)).Edge()
+        distance = BRepExtrema_DistShapeShape(kernel._shapes[shapes[name]], pin)
+        if not distance.IsDone() or distance.Value() > 6.0:
+            return False
+    return True
+
+
 def run_checks(
     model_path: Path,
     report: BuildReport,
@@ -304,27 +337,27 @@ def run_checks(
     housing = others[:2]
     metrics["housing_candidates"] = housing
 
-    # carrier: body above the gear plane spanning all three planet centers, not a housing
-    carriers = []
-    for n, b in bodies.items():
-        if n in gear_names or n in input_shafts or n in output_shafts or n in housing:
-            continue
-        if b.bbox.min_pt[2] < gear_z1 - 0.5:
-            continue
-        bx = _bbox(b)
-        if planets and all(
-            bx[0] - 0.5 <= _xy_center(bodies[p])[0] <= bx[3] + 0.5
-            and bx[1] - 0.5 <= _xy_center(bodies[p])[1] <= bx[4] + 0.5
-            for p in planets
-        ) and on_axis(n, 3.0):
-            carriers.append(n)
+    try:
+        kernel, shapes = _load_shapes(model_path)
+    except Exception as exc:  # noqa: BLE001
+        kernel, shapes = None, {}
+        metrics["shape_load_error"] = str(exc)
+
+    carriers = [
+        n for n, b in bodies.items()
+        if n not in gear_names and n not in input_shafts and n not in output_shafts
+        and _is_carrier_candidate(
+            n, b, planets=planets, bodies=bodies, gear_z0=gear_z0, gear_z1=gear_z1,
+            output_shafts=output_shafts, ring=ring, housing=housing, kernel=kernel, shapes=shapes,
+        )
+    ]
     metrics["carrier_candidates"] = carriers
     gate("carrier", bool(carriers), carriers, "a carrier spanning the three planet centers")
 
     # bearings or bearing seats: annular bodies or housing bores around each shaft
     def bearing_like(shaft_r, seat_r):
         found = []
-        for n, b in bodies.items():
+        for n in bodies:
             if n in gear_names or not on_axis(n, 1.5):
                 continue
             rs = cyl_radii(n)
@@ -421,12 +454,6 @@ def run_checks(
     )
 
     # ---- distances: meshing and running clearance --------------------------
-    try:
-        kernel, shapes = _load_shapes(model_path)
-    except Exception as exc:  # noqa: BLE001
-        kernel, shapes = None, {}
-        metrics["shape_load_error"] = str(exc)
-
     def dist(a, b):
         return kernel.min_distance(shapes[a], shapes[b]).distance
 
